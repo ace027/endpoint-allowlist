@@ -55,7 +55,8 @@ cargo build --workspace && cargo test --workspace
 ```
 
 The driver is built and tested by the `Driver` workflow, on a Windows machine
-that GitHub throws away afterwards. Never run `scripts/load-test-driver.ps1` or
+that GitHub throws away afterwards. It runs the test a second time under Driver
+Verifier, Windows' own checker for driver mistakes. Never run `scripts/load-test-driver.ps1` or
 the ignored driver test on a computer you care about: they change which
 certificates it trusts and make it block programs.
 

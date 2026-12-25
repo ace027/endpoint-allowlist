@@ -42,3 +42,14 @@ jobs:
       - name: Test
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
         run: cargo test --workspace --locked --test driver -- --ignored --nocapture
+      # Driver Verifier makes Windows check the driver's memory, locks and calls,
+      # and stops the machine at the first mistake.
+      - name: Test again under Driver Verifier
+        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
+        run: |
+          verifier.exe /volatile /flags 0x9BB /adddriver allowlist.sys
+          verifier.exe /query
+          fltmc.exe load allowlist; if ($LASTEXITCODE) { exit 1 }
+          cargo test --workspace --locked --test driver -- --ignored --nocapture; $tests = $LASTEXITCODE
+          verifier.exe /query
+          exit $tests
