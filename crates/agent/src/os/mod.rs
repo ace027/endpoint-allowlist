@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Permissions, enable_privilege, protect_folder, signers, wide};
+pub use windows::{
+    Permissions, can_search_catalogs, enable_privilege, protect_folder, signers, wide,
+};
 
 #[cfg(not(windows))]
 mod other {
@@ -21,7 +23,7 @@ mod other {
     use proto::policy::Signer;
 
     /// Publisher checks exist only on Windows so far.
-    pub fn signers(_file: &mut fs::File, _path: &Path) -> Vec<Signer> {
+    pub fn signers(_file: &mut fs::File, _path: &Path, _catalogs: bool) -> Vec<Signer> {
         vec![]
     }
 
@@ -50,17 +52,13 @@ pub fn hash(file: &mut fs::File) -> Result<String> {
     }
 }
 
-/// Hashes an open file and finds who signed it, both through the same handle.
-pub fn inspect_open(file: &mut fs::File, path: &Path) -> Result<File> {
-    Ok(File {
-        sha256: hash(file)?,
-        signers: signers(file, path),
-    })
-}
-
+/// Hashes a file and finds who signed it, both through the same handle.
 pub fn inspect(path: &Path) -> Result<File> {
     let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    inspect_open(&mut file, path)
+    Ok(File {
+        sha256: hash(&mut file)?,
+        signers: signers(&mut file, path, true),
+    })
 }
 
 pub fn user_name() -> String {

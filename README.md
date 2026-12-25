@@ -71,10 +71,21 @@ change or remove the agent or the driver without a one-time code:
 3. `allowlist-agent unlock CODE` switches protection off for an hour, or
    `allowlist-agent uninstall --code CODE` removes everything at once.
 
-If a code is not possible, start Windows in Safe Mode, where the driver does not
-load. **Neither that nor starting with Windows has been tested yet.** Protection
-begins when the agent connects to the driver, so there is a gap while Windows
-starts. Administrators can still read the agent's files.
+If a code is not possible, start Windows in Safe Mode, where neither the driver
+nor the agent runs, and use `allowlist-agent uninstall`.
+
+Blocking and protection begin when the agent connects to the driver, about nine
+seconds after Windows starts in the test. Administrators can still read the
+agent's files.
+
+## While Windows starts
+
+Windows looks up the signatures of most of its own files through a service that
+starts after the agent, and that needs some of those files. So the agent keeps
+the signers of every file it has checked in `data\signers.json`. Until the first
+lookup works, or for ten minutes at most, it also lets files through that it
+cannot check yet if they belong to TrustedInstaller, the account Windows updates
+itself with. It logs each one and checks it afterwards.
 
 ## Tests
 
@@ -88,6 +99,10 @@ that GitHub throws away afterwards. It runs the test a second time under Driver
 Verifier, Windows' own checker for driver mistakes. Never run
 `scripts/load-test-driver.ps1` or the ignored driver test on a computer you care
 about: they change which certificates it trusts and make it block programs.
+
+The `Restart` workflow starts Microsoft's evaluation copy of Windows Server 2022
+in a virtual machine (`scripts/vm`), installs everything there, and restarts it
+while it blocks, cuts its power, and removes everything from Safe Mode.
 
 ## If a policy blocks too much
 

@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -86,6 +87,13 @@ impl Server {
             folder,
             client,
         }
+    }
+
+    /// Makes PostgreSQL start a new process, as it does for each connection.
+    pub async fn connect_again(&self) {
+        let options = (*self.db.connect_options()).clone();
+        let connection = PgPool::connect_with(options).await;
+        connection.expect("connect to PostgreSQL").close().await;
     }
 
     pub async fn sign_in(&self, name: &str, role: &str) -> Admin<'_> {
@@ -176,7 +184,8 @@ fn certificates() -> (String, String, String) {
     let ca_key = KeyPair::generate().unwrap();
     let ca_certificate = ca.self_signed(&ca_key).unwrap();
     let key = KeyPair::generate().unwrap();
-    let certificate = CertificateParams::new(vec!["localhost".into()])
+    // The second is this computer, as a virtual machine on it sees it.
+    let certificate = CertificateParams::new(vec!["localhost".into(), "10.0.2.2".into()])
         .unwrap()
         .signed_by(&key, &Issuer::new(ca, ca_key))
         .unwrap();
@@ -256,6 +265,88 @@ impl Admin<'_> {
             .await
             .unwrap()
             .status()
+    }
+}
+
+pub async fn until(what: &str, limit: Duration, mut done: impl AsyncFnMut() -> bool) {
+    let started = Instant::now();
+    while !done().await {
+        assert!(started.elapsed() < limit, "gave up waiting: {what}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    println!("  {what}: {:.1} s", started.elapsed().as_secs_f32());
+}
+
+/// A lab group with one computer, which runs the driver.
+pub struct Lab<'a> {
+    pub admin: &'a Admin<'a>,
+    pub group: String,
+    /// How long to wait for the computer to do something.
+    pub patience: Duration,
+}
+
+impl Lab<'_> {
+    pub async fn computer(&self) -> Value {
+        self.admin.get("devices").await[0].clone()
+    }
+
+    pub async fn settled(&self, driver: &str) {
+        let what = format!("the driver is {driver} with the latest policy");
+        until(&what, self.patience, async || {
+            let computer = self.computer().await;
+            computer["driver"] == driver
+                && computer["applied_version"] == computer["current_version"]
+        })
+        .await;
+        // The driver is told within a fraction of a second of the check-in.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    pub async fn unapproved(&self) -> Vec<Value> {
+        let path = format!("groups/{}/unapproved", self.group);
+        self.admin.get(&path).await.as_array().unwrap().clone()
+    }
+
+    pub async fn sees(&self, name: &str) {
+        until(&format!("{name} is reported"), self.patience, async || {
+            let seen = self.unapproved().await;
+            seen.iter()
+                .any(|file| file["path"].as_str().unwrap().ends_with(name))
+        })
+        .await;
+    }
+
+    pub async fn add(&self, rules: Vec<Value>) {
+        for rules in rules.chunks(1000) {
+            let path = format!("groups/{}/rules", self.group);
+            self.admin.post(&path, json!({ "rules": rules })).await;
+        }
+    }
+
+    /// Approves everything seen so far, by publisher where there is one.
+    pub async fn approve_all(&self) {
+        let mut rules: Vec<Value> = vec![];
+        for file in self.unapproved().await {
+            let rule = match file["signers"].get(0) {
+                Some(signer) => json!({"action": "allow", "kind": "publisher", "signer": signer}),
+                None => {
+                    json!({"action": "allow", "kind": "hash", "sha256": file["sha256"], "note": file["path"]})
+                }
+            };
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        let publishers = rules.iter().filter(|rule| rule["kind"] == "publisher");
+        println!("  {} rules, of which publishers:", rules.len());
+        publishers.for_each(|rule| println!("    {}", rule["signer"]["publisher"]));
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule["signer"]["publisher"] == "Microsoft Windows"),
+            "Windows' own files must be recognized by publisher"
+        );
+        self.add(rules).await;
     }
 }
 
