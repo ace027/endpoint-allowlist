@@ -101,7 +101,7 @@ async function requests() {
   const file = (r) => [el("span", { className: "path" }, r.path),
     el("span", { className: "sub" }, publisher(r.file.signers) ? `Signed by ${publisher(r.file.signers)}` : "Not signed"),
     el("span", { className: "sub" }, `SHA-256 ${r.file.sha256}`)];
-  const who = (r) => [r.hostname, el("span", { className: "sub" }, `${r.username}, ${r.group_name}`)];
+  const who = (r) => [r.hostname, el("span", { className: "sub" }, [r.username, r.group_name].filter(Boolean).join(", "))];
   const decide = (r, approve, done) => async () => {
     const answer = await ask(approve ? "Approve this program?" : "Deny this request?",
       { hash: `Every computer in ${r.group_name} will be able to run this exact file.`,

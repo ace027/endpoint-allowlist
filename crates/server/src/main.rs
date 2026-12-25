@@ -70,6 +70,7 @@ async fn open(common: &Common, connections: u32) -> Result<Store> {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .json()
+        .with_env_filter("info,sqlx::postgres::notice=warn")
         .with_writer(std::io::stderr)
         .init();
     match Cli::parse().command {
