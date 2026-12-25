@@ -17,7 +17,8 @@ curl -fsSL --retry 3 -o ssh.zip "$ssh_zip"
 echo "$ssh_hash  ssh.zip" | sha256sum -c
 unzip -q ssh.zip
 ssh-keygen -q -t ed25519 -N '' -f key
-curl -fsSL --retry 3 -o windows.vhd "$image"
+# One connection gets only a fraction of the speed.
+aria2c -q -x 16 -s 16 -k 16M --file-allocation=none -o windows.vhd "$image"
 ls -l windows.vhd
 qemu-img convert -O raw windows.vhd windows.img
 rm windows.vhd

@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use e2e::{Admin, Agent, Server};
-use serde_json::{Value, json};
+use e2e::{Agent, Lab, Server, until};
+use serde_json::json;
 
 const RAN: Option<i32> = Some(7);
 const WORKED: Option<i32> = Some(0);
@@ -41,59 +41,7 @@ fn append(path: &Path, text: &str) {
     file.write_all(text.as_bytes()).unwrap();
 }
 
-async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
-    let started = Instant::now();
-    while !done().await {
-        assert!(
-            started.elapsed() < Duration::from_secs(40),
-            "gave up waiting: {what}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    println!("  {what}: {:.1} s", started.elapsed().as_secs_f32());
-}
-
-struct Lab<'a> {
-    admin: &'a Admin<'a>,
-    group: String,
-}
-
-impl Lab<'_> {
-    async fn settled(&self, driver: &str) {
-        until(
-            &format!("the driver is {driver} with the latest policy"),
-            async || {
-                let computer = &self.admin.get("devices").await[0];
-                computer["driver"] == driver
-                    && computer["applied_version"] == computer["current_version"]
-            },
-        )
-        .await;
-        // The driver is told within a fraction of a second of the check-in.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-
-    async fn unapproved(&self) -> Vec<Value> {
-        let path = format!("groups/{}/unapproved", self.group);
-        self.admin.get(&path).await.as_array().unwrap().clone()
-    }
-
-    async fn sees(&self, name: &str) {
-        until(&format!("{name} is reported"), async || {
-            let seen = self.unapproved().await;
-            seen.iter()
-                .any(|file| file["path"].as_str().unwrap().ends_with(name))
-        })
-        .await;
-    }
-
-    async fn add(&self, rules: Vec<Value>) {
-        for rules in rules.chunks(1000) {
-            let path = format!("groups/{}/rules", self.group);
-            self.admin.post(&path, json!({ "rules": rules })).await;
-        }
-    }
-}
+const PATIENCE: Duration = Duration::from_secs(40);
 
 fn spawn_agent(agent: &Agent) -> Child {
     let mut command = Command::new(e2e::agent_program());
@@ -129,6 +77,7 @@ async fn the_driver_learns_blocks_and_lets_go() {
     let lab = Lab {
         admin: &admin,
         group,
+        patience: PATIENCE,
     };
     let folder = tempfile::tempdir().unwrap();
     let sample = Path::new(env!("CARGO_BIN_EXE_sample"));
@@ -163,28 +112,7 @@ async fn the_driver_learns_blocks_and_lets_go() {
     lab.sees("good-library.dll").await;
 
     println!("Baseline");
-    let mut rules: Vec<Value> = vec![];
-    for file in lab.unapproved().await {
-        let rule = match file["signers"].get(0) {
-            Some(signer) => json!({"action": "allow", "kind": "publisher", "signer": signer}),
-            None => {
-                json!({"action": "allow", "kind": "hash", "sha256": file["sha256"], "note": file["path"]})
-            }
-        };
-        if !rules.contains(&rule) {
-            rules.push(rule);
-        }
-    }
-    let publishers = rules.iter().filter(|rule| rule["kind"] == "publisher");
-    println!("  {} rules, of which publishers:", rules.len());
-    publishers.for_each(|rule| println!("    {}", rule["signer"]["publisher"]));
-    assert!(
-        rules
-            .iter()
-            .any(|rule| rule["signer"]["publisher"] == "Microsoft Windows"),
-        "Windows' own files must be recognized by publisher"
-    );
-    lab.add(rules).await;
+    lab.approve_all().await;
 
     println!("Audit");
     admin.mode(&lab.group, "audit").await;
@@ -272,7 +200,10 @@ async fn the_driver_learns_blocks_and_lets_go() {
     agent
         .ok(&["recover", answer["code"].as_str().unwrap()])
         .await;
-    until("blocking stops", async || start(&game, &[]) == RAN).await;
+    until("blocking stops", PATIENCE, async || {
+        start(&game, &[]) == RAN
+    })
+    .await;
 
     println!("The next policy blocks again");
     lab.add(vec![
@@ -285,11 +216,17 @@ async fn the_driver_learns_blocks_and_lets_go() {
     println!("The agent is killed");
     running.kill().unwrap();
     running.wait().unwrap();
-    until("blocking stops", async || start(&game, &[]) == RAN).await;
+    until("blocking stops", PATIENCE, async || {
+        start(&game, &[]) == RAN
+    })
+    .await;
 
     println!("The agent comes back");
     let mut running = spawn_agent(&agent);
-    until("blocking starts", async || start(&game, &[]).is_none()).await;
+    until("blocking starts", PATIENCE, async || {
+        start(&game, &[]).is_none()
+    })
+    .await;
 
     println!("The driver is unloaded under load");
     let unload = Command::new("fltmc.exe")

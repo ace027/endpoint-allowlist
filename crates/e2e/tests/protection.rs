@@ -16,10 +16,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     ptr::null,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use e2e::{Admin, Server, agent_program};
+use e2e::{Admin, Server, agent_program, until};
 use serde_json::Value;
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
@@ -89,21 +89,12 @@ fn agent_process() -> Option<u32> {
     process.trim().parse().ok().filter(|process| *process != 0)
 }
 
-async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
-    let started = Instant::now();
-    while !done().await {
-        assert!(
-            started.elapsed() < Duration::from_secs(40),
-            "gave up waiting: {what}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    println!("  {what}: {:.1} s", started.elapsed().as_secs_f32());
-}
+const PATIENCE: Duration = Duration::from_secs(40);
 
 async fn shows(admin: &Admin<'_>, protection: &str) {
     until(
         &format!("tamper protection shows {protection}"),
+        PATIENCE,
         async || admin.get("devices").await[0]["protection"] == protection,
     )
     .await;
@@ -264,7 +255,7 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     println!("Install");
     arguments[8] = &token;
     println!("  {}", agent_works(&arguments).trim());
-    until("the driver is watching", async || {
+    until("the driver is watching", PATIENCE, async || {
         admin.get("devices").await[0]["driver"] == "watching"
     })
     .await;
@@ -274,7 +265,7 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     println!("The agent is started again after a crash");
     let first = agent_process().unwrap();
     works(&format!("taskkill.exe /F /PID {first}"));
-    until("it runs again", async || {
+    until("it runs again", PATIENCE, async || {
         agent_process().is_some_and(|process| process != first)
     })
     .await;
@@ -304,7 +295,7 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
 
     println!("A restart ends the unlock");
     works("sc.exe stop allowlist-agent");
-    until("it stopped", async || agent_process().is_none()).await;
+    until("it stopped", PATIENCE, async || agent_process().is_none()).await;
     works("sc.exe start allowlist-agent");
     shows(&admin, "on").await;
     denied("write after the restart", open_to_write(&control));
