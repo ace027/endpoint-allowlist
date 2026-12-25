@@ -59,11 +59,12 @@ pub struct Question {
     pub request: VerdictRequest,
 }
 
-fn connect(port: &str, mode: u32) -> Result<OwnedHandle> {
+fn connect(port: &str, mode: u32, protect: bool) -> Result<OwnedHandle> {
     let port = wide(port);
     let hello = Hello {
         version: ABI_VERSION,
         mode,
+        protect: protect.into(),
     };
     let mut handle = null_mut();
     // SAFETY: the name and context outlive the call, and the handle is owned
@@ -84,13 +85,14 @@ fn connect(port: &str, mode: u32) -> Result<OwnedHandle> {
 
 impl Driver {
     pub fn connect() -> Result<Self> {
-        connect(VERDICT_PORT, MODE_MONITOR).map(Self)
+        connect(VERDICT_PORT, MODE_MONITOR, false).map(Self)
     }
 
-    /// Sets whether the driver blocks, and makes it forget earlier answers.
-    pub fn set_mode(&self, enforce: bool) -> Result<()> {
+    /// Sets whether the driver blocks and whether it guards the agent, and makes
+    /// it forget earlier answers.
+    pub fn set_mode(&self, enforce: bool, protect: bool) -> Result<()> {
         let mode = if enforce { MODE_ENFORCE } else { MODE_MONITOR };
-        connect(CONTROL_PORT, mode).map(drop)
+        connect(CONTROL_PORT, mode, protect).map(drop)
     }
 
     /// Waits for the next question. Several threads may wait at once.

@@ -3,7 +3,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc, PoisonError,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -12,11 +12,11 @@ use std::{
 
 use proto::policy::Mode;
 
+use super::driver::{Driver, Question};
 use crate::{
-    driver::{Driver, Question},
     judge::Judge,
     os,
-    run::{Shared, log},
+    run::{Driver as Told, Shared, lock, log},
 };
 
 /// Checking one file can start others, for example when the certificate service
@@ -29,7 +29,9 @@ fn wants_blocking(judge: &Judge) -> bool {
 }
 
 pub fn keep_connected(shared: &Arc<Shared>) {
-    if let Err(error) = os::read_protected_files() {
+    // Without it, files whose permissions leave this process out could not be
+    // checked, and so could not run.
+    if let Err(error) = os::enable_privilege("SeBackupPrivilege") {
         log(format!("some protected files cannot be checked: {error:#}"));
     }
     let mut told = false;
@@ -39,7 +41,7 @@ pub fn keep_connected(shared: &Arc<Shared>) {
                 told = false;
                 log("connected to the driver");
                 serve(shared, driver);
-                shared.set_driver(0);
+                shared.set_driver(Told::default());
                 log("the driver went away");
             }
             Err(error) if !told => {
@@ -54,6 +56,10 @@ pub fn keep_connected(shared: &Arc<Shared>) {
 
 fn serve(shared: &Arc<Shared>, driver: Driver) {
     let driver = Arc::new(driver);
+    shared.set_driver(Told {
+        connected: true,
+        ..Told::default()
+    });
     let open = Arc::new(AtomicBool::new(true));
     let workers: Vec<_> = (0..THREADS)
         .map(|_| {
@@ -79,27 +85,32 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
     let mut current = None;
     while open.load(Ordering::SeqCst) {
         let judge = shared.judge();
-        let block = wants_blocking(&judge);
-        let wanted = (
-            judge.policy.as_ref().map_or(0, |policy| policy.version),
-            block,
-        );
-        if current != Some(wanted) {
-            match driver.set_mode(block) {
+        let version = judge.policy.as_ref().map_or(0, |policy| policy.version);
+        let wanted = Told {
+            connected: true,
+            blocking: wants_blocking(&judge),
+            protecting: shared.wants_protection(&judge),
+        };
+        if current != Some((version, wanted)) {
+            match driver.set_mode(wanted.blocking, wanted.protecting) {
                 Ok(()) => {
-                    shared.set_driver(if block { 2 } else { 1 });
-                    log(if block {
-                        "the driver is blocking"
-                    } else {
-                        "the driver is watching"
-                    });
+                    shared.set_driver(wanted);
+                    log(format!(
+                        "the driver is {}, tamper protection is {}",
+                        if wanted.blocking {
+                            "blocking"
+                        } else {
+                            "watching"
+                        },
+                        if wanted.protecting { "on" } else { "off" }
+                    ));
                 }
                 Err(error) => {
-                    shared.set_driver(1);
+                    // The driver keeps doing what it was told before.
                     log(format!("the driver refused the mode: {error:#}"));
                 }
             }
-            current = Some(wanted);
+            current = Some((version, wanted));
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -138,20 +149,13 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
                 ));
             }
             if let Some(outcome) = outcome {
-                shared
-                    .events
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .see(file, shown.into_owned(), outcome);
+                lock(&shared.events).see(file, shown.into_owned(), outcome);
             }
         }
         Err(error) => {
             // What cannot be checked cannot be allowed.
             driver.answer(question, !wants_blocking(&judge));
-            let mut unreadable = shared
-                .unreadable
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut unreadable = lock(&shared.unreadable);
             if unreadable.len() < MAX_UNREADABLE {
                 unreadable.push(format!("{shown} ({error:#})"));
             }

@@ -78,6 +78,10 @@ pub struct Bundle {
     pub group_id: String,
     pub version: i64,
     pub mode: Mode,
+    /// Stops administrators of the computer from switching the agent off without
+    /// a code. Only lab computers accept it in this version.
+    #[serde(default)]
+    pub protect: bool,
     pub issued_at: DateTime<Utc>,
     pub rules: Vec<Rule>,
 }
@@ -216,6 +220,7 @@ mod tests {
             group_id: "g".into(),
             version: 1,
             mode: Mode::Audit,
+            protect: false,
             issued_at: Utc::now(),
             rules,
         }

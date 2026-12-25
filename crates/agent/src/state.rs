@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use proto::{
     policy::{Bundle, Mode},
     random_hex,
-    sign::{Envelope, PrivateKey, PublicKey},
+    sign::{Envelope, PrivateKey, PublicKey, Purpose},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -175,7 +175,7 @@ impl Agent {
         policy.mode
     }
 
-    /// Starts an offline recovery. Returns the device ID and the challenge.
+    /// Starts an offline recovery or unlock. Returns the device ID and the challenge.
     pub fn challenge(dir: &Path) -> Result<(String, String)> {
         Self::locked(dir, |agent| {
             let challenge = random_hex(8);
@@ -186,16 +186,18 @@ impl Agent {
     }
 
     /// Accepts a code once. It needs no network and no clock.
-    pub fn recover(dir: &Path, code: &str) -> Result<()> {
+    pub fn use_code(dir: &Path, purpose: Purpose, code: &str) -> Result<()> {
         Self::locked(dir, |agent| {
             let Some(challenge) = &agent.state.challenge else {
                 bail!("run the challenge command first");
             };
             agent
                 .policy_key
-                .verify_recovery(&agent.state.device_id, challenge, code)?;
+                .verify_code(purpose, &agent.state.device_id, challenge, code)?;
             agent.state.challenge = None;
-            agent.state.recovered_at = agent.state.min_version.max(1);
+            if purpose == Purpose::Recovery {
+                agent.state.recovered_at = agent.state.min_version.max(1);
+            }
             agent.save()
         })
     }

@@ -233,6 +233,18 @@ impl Admin<'_> {
             .await;
     }
 
+    pub async fn protect(&self, group: &str, protect: bool) {
+        let path = format!("groups/{group}/protect");
+        self.post(&path, json!({ "protect": protect })).await;
+    }
+
+    /// Makes a one-time code. `kind` is `recovery` or `unlock`.
+    pub async fn code(&self, computer: &str, kind: &str, challenge: &str) -> String {
+        let path = format!("devices/{computer}/{kind}");
+        let answer = self.post(&path, json!({ "challenge": challenge })).await;
+        answer["code"].as_str().unwrap().into()
+    }
+
     /// The same request a browser would send if another website made it.
     pub async fn from_another_site(&self, path: &str) -> StatusCode {
         self.server

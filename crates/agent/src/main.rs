@@ -2,16 +2,15 @@
 //! the policy does not allow, carries access requests, and on Windows answers
 //! the kernel driver.
 
-#[cfg(windows)]
-mod driver;
 mod events;
-#[cfg(windows)]
-mod guard;
 mod judge;
 mod os;
 mod run;
 mod state;
 mod sync;
+mod task;
+#[cfg(windows)]
+mod windows;
 
 use std::{
     path::{Path, PathBuf},
@@ -20,12 +19,12 @@ use std::{
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
-use proto::policy::Mode;
 
 use events::{Pending, spool};
 use judge::Judge;
 use state::Agent;
-use sync::{Enrollment, Report, check_in, enroll, request_access};
+use sync::{Enrollment, Report, enroll};
+use task::Task;
 
 /// Keeps this computer to its list of approved programs.
 #[derive(Parser)]
@@ -55,23 +54,22 @@ enum Command {
     },
     /// Keep checking in, and answer the driver.
     Run,
-    /// Check in once.
-    Sync,
-    /// Show the policy in use.
-    Status,
-    /// Show how the policy judges one file.
-    Check { path: PathBuf },
-    /// Ask for a program to be approved.
-    Request {
-        path: PathBuf,
-        /// Why you need it.
+    /// Install the driver and the agent on this computer, and enroll it.
+    #[cfg(windows)]
+    Install(windows::install::Options),
+    /// Remove everything that `install` added.
+    #[cfg(windows)]
+    Uninstall {
+        /// An unlock code, needed while tamper protection is on.
         #[arg(long)]
-        reason: String,
+        code: Option<String>,
     },
-    /// Start an offline recovery.
-    Challenge,
-    /// Finish an offline recovery with a code from an admin.
-    Recover { code: String },
+    /// Started by Windows.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Service,
+    #[command(flatten)]
+    Task(Task),
     /// Lab only: start a program through the policy check, without a driver.
     Exec {
         program: PathBuf,
@@ -81,10 +79,10 @@ enum Command {
 }
 
 fn default_folder() -> PathBuf {
-    match std::env::var_os("ProgramData") {
-        Some(folder) if cfg!(windows) => Path::new(&folder).join("EndpointAllowlist"),
-        _ => "/var/lib/endpoint-allowlist".into(),
-    }
+    #[cfg(windows)]
+    return windows::install::folder().join("data");
+    #[cfg(not(windows))]
+    "/var/lib/endpoint-allowlist".into()
 }
 
 /// The exit code for a program that the policy blocked.
@@ -121,62 +119,27 @@ fn execute(dir: &Path, command: Command) -> Result<ExitCode> {
             println!("enrolled");
         }
         Command::Run => run::run(dir)?,
-        Command::Sync => drop(check_in(dir, &Report::default())?),
-        Command::Status => status(dir)?,
-        Command::Check { path } => {
-            let judge = Judge::load(dir)?;
-            let file = os::inspect(&path)?;
-            let decision = judge.decide(&file);
-            println!("sha256:    {}", file.sha256);
-            for signer in &file.signers {
-                println!("signed by: {}", signer.publisher);
-                println!("issuer:    {}", signer.issuer_tbs);
-            }
-            println!(
-                "decision:  {} ({})",
-                if decision.allowed { "allow" } else { "deny" },
-                decision.rule_id.as_deref().unwrap_or("no rule")
-            );
-        }
-        Command::Request { path, reason } => {
-            let id = request_access(dir, &path, &reason)?;
-            println!("request {id} will be sent at the next check-in");
-        }
-        Command::Challenge => {
-            let (device, challenge) = Agent::challenge(dir)?;
-            println!("computer:  {device}\nchallenge: {challenge}");
-        }
-        Command::Recover { code } => {
-            Agent::recover(dir, &code)?;
-            println!("blocking is off until the next policy arrives");
-        }
+        #[cfg(windows)]
+        Command::Install(options) => windows::install::install(&options)?,
+        #[cfg(windows)]
+        Command::Uninstall { code } => windows::install::uninstall(code)?,
+        #[cfg(windows)]
+        Command::Service => windows::service::run()?,
+        Command::Task(task) => print!("{}", perform(dir, task.absolute()?)?),
         Command::Exec { program, arguments } => return lab_exec(dir, &program, &arguments),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn status(dir: &Path) -> Result<()> {
-    let agent = Agent::load(dir)?;
-    let policy = agent.policy();
-    println!("computer: {}", agent.state.device_id);
-    match &policy {
-        Ok(policy) => println!(
-            "policy:   version {}, {} rules, {}",
-            policy.version,
-            policy.rules.len(),
-            policy.mode.as_str()
-        ),
-        Err(error) => println!("policy:   none in use: {error:#}"),
+/// Hands the task to the service where there is one.
+fn perform(dir: &Path, task: Task) -> Result<String> {
+    #[cfg(windows)]
+    if dir == default_folder()
+        && let Some(answer) = windows::pipe::ask(&task)?
+    {
+        return Ok(answer);
     }
-    let mode = agent.mode(policy.as_ref().ok());
-    println!("mode:     {}", mode.as_str());
-    if mode != Mode::Enforce {
-        println!("          nothing is being blocked");
-    }
-    for (id, status) in &agent.state.requests {
-        println!("request:  {id} {status}");
-    }
-    Ok(())
+    task.perform(dir, &Report::default())
 }
 
 /// Shows the whole flow with real programs on any system. It only covers

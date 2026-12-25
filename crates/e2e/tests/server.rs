@@ -106,6 +106,14 @@ async fn real_computers_can_never_be_set_to_block() {
         .await;
     assert!(forced.is_err());
 
+    // Tamper protection is for lab groups only, like blocking.
+    let path = format!("groups/{office}/protect");
+    let (status, _) = admin.try_post(&path, json!({"protect": true})).await;
+    assert_eq!(status, 400);
+    let forced = sqlx::query("UPDATE groups SET protect=true WHERE NOT lab");
+    assert!(forced.execute(&server.db).await.is_err());
+    admin.protect(&lab, true).await;
+
     // A real computer cannot join a lab group, nor the reverse.
     for (group, lab) in [(&lab, false), (&office, true)] {
         let request = json!({

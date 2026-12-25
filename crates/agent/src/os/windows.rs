@@ -23,8 +23,8 @@ use windows_sys::Win32::{
             CertGetCertificateContextProperty, CertGetNameStringW, szOID_COMMON_NAME,
         },
         DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
-        PROTECTED_DACL_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED, SetFileSecurityW,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_PRIVILEGE_ENABLED,
+        SetFileSecurityW, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
         WinTrust::{
             WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
             WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG,
@@ -40,37 +40,58 @@ pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
+/// A Windows security descriptor that admits only SYSTEM and administrators.
+pub struct Permissions(PSECURITY_DESCRIPTOR);
+
+impl Permissions {
+    pub fn administrators_only() -> Result<Self> {
+        let rules = wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        let mut descriptor = null_mut();
+        // SAFETY: the text ends in zero, and the result is freed on drop.
+        let done = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                rules.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        ensure!(done != 0, std::io::Error::last_os_error());
+        Ok(Self(descriptor))
+    }
+
+    pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+}
+
+impl Drop for Permissions {
+    fn drop(&mut self) {
+        // SAFETY: allocated by the conversion and freed once.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
 /// Leaves only SYSTEM and administrators with access, and stops the folder
 /// inheriting anything wider from its parent.
 pub fn protect_folder(folder: &Path) -> Result<()> {
-    let rules = wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    let permissions = Permissions::administrators_only()?;
     let folder = wide(folder);
-    let mut descriptor = null_mut();
-    // SAFETY: both strings end in zero and outlive the calls.
+    // SAFETY: the path ends in zero, and the descriptor is live.
     let done = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            rules.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        ) != 0
-            && SetFileSecurityW(
-                folder.as_ptr(),
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                descriptor,
-            ) != 0
+        SetFileSecurityW(
+            folder.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            permissions.as_ptr(),
+        )
     };
-    let error = std::io::Error::last_os_error();
-    // SAFETY: allocated by the conversion above, or null.
-    unsafe { LocalFree(descriptor) };
-    ensure!(done, error);
+    ensure!(done != 0, std::io::Error::last_os_error());
     Ok(())
 }
 
-/// Lets this process read files whose permissions leave it out. Without it, such
-/// files could not be checked and so could not run.
-pub fn read_protected_files() -> Result<()> {
-    let name = wide("SeBackupPrivilege");
+/// Switches on a right that this process holds but does not use by default.
+pub fn enable_privilege(name: &str) -> Result<()> {
+    let name = wide(name);
     // SAFETY: plain calls with valid out-pointers.
     unsafe {
         let mut token = null_mut();

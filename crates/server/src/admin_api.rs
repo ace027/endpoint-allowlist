@@ -9,7 +9,10 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use proto::policy::{File, Mode, Rule, Signer};
+use proto::{
+    policy::{File, Mode, Rule, Signer},
+    sign::Purpose,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{FromRow, types::Json as Db};
@@ -105,12 +108,14 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/groups/{id}/versions", get(list_versions))
         .route("/groups/{id}/unapproved", get(list_unapproved))
         .route("/groups/{id}/mode", post(set_mode))
+        .route("/groups/{id}/protect", post(set_protect))
         .route("/groups/{id}/rollback", post(rollback))
         .route("/groups/{id}/tokens", post(create_token))
         .route("/rules/{id}/revoke", post(revoke_rule))
         .route("/devices", get(list_devices))
         .route("/devices/{id}/revoke", post(revoke_device))
         .route("/devices/{id}/recovery", post(recovery))
+        .route("/devices/{id}/unlock", post(unlock))
         .route("/requests", get(list_requests))
         .route("/requests/{device}/{id}/decide", post(decide))
         .route("/audit", get(list_audit))
@@ -212,7 +217,7 @@ macro_rules! list {
 async fn list_groups(State(app): Shared, _: Actor) -> Result<Json<Value>> {
     list!(
         app,
-        "SELECT g.id, g.name, g.lab, g.mode, g.current_version,
+        "SELECT g.id, g.name, g.lab, g.mode, g.protect, g.current_version,
            (SELECT count(*) FROM rules r WHERE r.group_id = g.id AND r.revoked_at IS NULL) AS rules,
            count(d.id) AS devices,
            count(d.id) FILTER (WHERE d.applied_version = g.current_version) AS up_to_date,
@@ -261,7 +266,7 @@ async fn list_devices(
     list!(
         app,
         "SELECT d.id, d.hostname, d.platform, d.lab, d.agent_version, d.applied_version,
-           d.applied_mode, d.driver, d.last_error, d.duplicate_at, d.last_seen, d.revoked_at,
+           d.applied_mode, d.driver, d.protection, d.last_error, d.duplicate_at, d.last_seen, d.revoked_at,
            g.name AS group_name, g.current_version
          FROM devices d JOIN groups g ON g.id = d.group_id
          WHERE d.id > $1 AND ($2 = '' OR d.group_id = $2)
@@ -408,6 +413,22 @@ async fn set_mode(
 }
 
 #[derive(Deserialize)]
+struct NewProtect {
+    protect: bool,
+}
+
+async fn set_protect(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+    Json(input): Json<NewProtect>,
+) -> Result<Json<Value>> {
+    let actor = actor.needs(Role::Admin)?;
+    app.store.set_protect(actor, &group, input.protect).await?;
+    Ok(done())
+}
+
+#[derive(Deserialize)]
 struct NewRules {
     rules: Vec<Rule>,
 }
@@ -482,7 +503,7 @@ async fn revoke_device(
 }
 
 #[derive(Deserialize)]
-struct Recovery {
+struct Challenge {
     challenge: String,
 }
 
@@ -490,14 +511,33 @@ async fn recovery(
     State(app): Shared,
     actor: Actor,
     Path(device): Path<String>,
-    Json(input): Json<Recovery>,
+    Json(input): Json<Challenge>,
+) -> Result<Json<Value>> {
+    code(&app, &actor, Purpose::Recovery, &device, &input).await
+}
+
+async fn unlock(
+    State(app): Shared,
+    actor: Actor,
+    Path(device): Path<String>,
+    Json(input): Json<Challenge>,
+) -> Result<Json<Value>> {
+    code(&app, &actor, Purpose::Unlock, &device, &input).await
+}
+
+async fn code(
+    app: &App,
+    actor: &Actor,
+    purpose: Purpose,
+    device: &str,
+    input: &Challenge,
 ) -> Result<Json<Value>> {
     let actor = actor.needs(Role::Admin)?;
     let code = app
         .store
-        .recovery_code(actor, &device, &input.challenge)
+        .code(actor, purpose, device, &input.challenge)
         .await?;
-    Ok(Json(json!({"code": code})))
+    Ok(Json(json!({ "code": code })))
 }
 
 #[derive(Deserialize)]

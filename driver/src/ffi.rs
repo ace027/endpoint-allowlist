@@ -5,6 +5,7 @@
     non_snake_case,
     non_upper_case_globals,
     dead_code,
+    unused_imports,
     unsafe_op_in_unsafe_fn,
     improper_ctypes,
     clippy::all
@@ -20,7 +21,9 @@ pub const STATUS_ACCESS_DENIED: NTSTATUS = 0xC000_0022_u32 as i32;
 pub const STATUS_PORT_DISCONNECTED: NTSTATUS = 0xC000_0037_u32 as i32;
 pub const STATUS_REVISION_MISMATCH: NTSTATUS = 0xC000_0059_u32 as i32;
 pub const STATUS_FLT_DO_NOT_ATTACH: NTSTATUS = 0xC01C_000F_u32 as i32;
+pub const STATUS_FLT_DO_NOT_DETACH: NTSTATUS = 0xC01C_0010_u32 as i32;
 
+pub const MJ_CREATE: u8 = 0x00;
 pub const MJ_WRITE: u8 = 0x04;
 pub const MJ_SET_INFORMATION: u8 = 0x06;
 pub const MJ_FILE_SYSTEM_CONTROL: u8 = 0x0d;

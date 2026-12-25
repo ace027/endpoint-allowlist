@@ -21,10 +21,30 @@ use crate::policy::Bundle;
 // purpose can never be used for another.
 const POLICY: &str = "endpoint-allowlist/policy/v1\n";
 const RECOVERY: &str = "endpoint-allowlist/recovery/v1\n";
+const UNLOCK: &str = "endpoint-allowlist/unlock/v1\n";
 const REQUEST: &str = "endpoint-allowlist/request/v1\n";
 
 fn with_purpose(purpose: &str, message: &[u8]) -> Vec<u8> {
     [purpose.as_bytes(), message].concat()
+}
+
+/// What a one-time code lets a person do at one computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Purpose {
+    /// Stop blocking until the next policy.
+    Recovery,
+    /// Switch off tamper protection for a while, to repair or uninstall.
+    Unlock,
+}
+
+impl Purpose {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Recovery => RECOVERY,
+            Self::Unlock => UNLOCK,
+        }
+    }
 }
 
 /// A signed policy. The payload is kept as the exact bytes that were signed, so
@@ -91,9 +111,11 @@ impl PrivateKey {
 
     /// Makes a code a person can read out or type in. It is only a signature:
     /// the agent already knows the computer and challenge it must cover.
-    pub fn sign_recovery(&self, device_id: &str, challenge: &str) -> String {
+    pub fn sign_code(&self, purpose: Purpose, device_id: &str, challenge: &str) -> String {
         let message = format!("{device_id}\n{challenge}");
-        let signature: Signature = self.0.sign(&with_purpose(RECOVERY, message.as_bytes()));
+        let signature: Signature = self
+            .0
+            .sign(&with_purpose(purpose.prefix(), message.as_bytes()));
         let text = BASE32_NOPAD.encode(&signature.to_bytes());
         text.as_bytes()
             .chunks(5)
@@ -135,20 +157,29 @@ impl PublicKey {
         })
     }
 
-    pub fn verify_recovery(&self, device_id: &str, challenge: &str, code: &str) -> Result<()> {
+    pub fn verify_code(
+        &self,
+        purpose: Purpose,
+        device_id: &str,
+        challenge: &str,
+        code: &str,
+    ) -> Result<()> {
         let clean: String = code
             .chars()
             .filter(|c| *c != '-' && !c.is_whitespace())
             .map(|c| c.to_ascii_uppercase())
             .collect();
-        let invalid = || anyhow!("that recovery code is not valid for this computer and challenge");
+        let invalid = || anyhow!("that code is not valid for this computer, challenge and purpose");
         let raw = BASE32_NOPAD
             .decode(clean.as_bytes())
             .map_err(|_| invalid())?;
         let signature = Signature::from_slice(&raw).map_err(|_| invalid())?;
         let message = format!("{device_id}\n{challenge}");
         self.0
-            .verify(&with_purpose(RECOVERY, message.as_bytes()), &signature)
+            .verify(
+                &with_purpose(purpose.prefix(), message.as_bytes()),
+                &signature,
+            )
             .map_err(|_| invalid())
     }
 }
@@ -166,6 +197,7 @@ mod tests {
             group_id: "g".into(),
             version: 1,
             mode: Mode::Audit,
+            protect: false,
             issued_at: Utc::now(),
             rules: vec![],
         })
@@ -199,16 +231,41 @@ mod tests {
     }
 
     #[test]
-    fn a_recovery_code_fits_one_computer_and_challenge() {
+    fn a_code_fits_one_computer_challenge_and_purpose() {
         let key = PrivateKey::generate();
         let public = key.public();
-        let code = key.sign_recovery("dev_1", "c1");
-        assert!(public.verify_recovery("dev_1", "c1", &code).is_ok());
+        let code = key.sign_code(Purpose::Recovery, "dev_1", "c1");
+        assert!(
+            public
+                .verify_code(Purpose::Recovery, "dev_1", "c1", &code)
+                .is_ok()
+        );
         let typed = format!(" {} ", code.to_lowercase().replace('-', " "));
-        assert!(public.verify_recovery("dev_1", "c1", &typed).is_ok());
-        assert!(public.verify_recovery("dev_2", "c1", &code).is_err());
-        assert!(public.verify_recovery("dev_1", "c2", &code).is_err());
-        assert!(public.verify_recovery("dev_1", "c1", "").is_err());
+        assert!(
+            public
+                .verify_code(Purpose::Recovery, "dev_1", "c1", &typed)
+                .is_ok()
+        );
+        assert!(
+            public
+                .verify_code(Purpose::Recovery, "dev_2", "c1", &code)
+                .is_err()
+        );
+        assert!(
+            public
+                .verify_code(Purpose::Recovery, "dev_1", "c2", &code)
+                .is_err()
+        );
+        assert!(
+            public
+                .verify_code(Purpose::Recovery, "dev_1", "c1", "")
+                .is_err()
+        );
+        assert!(
+            public
+                .verify_code(Purpose::Unlock, "dev_1", "c1", &code)
+                .is_err()
+        );
     }
 
     #[test]
