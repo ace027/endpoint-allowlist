@@ -9,10 +9,12 @@ permissions:
 env:
   GIT_DEFAULT_HASH: sha256
 jobs:
-  build:
+  # GitHub's Windows machines are thrown away after each job and start with
+  # test-signing on, so a driver signed with a certificate made here can load.
+  driver:
     runs-on: windows-2022
-    timeout-minutes: 20
-    defaults: { run: { shell: pwsh, working-directory: driver } }
+    timeout-minutes: 25
+    defaults: { run: { shell: pwsh } }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v5
@@ -20,33 +22,20 @@ jobs:
           path: |
             ~/.cargo/registry
             driver/target
-          key: driver-${{ hashFiles('driver/Cargo.lock', 'driver/Cargo.toml') }}
-      - run: cargo build --release
-      - name: Sign with a throwaway certificate, load and unload
+            target
+          key: driver-${{ hashFiles('Cargo.lock', 'driver/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: driver-
+      - name: Build
         run: |
-          $dll = "target\x86_64-pc-windows-msvc\release\allowlist.dll"
-          Copy-Item $dll "$env:RUNNER_TEMP\allowlist.sys"
-          $sys = "$env:RUNNER_TEMP\allowlist.sys"
-          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Allowlist CI test" -CertStoreLocation Cert:\LocalMachine\My
-          foreach ($store in 'Root','TrustedPublisher') {
-            $s = [System.Security.Cryptography.X509Certificates.X509Store]::new($store,'LocalMachine'); $s.Open('ReadWrite'); $s.Add($cert); $s.Close()
-          }
-          $signtool = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10*\x64\signtool.exe" | Select-Object -Last 1).FullName
-          & $signtool sign /v /fd SHA256 /sm /sha1 $cert.Thumbprint $sys; if ($LASTEXITCODE) { exit 1 }
-          Copy-Item $sys C:\Windows\System32\drivers\allowlist.sys
-          sc.exe create allowlist type= filesys start= demand binPath= system32\drivers\allowlist.sys group= "FSFilter Activity Monitor" depend= FltMgr
-          $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\allowlist'
-          foreach ($i in "$k\Instances", "$k\Parameters\Instances") {
-            New-Item "$i\Default" -Force | Out-Null
-            Set-ItemProperty $i DefaultInstance Default
-            Set-ItemProperty "$i\Default" Altitude '385210.4711'
-            Set-ItemProperty "$i\Default" Flags 0 -Type DWord
-          }
-          fltmc load allowlist; if ($LASTEXITCODE) { Get-WinEvent -LogName Microsoft-Windows-CodeIntegrity/Operational -MaxEvents 5 | Format-List; Get-WinEvent -LogName System -MaxEvents 5 | Format-List; exit 1 }
-          fltmc filters; fltmc instances -f allowlist
-          cmd /c "echo still running"
-          fltmc unload allowlist; if ($LASTEXITCODE) { exit 1 }
-          fltmc filters
-      - name: Keep the lock file visible
-        if: always()
-        run: Get-Content Cargo.lock | Select-String -Context 0,1 '^name = "(bindgen|wdk-build)"'
+          $driver = Start-Process cargo -ArgumentList 'build','--release','--locked' -WorkingDirectory driver -NoNewWindow -PassThru
+          cargo build --workspace --bins --tests --locked; $rest = $LASTEXITCODE
+          $driver.WaitForExit(); if ($rest -or $driver.ExitCode) { exit 1 }
+      - name: Start PostgreSQL
+        run: |
+          $service = Get-Service postgresql* ; Set-Service $service.Name -StartupType Manual; Start-Service $service.Name
+          "DATABASE_URL=postgres://postgres:root@127.0.0.1:5432/postgres" >> $env:GITHUB_ENV
+      - name: Load the driver
+        run: ./scripts/load-test-driver.ps1
+      - name: Test
+        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
+        run: cargo test --locked -p e2e --test driver -- --ignored --nocapture

@@ -250,7 +250,7 @@ pub struct Agent {
 }
 
 /// The agent sits in the build folder, somewhere above this test program.
-fn agent_program() -> PathBuf {
+pub fn agent_program() -> PathBuf {
     let name = format!("allowlist-agent{}", std::env::consts::EXE_SUFFIX);
     std::env::current_exe()
         .unwrap()
