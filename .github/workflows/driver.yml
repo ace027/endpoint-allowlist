@@ -4,6 +4,10 @@ on:
     branches: [first-version]
 permissions:
   contents: read
+# This repository uses SHA-256 object names, and the checkout action does not
+# detect that by itself.
+env:
+  GIT_DEFAULT_HASH: sha256
 jobs:
   build:
     runs-on: windows-2022
