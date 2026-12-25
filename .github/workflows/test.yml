@@ -2,6 +2,9 @@ name: Test
 on:
   push:
     branches: [first-version]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 env:
