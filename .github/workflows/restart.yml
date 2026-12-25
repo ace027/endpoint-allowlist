@@ -1,12 +1,35 @@
 name: Restart
 on:
   push:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
 jobs:
-  probe:
+  vm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 30
     steps:
-      - run: |
-          ls -l /dev/kvm; nproc; free -g; df -h / /mnt; lsblk
-          grep -oE 'vmx|svm' /proc/cpuinfo | sort | uniq -c
-          which qemu-system-x86_64 qemu-img virt-customize; ls /usr/share/OVMF 2>&1 | head
+      - uses: actions/checkout@v7
+      - name: Get ready
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ntfs-3g netpbm netcat-openbsd > /dev/null
+          df -h /
+      - name: Start Windows
+        run: time ./scripts/vm/make.sh "$RUNNER_TEMP/vm"
+      - name: Wait for it
+        run: |
+          cd "$RUNNER_TEMP/vm"
+          for i in $(seq 90); do
+            if ssh -i key -o StrictHostKeyChecking=no -o ConnectTimeout=5 -p 2222 Administrator@127.0.0.1 'ver & bcdedit & type C:\lab\setup.log & sc query sshd' 2> ssh.log; then echo "after $SECONDS s"; exit 0; fi
+            sleep 5
+          done
+          tail -3 ssh.log; exit 1
+      - name: Show the screen
+        if: always()
+        run: ./scripts/vm/screen.sh "$RUNNER_TEMP/vm"; df -h /
