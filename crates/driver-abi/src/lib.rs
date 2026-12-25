@@ -158,6 +158,10 @@ pub struct VerdictReply {
     /// The `HOST_*` value of the program, or zero for any other program. Only
     /// used for [`ASK_START`] and [`ASK_HOST`].
     pub host: u32,
+    /// Always zero. It fills the reply up to a multiple of eight bytes, because
+    /// the agent sends it behind a header with that alignment, and the filter
+    /// manager refuses a reply of any other length.
+    pub reserved: u32,
 }
 
 /// Passed as the connection context on both ports. On the verdict port only
@@ -174,7 +178,7 @@ pub struct Hello {
 const _: () = assert!(size_of::<VerdictRequest>() == 40 + MAX_PATH_UNITS * 2);
 const _: () =
     assert!(size_of::<StartRequest>() == size_of::<VerdictRequest>() + MAX_COMMAND_UNITS * 2);
-const _: () = assert!(size_of::<VerdictReply>() == 12);
+const _: () = assert!(size_of::<VerdictReply>() == 16);
 const _: () = assert!(size_of::<Hello>() == 12);
 
 #[cfg(test)]

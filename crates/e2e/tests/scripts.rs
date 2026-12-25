@@ -35,7 +35,8 @@ impl Shell<'_> {
         };
         let mut command = Command::new(program);
         command.raw_arg(arguments).current_dir(self.0);
-        command.stdin(Stdio::null());
+        // Set by PowerShell 7 for itself, and wrong for the older one.
+        command.env_remove("PSModulePath").stdin(Stdio::null());
         command
     }
 

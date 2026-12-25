@@ -156,6 +156,7 @@ impl Driver {
                 version: ABI_VERSION,
                 verdict: if allow { VERDICT_ALLOW } else { VERDICT_DENY },
                 host,
+                reserved: 0,
             },
         };
         // SAFETY: the message is as long as stated.
