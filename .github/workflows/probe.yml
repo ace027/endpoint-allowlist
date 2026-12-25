@@ -1,0 +1,28 @@
+name: probe
+on: { push: { branches: [first-version] } }
+permissions: { contents: read }
+jobs:
+  probe:
+    strategy: { fail-fast: false, matrix: { os: [windows-2022, windows-2025] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference='Continue'
+          (Get-CimInstance Win32_OperatingSystem).Caption + ' ' + [Environment]::OSVersion.Version
+          'secure boot: ' + $(try { Confirm-SecureBootUEFI } catch { $_.Exception.Message })
+          bcdedit /enum '{current}'
+          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' | % Name
+          Test-Path 'C:\Program Files (x86)\Windows Kits\10\Include\*\km\fltKernel.h'
+          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter 'inf2cat.exe' | % FullName
+          & "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -all -property installationPath
+          fltmc
+          Get-Service | ? Name -match 'vmcompute|vmms' | ft -a
+          whoami /priv | findstr SeLoadDriver
+          (Get-CimInstance Win32_Processor).VirtualizationFirmwareEnabled
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: ls -l /dev/kvm; nproc; free -g; df -h /; df -h /mnt || true
