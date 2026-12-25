@@ -120,11 +120,12 @@ pub fn enable_privilege(name: &str) -> Result<()> {
 }
 
 /// Finds the verified signer of a file: first from a signature inside it, then
-/// from the catalogs that cover most of Windows itself.
+/// from the catalogs that cover most of Windows itself. Searching those needs
+/// Windows' certificate service.
 ///
 /// Revocation is not checked, because that needs the network and a program is
 /// waiting to start.
-pub fn signers(file: &mut fs::File, path: &Path) -> Vec<Signer> {
+pub fn signers(file: &mut fs::File, path: &Path, catalogs: bool) -> Vec<Signer> {
     let path = wide(path);
     if file.rewind().is_err() {
         return vec![];
@@ -132,11 +133,22 @@ pub fn signers(file: &mut fs::File, path: &Path) -> Vec<Signer> {
     let handle: HANDLE = file.as_raw_handle();
     embedded_signer(handle, &path)
         .or_else(|| {
+            if !catalogs {
+                return None;
+            }
             file.rewind().ok()?;
             catalog_signer(handle, &path)
         })
         .into_iter()
         .collect()
+}
+
+/// Whether a file that every Windows has can be found in the catalogs.
+pub fn can_search_catalogs() -> bool {
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let path = Path::new(&windows).join(r"System32\esent.dll");
+    fs::File::open(&path)
+        .is_ok_and(|file| catalog_signer(file.as_raw_handle(), &wide(&path)).is_some())
 }
 
 fn embedded_signer(file: HANDLE, path: &[u16]) -> Option<Signer> {

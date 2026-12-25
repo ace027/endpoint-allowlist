@@ -31,6 +31,8 @@ pub struct Shared {
     /// Files the driver asked about that could not be read.
     pub unreadable: Mutex<Vec<String>>,
     driver: Mutex<Driver>,
+    #[cfg(windows)]
+    pub known: crate::windows::known::Known,
     /// When an unlock code runs out. Kept in memory only, so a restart always
     /// ends it.
     unlocked: Mutex<Option<Instant>>,
@@ -155,6 +157,11 @@ impl Shared {
             log(format!("{} events were dropped", events.dropped));
             events.dropped = 0;
         }
+        drop(events);
+        #[cfg(windows)]
+        if let Err(error) = self.known.save() {
+            log(format!("signature checks were not saved: {error:#}"));
+        }
     }
 }
 
@@ -203,6 +210,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
         events: Mutex::default(),
         unreadable: Mutex::default(),
         driver: Mutex::default(),
+        #[cfg(windows)]
+        known: crate::windows::known::Known::load(dir),
         unlocked: Mutex::default(),
     });
     let watcher = shared.clone();

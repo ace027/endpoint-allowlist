@@ -1,7 +1,7 @@
 //! Answers the driver's questions.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -10,9 +10,13 @@ use std::{
     time::Duration,
 };
 
-use proto::policy::Mode;
+use anyhow::Result;
+use proto::policy::{File, Mode};
 
-use super::driver::{Driver, Question};
+use super::{
+    driver::{Driver, Question},
+    known::belongs_to_windows,
+};
 use crate::{
     judge::Judge,
     os,
@@ -34,6 +38,13 @@ pub fn keep_connected(shared: &Arc<Shared>) {
     if let Err(error) = os::enable_privilege("SeBackupPrivilege") {
         log(format!("some protected files cannot be checked: {error:#}"));
     }
+    let checking = shared.clone();
+    thread::spawn(move || {
+        loop {
+            check_again(&checking, &checking.known.look_for_catalogs());
+            thread::sleep(Duration::from_millis(500));
+        }
+    });
     let mut told = false;
     loop {
         match Driver::connect() {
@@ -130,17 +141,30 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
     let checked = path
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no usable path"))
-        .and_then(|path| {
-            let mut file = question.open(path)?;
-            os::inspect_open(&mut file, &global(path))
-        });
+        .and_then(|path| check(shared, question.open(path)?, path));
     let shown = path.as_deref().map_or_else(
         || "a file without a path".into(),
         |path| path.to_string_lossy(),
     );
     match checked {
-        Ok(file) => {
-            let (run, outcome) = judge.outcome(&judge.decide(&file));
+        Ok(Checked {
+            file,
+            complete,
+            of_windows,
+        }) => {
+            let decision = judge.decide(&file);
+            let (mut run, mut outcome) = judge.outcome(&decision);
+            if !complete && !decision.allowed && decision.rule_id.is_none() {
+                // Reporting it now would call a signed file unsigned.
+                outcome = None;
+                if let Some(path) = &path {
+                    shared.known.check_later(path);
+                }
+                if !run && of_windows {
+                    run = true;
+                    log(format!("allowed {shown}, a part of Windows, unchecked"));
+                }
+            }
             driver.answer(question, run);
             if !run {
                 log(format!(
@@ -163,8 +187,52 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
     }
 }
 
+struct Checked {
+    file: File,
+    /// False when the signature cannot be looked up yet, because Windows is
+    /// still starting.
+    complete: bool,
+    /// Whether an incomplete answer is about a part of Windows itself.
+    of_windows: bool,
+}
+
+fn check(shared: &Shared, mut file: std::fs::File, path: &Path) -> Result<Checked> {
+    let sha256 = os::hash(&mut file)?;
+    let (signers, complete) = shared.known.signers(&sha256, &mut file, &global(path));
+    Ok(Checked {
+        of_windows: !complete && belongs_to_windows(&file),
+        file: File { sha256, signers },
+        complete,
+    })
+}
+
+/// Reports, and remembers for the next start, what could not be checked while
+/// Windows was starting.
+fn check_again(shared: &Shared, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    for path in paths {
+        let checked = std::fs::File::open(global(path))
+            .map_err(Into::into)
+            .and_then(|file| check(shared, file, path));
+        // A file that is gone by now has nothing left to report.
+        let Ok(checked) = checked else { continue };
+        let judge = shared.judge();
+        let (_, outcome) = judge.outcome(&judge.decide(&checked.file));
+        if let Some(outcome) = outcome {
+            let shown = path.to_string_lossy().into_owned();
+            lock(&shared.events).see(checked.file, shown, outcome);
+        }
+    }
+    log(format!(
+        "{} files from the start of Windows were checked again",
+        paths.len()
+    ));
+}
+
 /// The form of a kernel path that ordinary Windows functions accept.
-fn global(path: &Path) -> std::path::PathBuf {
+fn global(path: &Path) -> PathBuf {
     let mut name = std::ffi::OsString::from(r"\\?\GLOBALROOT");
     name.push(path);
     name.into()

@@ -4,5 +4,6 @@
 mod driver;
 pub mod guard;
 pub mod install;
+pub mod known;
 pub mod pipe;
 pub mod service;

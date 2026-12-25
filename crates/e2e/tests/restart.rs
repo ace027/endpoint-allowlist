@@ -235,9 +235,24 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
     lab.settled("blocking").await;
     protected_and_blocking(&windows);
 
-    println!("A restart while blocking");
+    println!("A restart while blocking, with nothing remembered");
+    // As after an update of Windows: the agent has never seen these files, and
+    // Windows cannot look up their signatures until some of them have loaded.
+    let shown = windows.works(&format!("{AGENT} challenge"));
+    let challenge = shown.trim().rsplit(' ').next().unwrap();
+    let computer = lab.computer().await["id"].as_str().unwrap().to_owned();
+    let code = admin.code(&computer, "unlock", challenge).await;
+    windows.works(&format!("{AGENT} unlock {code}"));
+    until("the agent stops", lab.patience, async || {
+        windows.run("sc.exe stop allowlist-agent");
+        windows.state("allowlist-agent") == "STOPPED"
+    })
+    .await;
+    windows.works(r#"del "C:\Program Files\EndpointAllowlist\data\signers.json""#);
     windows.restart_politely().await;
     heard_from(&lab, "blocking").await;
+    let log = windows.agent_log();
+    assert!(log.contains("a part of Windows, unchecked"), "{log}");
     protected_and_blocking(&windows);
 
     println!("A sudden loss of power while blocking");
