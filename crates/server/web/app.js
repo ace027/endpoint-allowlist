@@ -157,11 +157,16 @@ async function groupPage(group) {
     : [`Anything signed by ${rule.signer.publisher}`, el("span", { className: "sub" }, `Issuer ${rule.signer.issuer_tbs}`)];
   return [
     button("All groups", () => go("groups"), "quiet"),
-    el("div", { className: "bar" }, el("h1", {}, group.name), modeTag(group.mode), group.lab && tag("Lab"), `Policy version ${group.current_version}`),
+    el("div", { className: "bar" }, el("h1", {}, group.name), modeTag(group.mode), group.lab && tag("Lab"), group.protect && tag("Tamper protection", "good"), `Policy version ${group.current_version}`),
     can("admin") && el("div", { className: "bar" },
       group.mode !== "learning" && button("Switch to learning", setMode("learning", "Computers record new programs and block nothing.")),
       group.mode !== "audit" && button("Switch to audit", setMode("audit", "Computers record what would have been blocked and block nothing.")),
       group.lab && group.mode !== "enforce" && button("Switch to blocking", setMode("enforce", `Computers will block everything without a rule. ${unapproved.length} files seen in this group have no rule yet.`)),
+      group.lab && button(group.protect ? "Turn off tamper protection" : "Turn on tamper protection", async () => {
+        const text = group.protect ? "Administrators of these computers will be able to stop or remove the agent again."
+          : "Administrators of these computers will need an unlock code to stop, change or remove the agent.";
+        if (await ask(group.protect ? "Turn off tamper protection?" : "Turn on tamper protection?", text, [], group.protect ? "Turn off" : "Turn on")) act(() => api(`${base}/protect`, { protect: !group.protect }), "Tamper protection changed.");
+      }),
       button("New enrollment token", async () => {
         const answer = await ask("New enrollment token", "Computers use it once each to join this group.",
           [["uses", "How many computers", { type: "number", min: 1, max: 100000, value: 1 }], ["hours", "Expires after how many hours", { type: "number", min: 1, max: 720, value: 24 }]], "Create token");
@@ -212,16 +217,20 @@ async function computers() {
     table(["Computer", "Group", "State", "Mode", "Last check-in", ""], list.map((d) => [
       [d.hostname, el("span", { className: "sub" }, `${d.platform}, ${d.id}`)], d.group_name,
       [state(d), d.last_error && el("span", { className: "sub" }, d.last_error)],
-      [modeTag(d.applied_mode), d.driver && el("span", { className: "sub" }, `Driver ${d.driver}`)], date(d.last_seen),
+      [modeTag(d.applied_mode), d.driver && el("span", { className: "sub" }, `Driver ${d.driver}`),
+        d.protection && el("span", { className: "sub" }, `Tamper protection ${d.protection}`)], date(d.last_seen),
       can("admin") && !d.revoked_at && el("div", { className: "actions" },
-        button("Recovery code", async () => {
-          const answer = await ask("Recovery code", "Run the challenge command on the computer, then type what it shows.", [["challenge", "Challenge"]], "Make code");
+        ...[
+          ["recovery", "Recovery code", "It works once, on this computer only, and turns blocking off until the next policy."],
+          ["unlock", "Unlock code", "It works once, on this computer only, and turns tamper protection off for one hour."],
+        ].map(([kind, title, effect]) => button(title, async () => {
+          const answer = await ask(title, "Run the challenge command on the computer, then type what it shows.", [["challenge", "Challenge"]], "Make code");
           if (!answer) return;
           try {
-            const { code } = await api(`devices/${d.id}/recovery`, answer);
-            reveal("Recovery code", "It works once, on this computer only, and turns blocking off until the next policy.", code);
+            const { code } = await api(`devices/${d.id}/${kind}`, answer);
+            reveal(title, effect, code);
           } catch (error) { notify(error.message, "bad"); }
-        }),
+        })),
         button("Remove", async () => {
           if (await ask(`Remove ${d.hostname}?`, "The server will stop accepting this computer. It must enroll again to come back.", [], "Remove")) act(() => api(`devices/${d.id}/revoke`, {}), "Computer removed.");
         })),

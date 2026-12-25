@@ -20,6 +20,7 @@
 mod context;
 mod ffi;
 mod ports;
+mod protect;
 
 use core::{
     ffi::c_void,
@@ -61,10 +62,11 @@ pub unsafe extern "system" fn DriverEntry(
 ) -> NTSTATUS {
     // Callbacks are copied by the filter manager, so these may live on the stack.
     let operations = [
+        operation(MJ_CREATE, protect::before_open, Some(protect::after_open)),
         operation(MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION, before_section, None),
         operation(MJ_WRITE, before_change, Some(after_change)),
         operation(MJ_PREPARE_MDL_WRITE, before_change, Some(after_change)),
-        operation(MJ_SET_INFORMATION, before_change, Some(after_change)),
+        operation(MJ_SET_INFORMATION, before_information, Some(after_change)),
         operation(MJ_FILE_SYSTEM_CONTROL, before_change, Some(after_change)),
         FLT_OPERATION_REGISTRATION {
             MajorFunction: MJ_OPERATION_END,
@@ -82,6 +84,11 @@ pub unsafe extern "system" fn DriverEntry(
     registration.OperationRegistration = operations.as_ptr();
     registration.FilterUnloadCallback = Some(unload);
     registration.InstanceSetupCallback = Some(attach);
+    registration.InstanceQueryTeardownCallback = Some(protect::before_detach);
+    // The service manager cannot be refused, so it is not offered a stop. The
+    // filter manager asks first.
+    const NO_SERVICE_STOP: u32 = 1;
+    registration.Flags = NO_SERVICE_STOP;
 
     let mut filter = null_mut();
     // SAFETY: `registration` and all it points to outlive the call.
@@ -92,7 +99,11 @@ pub unsafe extern "system" fn DriverEntry(
     FILTER.store(filter, SeqCst);
 
     // SAFETY: the filter was just registered.
-    let mut status = unsafe { ports::open(filter) };
+    let mut status = unsafe { protect::start(driver) };
+    if status >= 0 {
+        // SAFETY: as above.
+        status = unsafe { ports::open(filter) };
+    }
     if status >= 0 {
         // SAFETY: as above.
         status = unsafe { FltStartFiltering(filter) };
@@ -101,18 +112,24 @@ pub unsafe extern "system" fn DriverEntry(
         // SAFETY: undoes the registration above; nothing else uses it yet.
         unsafe {
             ports::close();
+            protect::stop();
             FltUnregisterFilter(filter);
         }
     }
     status
 }
 
-unsafe extern "C" fn unload(_flags: FLT_FILTER_UNLOAD_FLAGS) -> NTSTATUS {
+unsafe extern "C" fn unload(flags: FLT_FILTER_UNLOAD_FLAGS) -> NTSTATUS {
+    const MANDATORY: u32 = 1;
+    if flags & MANDATORY == 0 && protect::ON.load(SeqCst) {
+        return STATUS_FLT_DO_NOT_DETACH;
+    }
     MODE.store(MODE_OFF, SeqCst);
     // SAFETY: closing the ports first ends any wait for a verdict, and
     // unregistering waits for the callbacks still running.
     unsafe {
         ports::close();
+        protect::stop();
         FltUnregisterFilter(FILTER.load(SeqCst));
     }
     STATUS_SUCCESS
@@ -276,6 +293,21 @@ fn is_network(objects: &FLT_RELATED_OBJECTS) -> bool {
     // SAFETY: the buffer is larger than the fixed part and was zeroed.
     let properties = unsafe { &*addr_of_mut!(buffer).cast::<FLT_VOLUME_PROPERTIES>() };
     properties.DeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM
+}
+
+/// Renaming is checked against the protected files first.
+unsafe extern "C" fn before_information(
+    data: PFLT_CALLBACK_DATA,
+    objects: PCFLT_RELATED_OBJECTS,
+    completion: *mut PVOID,
+) -> FLT_PREOP_CALLBACK_STATUS {
+    // SAFETY: the filter manager passes valid pointers for this operation.
+    unsafe {
+        if protect::moves_protected_file(data, &*objects) {
+            return protect::refuse(data);
+        }
+        before_change(data, objects, completion)
+    }
 }
 
 /// Runs before anything that can change a file's contents.

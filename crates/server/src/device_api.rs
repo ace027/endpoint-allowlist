@@ -192,7 +192,7 @@ pub async fn checkin(
     // request cannot both pass, even on different servers.
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE devices SET seq=$2, last_seen=now(), agent_version=$3, applied_version=$4,
-           applied_mode=$5, driver=$6, last_error=$7
+           applied_mode=$5, driver=$6, last_error=$7, protection=$8
          WHERE id=$1 AND seq < $2 AND revoked_at IS NULL RETURNING batch_seq",
     )
     .bind(device)
@@ -202,6 +202,7 @@ pub async fn checkin(
     .bind(request.applied_mode.map_or("", Mode::as_str))
     .bind(clean(&request.driver, 20))
     .bind(clean(&request.error, 500))
+    .bind(clean(&request.protection, 20))
     .fetch_optional(&mut *tx)
     .await?;
     let Some((last_batch,)) = updated else {

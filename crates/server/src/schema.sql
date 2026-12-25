@@ -8,6 +8,9 @@ CREATE TABLE IF NOT EXISTS groups (
   -- The last line of defence for "never block on a real computer".
   CONSTRAINT enforce_only_in_lab CHECK (mode <> 'enforce' OR lab)
 );
+-- Stops administrators of a computer from switching the agent off.
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS protect boolean NOT NULL DEFAULT false
+  CONSTRAINT protect_only_in_lab CHECK (NOT protect OR lab);
 
 CREATE TABLE IF NOT EXISTS rules (
   id         text PRIMARY KEY,
@@ -61,6 +64,7 @@ CREATE TABLE IF NOT EXISTS devices (
   last_seen       timestamptz,
   revoked_at      timestamptz
 ) WITH (fillfactor = 70);
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS protection text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS devices_group ON devices (group_id, id);
 
 CREATE TABLE IF NOT EXISTS files (

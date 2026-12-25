@@ -60,11 +60,6 @@ impl Client {
                 RootCerts::Specific(Arc::new(certificates))
             }
         };
-        let provider = if cfg!(windows) {
-            TlsProvider::NativeTls
-        } else {
-            TlsProvider::Rustls
-        };
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(60)))
             // The server never redirects agents, so a redirect is a mistake or
@@ -75,7 +70,7 @@ impl Client {
             .proxy(None)
             .tls_config(
                 TlsConfig::builder()
-                    .provider(provider)
+                    .provider(TlsProvider::Rustls)
                     .root_certs(roots)
                     .build(),
             )
@@ -170,18 +165,17 @@ pub fn enroll(dir: &Path, options: Enrollment) -> Result<()> {
 }
 
 /// Queues an access request for the next check-in and returns its ID.
-pub fn request_access(dir: &Path, path: &Path, reason: &str) -> Result<String> {
+pub fn request_access(dir: &Path, path: &Path, reason: &str, user: &str) -> Result<String> {
     ensure!(
         !reason.trim().is_empty(),
         "give a reason, so the approver can decide"
     );
     Agent::load(dir)?;
-    let path = std::path::absolute(path)?;
     let request = AccessRequest {
         id: random_hex(12),
-        file: os::inspect(&path)?,
+        file: os::inspect(path)?,
         path: path.to_string_lossy().into_owned(),
-        user: os::user_name(),
+        user: user.into(),
         reason: reason.into(),
     };
     let folder = dir.join("requests");
@@ -215,6 +209,7 @@ fn waiting_requests(folder: &Path) -> Result<Vec<AccessRequest>> {
 #[derive(Default)]
 pub struct Report {
     pub driver: String,
+    pub protection: String,
     pub error: String,
 }
 
@@ -242,6 +237,7 @@ impl Agent {
             applied_version: policy.as_ref().map_or(0, |policy| policy.version),
             applied_mode: policy.as_ref().ok().map(|policy| self.mode(Some(policy))),
             driver: report.driver.clone(),
+            protection: report.protection.clone(),
             error,
             batch_seq: batch.seq,
             events: batch.events.clone(),

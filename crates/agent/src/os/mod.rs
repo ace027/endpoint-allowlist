@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{protect_folder, read_protected_files, signers, wide};
+pub use windows::{Permissions, enable_privilege, protect_folder, signers, wide};
 
 #[cfg(not(windows))]
 mod other {

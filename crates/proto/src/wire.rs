@@ -99,6 +99,9 @@ pub struct CheckinRequest {
     /// `off`, `watching` or `blocking`, or empty where there is no driver.
     #[serde(default)]
     pub driver: String,
+    /// `on`, `off` or `unlocked`, or empty where there is no driver.
+    #[serde(default)]
+    pub protection: String,
     #[serde(default)]
     pub error: String,
     #[serde(default)]

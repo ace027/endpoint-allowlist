@@ -76,6 +76,11 @@ async fn learn_request_approve_block_and_recover() {
     let path = format!("devices/{}/recovery", agent.id());
     let answer = admin.post(&path, json!({"challenge": challenge})).await;
     let code = answer["code"].as_str().unwrap();
+    let unlock = admin.code(&agent.id(), "unlock", challenge).await;
+    assert!(
+        !agent.run(&["recover", &unlock]).await.status.success(),
+        "an unlock code does not stop blocking"
+    );
     agent.ok(&["recover", code]).await;
     assert_eq!(agent.exec(&game).await, 8);
     assert!(

@@ -7,12 +7,13 @@ use core::{
     ffi::c_void,
     mem::{size_of, zeroed},
     ptr::{null_mut, read_unaligned},
+    slice,
     sync::atomic::Ordering::SeqCst,
 };
 
 use driver_abi::*;
 
-use crate::{AGENT, EPOCH, FILTER, MODE, ffi::*, test_signing_is_on};
+use crate::{AGENT, EPOCH, FILTER, MODE, ffi::*, protect, test_signing_is_on};
 
 const TAG: u32 = u32::from_le_bytes(*b"AlwM");
 const COMMAND_CONNECTIONS: i32 = 4;
@@ -36,7 +37,7 @@ pub enum Answer {
     NoAgent,
 }
 
-fn utf16<const N: usize>(text: &str) -> [u16; N] {
+pub fn utf16<const N: usize>(text: &str) -> [u16; N] {
     let mut units = [0; N];
     for (unit, byte) in units.iter_mut().zip(text.bytes()) {
         *unit = u16::from(byte);
@@ -148,6 +149,9 @@ unsafe extern "C" fn agent_connected(
     if let Err(status) = hello(context, size) {
         return status;
     }
+    if !protect::may_be_agent() {
+        return STATUS_ACCESS_DENIED;
+    }
     // SAFETY: the port allows one connection, so nothing else is using this.
     unsafe { AGENT_PORT.0.get().write(port) };
     AGENT.store(current_process(), SeqCst);
@@ -185,6 +189,16 @@ unsafe extern "C" fn command_connected(
         MODE_ENFORCE if test_signing_is_on() => {}
         MODE_ENFORCE => return STATUS_ACCESS_DENIED,
         _ => return STATUS_INVALID_PARAMETER,
+    }
+    match hello.protect {
+        0 => {}
+        1 if test_signing_is_on() => {}
+        1 => return STATUS_ACCESS_DENIED,
+        _ => return STATUS_INVALID_PARAMETER,
+    }
+    let status = protect::set(hello.protect == 1);
+    if status < 0 {
+        return status;
     }
     EPOCH.fetch_add(1, SeqCst);
     MODE.store(hello.mode, SeqCst);
@@ -295,34 +309,41 @@ fn add_file_index(objects: &FLT_RELATED_OBJECTS, message: &mut VerdictRequest) {
     }
 }
 
-fn add_path(data: PFLT_CALLBACK_DATA, message: &mut VerdictRequest) {
-    let mut found = null_mut();
+/// Runs `use_name` with the full name of the file an operation is about.
+pub fn with_name<T>(data: PFLT_CALLBACK_DATA, use_name: impl FnOnce(&[u16]) -> T) -> Option<T> {
     for format in [FLT_FILE_NAME_NORMALIZED, FLT_FILE_NAME_OPENED] {
-        // SAFETY: `data` belongs to the running callback.
-        let status = unsafe {
-            FltGetFileNameInformation(data, format | FLT_FILE_NAME_QUERY_DEFAULT, &mut found)
-        };
-        if status >= 0 && !found.is_null() {
-            break;
+        let mut found = null_mut();
+        // SAFETY: `data` belongs to the running callback. The name stays valid
+        // until released, and its length is in bytes.
+        unsafe {
+            let status =
+                FltGetFileNameInformation(data, format | FLT_FILE_NAME_QUERY_DEFAULT, &mut found);
+            if status >= 0 && !found.is_null() {
+                let name = &(*found).Name;
+                let units = if name.Buffer.is_null() {
+                    &[]
+                } else {
+                    slice::from_raw_parts(name.Buffer, name.Length as usize / 2)
+                };
+                let result = use_name(units);
+                FltReleaseFileNameInformation(found);
+                return Some(result);
+            }
         }
-        found = null_mut();
     }
-    if found.is_null() {
-        message.flags |= FLAG_NO_PATH;
-        return;
-    }
-    // SAFETY: the name stays valid until released, and its length is in bytes.
-    unsafe {
-        let name = &(*found).Name;
-        let units = name.Length as usize / 2;
-        let copied = units.min(MAX_PATH_UNITS);
-        if copied < units {
+    None
+}
+
+fn add_path(data: PFLT_CALLBACK_DATA, message: &mut VerdictRequest) {
+    let known = with_name(data, |name| {
+        let copied = name.len().min(MAX_PATH_UNITS);
+        if copied < name.len() {
             message.flags |= FLAG_PATH_TRUNCATED;
         }
-        for (index, unit) in message.path[..copied].iter_mut().enumerate() {
-            *unit = *name.Buffer.add(index);
-        }
+        message.path[..copied].copy_from_slice(&name[..copied]);
         message.path_units = copied as u32;
-        FltReleaseFileNameInformation(found);
+    });
+    if known.is_none() {
+        message.flags |= FLAG_NO_PATH;
     }
 }

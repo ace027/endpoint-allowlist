@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -71,15 +71,17 @@ pub struct VerdictReply {
     pub verdict: u32,
 }
 
-/// Passed as the connection context on both ports. On the verdict port `mode`
-/// is ignored and the driver starts in [`MODE_MONITOR`].
+/// Passed as the connection context on both ports. On the verdict port only
+/// `version` counts, and the driver starts in [`MODE_MONITOR`].
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Hello {
     pub version: u32,
     pub mode: u32,
+    /// 1 to stop administrators from switching the protection off, or 0.
+    pub protect: u32,
 }
 
 const _: () = assert!(size_of::<VerdictRequest>() == 32 + MAX_PATH_UNITS * 2);
 const _: () = assert!(size_of::<VerdictReply>() == 8);
-const _: () = assert!(size_of::<Hello>() == 8);
+const _: () = assert!(size_of::<Hello>() == 12);

@@ -11,7 +11,7 @@ use chrono::Utc;
 use proto::{
     policy::{Action, Bundle, File, Match, Mode, Rule, SCHEMA},
     random_hex,
-    sign::{Envelope, PrivateKey},
+    sign::{Envelope, PrivateKey, Purpose},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -62,6 +62,7 @@ pub enum Scope {
 
 struct Group {
     mode: Mode,
+    protect: bool,
     lab: bool,
 }
 
@@ -71,14 +72,15 @@ fn parse_mode(text: &str) -> anyhow::Result<Mode> {
 
 /// Makes changes to one group happen one at a time, so versions never repeat.
 async fn lock_group(db: &mut PgConnection, id: &str) -> Result<Group> {
-    let row: Option<(String, bool)> =
-        sqlx::query_as("SELECT mode, lab FROM groups WHERE id=$1 FOR UPDATE")
+    let row: Option<(String, bool, bool)> =
+        sqlx::query_as("SELECT mode, protect, lab FROM groups WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(db)
             .await?;
-    let (mode, lab) = row.ok_or_else(|| missing("no such group"))?;
+    let (mode, protect, lab) = row.ok_or_else(|| missing("no such group"))?;
     Ok(Group {
         mode: parse_mode(&mode)?,
+        protect,
         lab,
     })
 }
@@ -175,7 +177,7 @@ impl Store {
         group: &str,
         reason: &str,
     ) -> Result<()> {
-        let mode = lock_group(db, group).await?.mode;
+        let Group { mode, protect, .. } = lock_group(db, group).await?;
         let rules: Vec<(Json<Rule>,)> = sqlx::query_as(
             "SELECT body FROM rules WHERE group_id=$1 AND revoked_at IS NULL ORDER BY id",
         )
@@ -194,6 +196,7 @@ impl Store {
             group_id: group.into(),
             version,
             mode,
+            protect,
             issued_at: Utc::now(),
             rules: rules.into_iter().map(|(rule,)| rule.0).collect(),
         };
@@ -217,7 +220,7 @@ impl Store {
             actor,
             "policy.publish",
             group,
-            json!({"version": version, "mode": mode, "rules": bundle.rules.len(), "reason": reason}),
+            json!({"version": version, "mode": mode, "protect": protect, "rules": bundle.rules.len(), "reason": reason}),
         )
         .await?;
         Ok(())
@@ -271,6 +274,39 @@ impl Store {
             "mode changed from {} to {}",
             old.mode.as_str(),
             mode.as_str()
+        );
+        self.publish(&mut tx, actor, group, &reason).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_protect(&self, actor: &str, group: &str, protect: bool) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let old = lock_group(&mut tx, group).await?;
+        if protect && !old.lab {
+            return Err(bad(
+                "this version can only protect the agent in a lab group, never on a real computer",
+            ));
+        }
+        if old.protect == protect {
+            return Ok(());
+        }
+        sqlx::query("UPDATE groups SET protect=$2 WHERE id=$1")
+            .bind(group)
+            .bind(protect)
+            .execute(&mut *tx)
+            .await?;
+        audit::record(
+            &mut tx,
+            actor,
+            "group.protect",
+            group,
+            json!({ "protect": protect }),
+        )
+        .await?;
+        let reason = format!(
+            "tamper protection turned {}",
+            if protect { "on" } else { "off" }
         );
         self.publish(&mut tx, actor, group, &reason).await?;
         tx.commit().await?;
@@ -495,7 +531,14 @@ impl Store {
         Ok(())
     }
 
-    pub async fn recovery_code(&self, actor: &str, id: &str, challenge: &str) -> Result<String> {
+    /// Makes a one-time code for a person at one computer.
+    pub async fn code(
+        &self,
+        actor: &str,
+        purpose: Purpose,
+        id: &str,
+        challenge: &str,
+    ) -> Result<String> {
         let challenge = challenge.trim();
         if !(8..=64).contains(&challenge.len()) {
             return Err(bad("the challenge does not look right"));
@@ -513,13 +556,16 @@ impl Store {
         audit::record(
             &mut tx,
             actor,
-            "device.recovery_code",
+            match purpose {
+                Purpose::Recovery => "device.recovery_code",
+                Purpose::Unlock => "device.unlock_code",
+            },
             id,
             json!({"challenge": challenge}),
         )
         .await?;
         tx.commit().await?;
-        Ok(self.key.sign_recovery(id, challenge))
+        Ok(self.key.sign_code(purpose, id, challenge))
     }
 
     /// Creates an admin, or gives an existing one a new token and role.

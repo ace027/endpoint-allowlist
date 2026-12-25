@@ -8,14 +8,21 @@ use std::{env, path::PathBuf};
 use wdk_build::{BuilderExt, Config};
 
 const FUNCTIONS: &[&str] = &[
+    "CmCallbackGetKeyObjectIDEx",
+    "CmCallbackReleaseKeyObjectIDEx",
+    "CmRegisterCallbackEx",
+    "CmUnRegisterCallback",
     "ExAllocatePool2",
     "ExFreePoolWithTag",
+    "ExGetPreviousMode",
     "FltAllocateContext",
     "FltBuildDefaultSecurityDescriptor",
+    "FltCancelFileOpen",
     "FltCloseClientPort",
     "FltCloseCommunicationPort",
     "FltCreateCommunicationPort",
     "FltFreeSecurityDescriptor",
+    "FltGetDestinationFileNameInformation",
     "FltGetFileNameInformation",
     "FltGetStreamContext",
     "FltGetVolumeProperties",
@@ -28,8 +35,14 @@ const FUNCTIONS: &[&str] = &[
     "FltStartFiltering",
     "FltUnregisterFilter",
     "KeBugCheckEx",
+    "IoGetCurrentProcess",
     "MmDoesFileHaveUserWritableReferences",
+    "ObRegisterCallbacks",
+    "ObUnRegisterCallbacks",
     "PsGetCurrentProcessId",
+    "PsGetProcessId",
+    "PsGetThreadProcessId",
+    "SeLocateProcessImageName",
 ];
 
 const CONSTANTS: &[&str] = &[
@@ -41,17 +54,24 @@ const CONSTANTS: &[&str] = &[
     "FLT_STREAM_CONTEXT",
     "IRP_PAGING_IO",
     "OBJ_(CASE_INSENSITIVE|KERNEL_HANDLE)",
+    "PsProcessType",
+    "PsThreadType",
 ];
 
 const TYPES: &[&str] = &[
     "FILE_INTERNAL_INFORMATION",
+    "FILE_RENAME_INFORMATION",
     "FLT_CONTEXT_REGISTRATION",
     "FLT_OPERATION_REGISTRATION",
     "FLT_REGISTRATION",
     "FLT_RELATED_OBJECTS",
     "FLT_VOLUME_PROPERTIES",
     "OBJECT_ATTRIBUTES",
+    "OB_CALLBACK_REGISTRATION",
+    "OB_OPERATION_REGISTRATION",
+    "OB_PRE_OPERATION_INFORMATION",
     "PDRIVER_OBJECT",
+    "REG_NOTIFY_CLASS",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,6 +80,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.configure_binary_build()?;
     println!("cargo::rustc-link-lib=ntoskrnl");
     println!("cargo::rustc-link-lib=fltMgr");
+    // Windows lets only drivers built this way watch process handles.
+    println!("cargo::rustc-link-arg=/INTEGRITYCHECK");
 
     let mut builder = bindgen::Builder::wdk_default(&config)?
         .header_contents("filter.h", "#include <ntifs.h>\n#include <fltKernel.h>\n");

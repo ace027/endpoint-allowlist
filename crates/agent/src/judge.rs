@@ -13,6 +13,9 @@ use crate::{os, state::Agent};
 /// The policy and mode in use at one moment.
 pub struct Judge {
     pub mode: Mode,
+    /// Whether to stop administrators from switching the agent off.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    pub protect: bool,
     pub policy: Option<Bundle>,
     /// Why there is no usable policy.
     pub problem: Option<String>,
@@ -31,6 +34,7 @@ impl Judge {
         let own = std::env::current_exe()?;
         Ok(Self {
             mode: agent.mode(policy.as_ref()),
+            protect: agent.state.lab && policy.as_ref().is_some_and(|policy| policy.protect),
             policy,
             problem,
             own_hash: os::hash(&mut std::fs::File::open(own)?)?,
