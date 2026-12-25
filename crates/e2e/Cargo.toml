@@ -1,0 +1,21 @@
+[package]
+name = "e2e"
+description = "Tests that run the real server and agent together"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+base64.workspace = true
+chrono.workspace = true
+proto.workspace = true
+rcgen = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json.workspace = true
+server = { path = "../server" }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

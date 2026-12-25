@@ -128,7 +128,11 @@ struct Login {
     token: String,
 }
 
-fn set_cookie(app: &App, value: &str, seconds: i32) -> Result<[(header::HeaderName, HeaderValue); 1]> {
+fn set_cookie(
+    app: &App,
+    value: &str,
+    seconds: i32,
+) -> Result<[(header::HeaderName, HeaderValue); 1]> {
     let secure = if app.secure_cookies { "; Secure" } else { "" };
     let text = format!(
         "{COOKIE}={value}; Path=/admin; Max-Age={seconds}; HttpOnly; SameSite=Strict{secure}"
@@ -274,7 +278,10 @@ async fn list_requests(
     _: Actor,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>> {
-    if query.get("status").is_some_and(|status| status == "decided") {
+    if query
+        .get("status")
+        .is_some_and(|status| status == "decided")
+    {
         return list!(
             app,
             "SELECT r.*, d.hostname, g.name AS group_name
@@ -377,7 +384,10 @@ async fn create_group(
     Json(input): Json<NewGroup>,
 ) -> Result<Json<Value>> {
     let actor = actor.needs(Role::Admin)?;
-    let id = app.store.create_group(actor, &input.name, input.lab).await?;
+    let id = app
+        .store
+        .create_group(actor, &input.name, input.lab)
+        .await?;
     Ok(Json(json!({"id": id})))
 }
 

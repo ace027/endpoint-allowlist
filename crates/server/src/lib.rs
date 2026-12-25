@@ -62,11 +62,21 @@ pub fn router(app: Arc<App>) -> Router {
         .nest("/admin/api", admin_api::routes())
         .route(
             "/",
-            get(async || page("text/html; charset=utf-8", include_str!("../web/index.html"))),
+            get(async || {
+                page(
+                    "text/html; charset=utf-8",
+                    include_str!("../web/index.html"),
+                )
+            }),
         )
         .route(
             "/app.js",
-            get(async || page("text/javascript; charset=utf-8", include_str!("../web/app.js"))),
+            get(async || {
+                page(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../web/app.js"),
+                )
+            }),
         )
         .route(
             "/style.css",

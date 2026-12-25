@@ -1,0 +1,265 @@
+use std::{
+    fs,
+    io::Seek,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    path::Path,
+    ptr::{null, null_mut},
+};
+
+use anyhow::{Result, ensure};
+use proto::policy::Signer;
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LUID, LocalFree},
+    Security::{
+        AdjustTokenPrivileges,
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        Cryptography::{
+            CERT_CONTEXT, CERT_NAME_ATTR_TYPE, CERT_SIGNATURE_HASH_PROP_ID,
+            Catalog::{
+                CATALOG_INFO, CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+                CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+                CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext,
+            },
+            CertGetCertificateContextProperty, CertGetNameStringW, szOID_COMMON_NAME,
+        },
+        DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+        PROTECTED_DACL_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED, SetFileSecurityW,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+        WinTrust::{
+            WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_CATALOG_INFO, WINTRUST_DATA,
+            WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_CATALOG,
+            WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+            WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,
+            WTHelperProvDataFromStateData, WinVerifyTrust,
+        },
+    },
+    System::Threading::{GetCurrentProcess, OpenProcessToken},
+};
+
+pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// Leaves only SYSTEM and administrators with access, and stops the folder
+/// inheriting anything wider from its parent.
+pub fn protect_folder(folder: &Path) -> Result<()> {
+    let rules = wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    let folder = wide(folder);
+    let mut descriptor = null_mut();
+    // SAFETY: both strings end in zero and outlive the calls.
+    let done = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            rules.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) != 0
+            && SetFileSecurityW(
+                folder.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            ) != 0
+    };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: allocated by the conversion above, or null.
+    unsafe { LocalFree(descriptor) };
+    ensure!(done, error);
+    Ok(())
+}
+
+/// Lets this process read files whose permissions leave it out. Without it, such
+/// files could not be checked and so could not run.
+pub fn read_protected_files() -> Result<()> {
+    let name = wide("SeBackupPrivilege");
+    // SAFETY: plain calls with valid out-pointers.
+    unsafe {
+        let mut token = null_mut();
+        let mut luid = LUID::default();
+        ensure!(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) != 0,
+            std::io::Error::last_os_error()
+        );
+        let found = LookupPrivilegeValueW(null(), name.as_ptr(), &mut luid) != 0;
+        let wanted = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // This call succeeds even when it grants nothing, and says so only in
+        // the last error.
+        let adjusted =
+            found && AdjustTokenPrivileges(token, 0, &wanted, 0, null_mut(), null_mut()) != 0;
+        let error = std::io::Error::last_os_error();
+        CloseHandle(token);
+        ensure!(adjusted && error.raw_os_error() == Some(0), error);
+    }
+    Ok(())
+}
+
+/// Finds the verified signer of a file: first from a signature inside it, then
+/// from the catalogs that cover most of Windows itself.
+///
+/// Revocation is not checked, because that needs the network and a program is
+/// waiting to start.
+pub fn signers(file: &mut fs::File, path: &Path) -> Vec<Signer> {
+    let path = wide(path);
+    if file.rewind().is_err() {
+        return vec![];
+    }
+    let handle: HANDLE = file.as_raw_handle();
+    embedded_signer(handle, &path)
+        .or_else(|| {
+            file.rewind().ok()?;
+            catalog_signer(handle, &path)
+        })
+        .into_iter()
+        .collect()
+}
+
+fn embedded_signer(file: HANDLE, path: &[u16]) -> Option<Signer> {
+    let mut subject = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: path.as_ptr(),
+        hFile: file,
+        pgKnownSubject: null_mut(),
+    };
+    verify(
+        WTD_CHOICE_FILE,
+        WINTRUST_DATA_0 {
+            pFile: &mut subject,
+        },
+    )
+}
+
+fn catalog_signer(file: HANDLE, path: &[u16]) -> Option<Signer> {
+    let algorithm = wide("SHA256");
+    let mut admin = 0;
+    // SAFETY: every pointer refers to a live local, and each context is
+    // released once.
+    unsafe {
+        if CryptCATAdminAcquireContext2(&mut admin, null(), algorithm.as_ptr(), null(), 0) == 0 {
+            return None;
+        }
+        let mut hash = [0u8; 64];
+        let mut length = hash.len() as u32;
+        let mut signer = None;
+        if CryptCATAdminCalcHashFromFileHandle2(admin, file, &mut length, hash.as_mut_ptr(), 0) != 0
+        {
+            let catalog =
+                CryptCATAdminEnumCatalogFromHash(admin, hash.as_ptr(), length, 0, null_mut());
+            let mut info = CATALOG_INFO {
+                cbStruct: size_of::<CATALOG_INFO>() as u32,
+                ..Default::default()
+            };
+            if catalog != 0 && CryptCATCatalogInfoFromContext(catalog, &mut info, 0) != 0 {
+                let tag = wide(hex::encode_upper(&hash[..length as usize]));
+                let mut subject = WINTRUST_CATALOG_INFO {
+                    cbStruct: size_of::<WINTRUST_CATALOG_INFO>() as u32,
+                    pcwszCatalogFilePath: info.wszCatalogFile.as_ptr(),
+                    pcwszMemberTag: tag.as_ptr(),
+                    pcwszMemberFilePath: path.as_ptr(),
+                    hMemberFile: file,
+                    pbCalculatedFileHash: hash.as_mut_ptr(),
+                    cbCalculatedFileHash: length,
+                    hCatAdmin: admin,
+                    ..Default::default()
+                };
+                signer = verify(
+                    WTD_CHOICE_CATALOG,
+                    WINTRUST_DATA_0 {
+                        pCatalog: &mut subject,
+                    },
+                );
+            }
+            if catalog != 0 {
+                CryptCATAdminReleaseCatalogContext(admin, catalog, 0);
+            }
+        }
+        CryptCATAdminReleaseContext(admin, 0);
+        signer
+    }
+}
+
+fn verify(choice: u32, subject: WINTRUST_DATA_0) -> Option<Signer> {
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: choice,
+        Anonymous: subject,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `data` and what it points to outlive both calls, and the second
+    // call frees the state that the first one made.
+    unsafe {
+        let status = WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action, (&raw mut data).cast());
+        let signer = (status == 0)
+            .then(|| read_signer(data.hWVTStateData))
+            .flatten();
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action, (&raw mut data).cast());
+        signer
+    }
+}
+
+/// # Safety
+/// `state` must come from a verification that has not been closed.
+unsafe fn read_signer(state: HANDLE) -> Option<Signer> {
+    // SAFETY: the helpers accept null, and the chain is indexed within its
+    // reported length.
+    unsafe {
+        let provider = WTHelperProvDataFromStateData(state);
+        if provider.is_null() {
+            return None;
+        }
+        let signer = WTHelperGetProvSignerFromChain(provider, 0, 0, 0).as_ref()?;
+        if signer.csCertChain == 0 {
+            return None;
+        }
+        let certificate = |index: u32| (*signer.pasCertChain.add(index as usize)).pCert;
+        // A certificate that nobody else issued counts as its own issuer.
+        let issuer = certificate(1.min(signer.csCertChain - 1));
+        let signer = Signer {
+            issuer_tbs: tbs_hash(issuer)?,
+            publisher: common_name(certificate(0)),
+        };
+        signer.validate().is_ok().then_some(signer)
+    }
+}
+
+unsafe fn tbs_hash(certificate: *const CERT_CONTEXT) -> Option<String> {
+    let mut hash = [0u8; 64];
+    let mut length = hash.len() as u32;
+    // SAFETY: the buffer is as long as stated.
+    let found = unsafe {
+        CertGetCertificateContextProperty(
+            certificate,
+            CERT_SIGNATURE_HASH_PROP_ID,
+            hash.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    (found != 0).then(|| hex::encode(&hash[..length as usize]))
+}
+
+unsafe fn common_name(certificate: *const CERT_CONTEXT) -> String {
+    let mut name = [0u16; 256];
+    // SAFETY: the buffer is as long as stated. The length returned includes the
+    // final zero.
+    let length = unsafe {
+        CertGetNameStringW(
+            certificate,
+            CERT_NAME_ATTR_TYPE,
+            0,
+            szOID_COMMON_NAME.cast(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } as usize;
+    String::from_utf16_lossy(&name[..length.saturating_sub(1)])
+}

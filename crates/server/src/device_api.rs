@@ -10,11 +10,7 @@ use axum::{
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::Utc;
-use proto::{
-    policy::Mode,
-    sign::PublicKey,
-    wire::*,
-};
+use proto::{policy::Mode, sign::PublicKey, wire::*};
 use serde_json::json;
 use sqlx::{PgConnection, types::Json as Db};
 

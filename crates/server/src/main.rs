@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
             tracing::info!(address = %listen, tls = tls.is_some(), "listening");
             match tls {
                 Some((cert, key)) => {
-                    rustls::crypto::ring::default_provider()
+                    rustls::crypto::aws_lc_rs::default_provider()
                         .install_default()
                         .map_err(|_| anyhow!("TLS is already set up"))?;
                     let config = RustlsConfig::from_pem_file(cert, key)
@@ -128,7 +128,12 @@ async fn main() -> Result<()> {
                         .serve(service)
                         .await?;
                 }
-                None => axum_server::bind(listen).handle(handle).serve(service).await?,
+                None => {
+                    axum_server::bind(listen)
+                        .handle(handle)
+                        .serve(service)
+                        .await?
+                }
             }
             Ok(())
         }

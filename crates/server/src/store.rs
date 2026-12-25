@@ -309,14 +309,7 @@ impl Store {
         if removed.rows_affected() == 0 {
             return Err(bad("that rule is already removed"));
         }
-        audit::record(
-            &mut tx,
-            actor,
-            "rule.revoke",
-            rule,
-            json!({"group": group}),
-        )
-        .await?;
+        audit::record(&mut tx, actor, "rule.revoke", rule, json!({"group": group})).await?;
         self.publish(&mut tx, actor, &group, "rule removed").await?;
         tx.commit().await?;
         Ok(())

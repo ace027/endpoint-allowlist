@@ -49,8 +49,7 @@ fn utf16<const N: usize>(text: &str) -> [u16; N] {
 pub unsafe fn open(filter: PFLT_FILTER) -> NTSTATUS {
     let mut descriptor = null_mut();
     // SAFETY: builds a descriptor that admits SYSTEM and administrators.
-    let status =
-        unsafe { FltBuildDefaultSecurityDescriptor(&mut descriptor, FLT_PORT_ALL_ACCESS) };
+    let status = unsafe { FltBuildDefaultSecurityDescriptor(&mut descriptor, FLT_PORT_ALL_ACCESS) };
     if status < 0 {
         return status;
     }

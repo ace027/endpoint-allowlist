@@ -62,11 +62,7 @@ pub unsafe extern "system" fn DriverEntry(
 ) -> NTSTATUS {
     // Callbacks are copied by the filter manager, so these may live on the stack.
     let operations = [
-        operation(
-            MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION,
-            before_section,
-            None,
-        ),
+        operation(MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION, before_section, None),
         operation(MJ_WRITE, before_change, Some(after_change)),
         operation(MJ_PREPARE_MDL_WRITE, before_change, Some(after_change)),
         operation(MJ_SET_INFORMATION, before_change, Some(after_change)),
