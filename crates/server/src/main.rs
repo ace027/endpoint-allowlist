@@ -1,0 +1,153 @@
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result, anyhow, bail};
+use axum_server::{Handle, tls_rustls::RustlsConfig};
+use clap::{Args, Parser, Subcommand};
+use proto::sign::PrivateKey;
+use server::{App, store::Store};
+
+/// The central service for the endpoint allowlist.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Common {
+    /// File that holds the policy signing key.
+    #[arg(long, default_value = "policy-signing.key")]
+    key: PathBuf,
+    /// Address of the PostgreSQL database.
+    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+    database: String,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create the policy signing key.
+    InitKey {
+        #[arg(long, default_value = "policy-signing.key")]
+        key: PathBuf,
+    },
+    /// Create an admin, or replace their access token.
+    SetAdmin {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long)]
+        name: String,
+        /// viewer, approver or admin
+        #[arg(long, default_value = "admin")]
+        role: String,
+    },
+    /// Run the service.
+    Serve {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long, default_value = "127.0.0.1:8443")]
+        listen: SocketAddr,
+        /// TLS certificate chain, as PEM.
+        #[arg(long, requires = "tls_key")]
+        tls_cert: Option<PathBuf>,
+        #[arg(long, requires = "tls_cert")]
+        tls_key: Option<PathBuf>,
+        /// Seconds between check-ins.
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        poll: u64,
+        /// Most database connections to hold open.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
+        connections: u32,
+    },
+}
+
+async fn open(common: &Common, connections: u32) -> Result<Store> {
+    let key = PrivateKey::load(&common.key).context("load the signing key")?;
+    Store::open(&common.database, key, connections).await
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::io::stderr)
+        .init();
+    match Cli::parse().command {
+        Command::InitKey { key: path } => {
+            let key = PrivateKey::generate();
+            key.save_new(&path)?;
+            println!(
+                "created signing key {} in {}",
+                key.public().id()?,
+                path.display()
+            );
+            Ok(())
+        }
+        Command::SetAdmin { common, name, role } => {
+            let store = open(&common, 1).await?;
+            let token = store
+                .set_admin("local-console", &name, &role)
+                .await
+                .map_err(|error| anyhow!("{error:?}"))?;
+            println!("{token}");
+            Ok(())
+        }
+        Command::Serve {
+            common,
+            listen,
+            tls_cert,
+            tls_key,
+            poll,
+            connections,
+        } => {
+            let tls = tls_cert.zip(tls_key);
+            if tls.is_none() && !listen.ip().is_loopback() {
+                bail!(
+                    "without TLS the server only listens on this computer; set --tls-cert and --tls-key"
+                );
+            }
+            let app = Arc::new(App {
+                store: open(&common, connections).await?,
+                poll_seconds: poll,
+                secure_cookies: tls.is_some(),
+            });
+            let service = server::router(app).into_make_service();
+            let handle = Handle::new();
+            tokio::spawn(stop_on_signal(handle.clone()));
+            tracing::info!(address = %listen, tls = tls.is_some(), "listening");
+            match tls {
+                Some((cert, key)) => {
+                    rustls::crypto::ring::default_provider()
+                        .install_default()
+                        .map_err(|_| anyhow!("TLS is already set up"))?;
+                    let config = RustlsConfig::from_pem_file(cert, key)
+                        .await
+                        .context("load the TLS certificate")?;
+                    axum_server::bind_rustls(listen, config)
+                        .handle(handle)
+                        .serve(service)
+                        .await?;
+                }
+                None => axum_server::bind(listen).handle(handle).serve(service).await?,
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn stop_on_signal(handle: Handle<SocketAddr>) {
+    let interrupt = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! { _ = interrupt => {}, _ = terminate.recv() => {} }
+            }
+            Err(_) => drop(interrupt.await),
+        }
+    }
+    #[cfg(not(unix))]
+    drop(interrupt.await);
+    handle.graceful_shutdown(Some(Duration::from_secs(15)));
+}

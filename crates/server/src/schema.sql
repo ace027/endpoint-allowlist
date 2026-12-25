@@ -1,0 +1,130 @@
+CREATE TABLE IF NOT EXISTS groups (
+  id              text PRIMARY KEY,
+  name            text NOT NULL UNIQUE,
+  lab             boolean NOT NULL DEFAULT false,
+  mode            text NOT NULL DEFAULT 'learning' CHECK (mode IN ('learning','audit','enforce')),
+  current_version bigint NOT NULL DEFAULT 0,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  -- The last line of defence for "never block on a real computer".
+  CONSTRAINT enforce_only_in_lab CHECK (mode <> 'enforce' OR lab)
+);
+
+CREATE TABLE IF NOT EXISTS rules (
+  id         text PRIMARY KEY,
+  group_id   text NOT NULL REFERENCES groups(id),
+  body       jsonb NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS rules_active ON rules (group_id) WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS policies (
+  group_id   text NOT NULL REFERENCES groups(id),
+  version    bigint NOT NULL,
+  envelope   jsonb NOT NULL,
+  reason     text NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (group_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS enrollment_tokens (
+  id         text PRIMARY KEY,
+  token_hash bytea NOT NULL UNIQUE,
+  group_id   text NOT NULL REFERENCES groups(id),
+  uses_left  int NOT NULL CHECK (uses_left >= 0),
+  expires_at timestamptz NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+  id              text PRIMARY KEY,
+  group_id        text NOT NULL REFERENCES groups(id),
+  hostname        text NOT NULL,
+  platform        text NOT NULL,
+  -- A throwaway test computer. Always matches its group.
+  lab             boolean NOT NULL,
+  agent_version   text NOT NULL,
+  public_key      bytea NOT NULL UNIQUE,
+  seq             bigint NOT NULL DEFAULT 0,
+  batch_seq       bigint NOT NULL DEFAULT 0,
+  applied_version bigint NOT NULL DEFAULT 0,
+  applied_mode    text NOT NULL DEFAULT '',
+  driver          text NOT NULL DEFAULT '',
+  last_error      text NOT NULL DEFAULT '',
+  -- Set when a validly signed request reuses an old counter, which is what a
+  -- copied disk image looks like.
+  duplicate_at    timestamptz,
+  enrolled_at     timestamptz NOT NULL DEFAULT now(),
+  last_seen       timestamptz,
+  revoked_at      timestamptz
+) WITH (fillfactor = 70);
+CREATE INDEX IF NOT EXISTS devices_group ON devices (group_id, id);
+
+CREATE TABLE IF NOT EXISTS files (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  sha256     text NOT NULL UNIQUE,
+  signers    jsonb NOT NULL,
+  path       text NOT NULL,
+  first_seen timestamptz NOT NULL DEFAULT now()
+);
+
+-- One row per computer, file and outcome, with a count. It grows with the number
+-- of different files, not with how often they run.
+CREATE TABLE IF NOT EXISTS observations (
+  group_id   text NOT NULL,
+  file_id    bigint NOT NULL REFERENCES files(id),
+  device_id  text NOT NULL REFERENCES devices(id),
+  outcome    text NOT NULL,
+  path       text NOT NULL,
+  count      bigint NOT NULL,
+  first_seen timestamptz NOT NULL,
+  last_seen  timestamptz NOT NULL,
+  PRIMARY KEY (group_id, file_id, device_id, outcome)
+);
+
+CREATE TABLE IF NOT EXISTS access_requests (
+  device_id  text NOT NULL REFERENCES devices(id),
+  id         text NOT NULL,
+  group_id   text NOT NULL,
+  file       jsonb NOT NULL,
+  path       text NOT NULL,
+  username   text NOT NULL,
+  reason     text NOT NULL,
+  status     text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','denied')),
+  note       text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  decided_at timestamptz,
+  decided_by text,
+  rule_id    text,
+  PRIMARY KEY (device_id, id)
+);
+CREATE INDEX IF NOT EXISTS access_requests_pending ON access_requests (created_at) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS admins (
+  name       text PRIMARY KEY,
+  token_hash bytea NOT NULL UNIQUE,
+  role       text NOT NULL CHECK (role IN ('viewer','approver','admin')),
+  disabled   boolean NOT NULL DEFAULT false
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash bytea PRIMARY KEY,
+  admin      text NOT NULL REFERENCES admins(name),
+  expires_at timestamptz NOT NULL
+);
+
+-- Each entry's hash covers the one before it, so an edited, removed or
+-- reordered entry breaks the chain.
+CREATE TABLE IF NOT EXISTS audit_log (
+  seq       bigint PRIMARY KEY,
+  at        text NOT NULL,
+  actor     text NOT NULL,
+  action    text NOT NULL,
+  target    text NOT NULL,
+  detail    text NOT NULL,
+  prev_hash text NOT NULL,
+  hash      text NOT NULL
+);

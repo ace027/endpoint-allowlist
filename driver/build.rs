@@ -32,11 +32,23 @@ const FUNCTIONS: &[&str] = &[
     "PsGetCurrentProcessId",
 ];
 
+const CONSTANTS: &[&str] = &[
+    "FILE_DEVICE_(CD_ROM|DISK|NETWORK)_FILE_SYSTEM",
+    "FLT_CONTEXT_END",
+    "FLT_FILE_NAME_(NORMALIZED|OPENED|QUERY_DEFAULT)",
+    "FLT_PORT_ALL_ACCESS",
+    "FLT_REGISTRATION_VERSION",
+    "FLT_STREAM_CONTEXT",
+    "IRP_PAGING_IO",
+    "OBJ_(CASE_INSENSITIVE|KERNEL_HANDLE)",
+];
+
 const TYPES: &[&str] = &[
     "FILE_INTERNAL_INFORMATION",
     "FLT_CONTEXT_REGISTRATION",
     "FLT_OPERATION_REGISTRATION",
     "FLT_REGISTRATION",
+    "FLT_RELATED_OBJECTS",
     "FLT_VOLUME_PROPERTIES",
     "OBJECT_ATTRIBUTES",
     "PDRIVER_OBJECT",
@@ -53,6 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .header_contents("filter.h", "#include <ntifs.h>\n#include <fltKernel.h>\n");
     for name in FUNCTIONS {
         builder = builder.allowlist_function(name);
+    }
+    for name in CONSTANTS {
+        builder = builder.allowlist_var(name);
     }
     for name in TYPES {
         builder = builder.allowlist_type(name);
