@@ -148,8 +148,9 @@ pub unsafe fn is_refused(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS
                 return false;
             }
             // The next attempt will have the name of the file behind the link,
-            // which may not look like a script.
-            ports::report_script(data, FLAG_LINK)
+            // which may not look like a script. Nothing is open, so there is no
+            // full name yet, only the one that was asked for.
+            ports::report_script(units(&(*objects.FileObject).FileName), FLAG_LINK)
         } else if status < 0 || (*data).IoStatus.Information != FILE_OPENED {
             // A file that was only just made has nothing to run in it.
             return false;

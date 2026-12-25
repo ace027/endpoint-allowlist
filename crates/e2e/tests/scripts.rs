@@ -224,12 +224,7 @@ async fn scripts_need_approval_however_they_are_started() {
         );
     };
     time_starts("without the agent");
-    let mut running = Command::new(e2e::agent_program())
-        .arg("--dir")
-        .arg(agent.folder.path())
-        .arg("run")
-        .spawn()
-        .unwrap();
+    let running = agent.start();
     lab.settled("watching").await;
     time_starts("watched");
     let learned = ways("good");
@@ -245,7 +240,7 @@ async fn scripts_need_approval_however_they_are_started() {
     shell.write("imports.ps1", "Import-Module .\\bad.psm1\r\nexit 1\r\n");
     shell.run(&format!("powershell.exe {PLAIN} -File calls.ps1"));
     shell.run(&format!("powershell.exe {PLAIN} -File imports.ps1"));
-    server.connect_again().await;
+    lab.learn_postgres().await;
     for seen in [
         "good.ps1",
         "good.bat",
@@ -397,8 +392,7 @@ async fn scripts_need_approval_however_they_are_started() {
     );
 
     println!("The agent is killed");
-    running.kill().unwrap();
-    running.wait().unwrap();
+    drop(running);
     until("blocking stops", PATIENCE, async || {
         shell.run("cmd.exe /c bad.bat") == RAN
     })

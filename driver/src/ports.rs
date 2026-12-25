@@ -328,12 +328,12 @@ pub fn ask(
 }
 
 /// Tells the agent about a script that cannot be checked, so that it is logged.
-pub fn report_script(data: PFLT_CALLBACK_DATA, flags: u32) -> Answer {
+pub fn report_script(name: &[u16], flags: u32) -> Answer {
     let Some(mut message) = Message::new(ASK_SCRIPT, current_process(), &[]) else {
         return Answer::Deny;
     };
     message.request().flags |= flags;
-    add_name(data, message.request());
+    add_path(name, message.request());
     message.send().0
 }
 
