@@ -25,7 +25,11 @@ const FUNCTIONS: &[&str] = &[
     "FltGetDestinationFileNameInformation",
     "FltGetFileNameInformation",
     "FltGetStreamContext",
+    "FltGetVolumeFromFileObject",
+    "FltGetVolumeInstanceFromName",
     "FltGetVolumeProperties",
+    "FltIsDirectory",
+    "FltObjectDereference",
     "FltQueryInformationFile",
     "FltRegisterFilter",
     "FltReleaseContext",
@@ -42,6 +46,7 @@ const FUNCTIONS: &[&str] = &[
     "PsGetCurrentProcessId",
     "PsGetProcessId",
     "PsGetThreadProcessId",
+    "PsSetCreateProcessNotifyRoutineEx",
     "SeLocateProcessImageName",
 ];
 
@@ -71,6 +76,7 @@ const TYPES: &[&str] = &[
     "OB_OPERATION_REGISTRATION",
     "OB_PRE_OPERATION_INFORMATION",
     "PDRIVER_OBJECT",
+    "PS_CREATE_NOTIFY_INFO",
     "REG_NOTIFY_CLASS",
 ];
 
