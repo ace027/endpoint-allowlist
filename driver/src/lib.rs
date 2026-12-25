@@ -48,7 +48,6 @@ const PAGE_READWRITE: u32 = 0x04;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_EXECUTE_ANY: u32 = 0xF0;
 const SEC_IMAGE: u32 = 0x0100_0000;
-const SEC_IMAGE_NO_EXECUTE: u32 = 0x1100_0000;
 
 /// How often to ask again when the file is being written during the check.
 const MAX_ASKS: u32 = 3;
@@ -154,16 +153,12 @@ fn operation(
     }
 }
 
-/// Whether this section would let the file's contents run. For an image section
-/// only the kind counts: the ordinary kind can be created read-only and still
-/// end up executable, and the no-execute kind never can, whatever page
-/// protection Windows reports for it.
+/// Whether this section would let the file's contents run. An image section can
+/// be created read-only and still end up executable, so the image flag counts
+/// on its own. That includes the harmless no-execute kind of image section,
+/// which Windows reports to filters without anything to tell it apart by.
 fn is_executable(protection: u32, attributes: u32) -> bool {
-    if attributes & SEC_IMAGE != 0 {
-        attributes & SEC_IMAGE_NO_EXECUTE != SEC_IMAGE_NO_EXECUTE
-    } else {
-        protection & PAGE_EXECUTE_ANY != 0
-    }
+    protection & PAGE_EXECUTE_ANY != 0 || attributes & SEC_IMAGE != 0
 }
 
 /// Runs before Windows creates a section backed by a file.

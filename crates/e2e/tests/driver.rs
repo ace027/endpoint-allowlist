@@ -203,21 +203,26 @@ async fn the_driver_learns_blocks_and_lets_go() {
     );
     assert_eq!(start(Path::new("cmd.exe"), &["/c", "exit 3"]), Some(3));
     let try_library = |how: &str, path: &Path| start(&approved, &[how, path.to_str().unwrap()]);
-    assert_eq!(try_library("load", &good_library), WORKED);
-    for how in ["load", "map-image", "map-execute", "map-writecopy"] {
+    // The last one is harmless, but Windows does not let the driver see that.
+    for how in [
+        "load",
+        "map-image",
+        "map-execute",
+        "map-writecopy",
+        "map-image-no-execute",
+    ] {
+        // The approved library shows that the attempt itself is sound.
+        assert_eq!(try_library(how, &good_library), WORKED, "{how}");
         assert_eq!(
             try_library(how, &library),
             REFUSED,
             "{how} got unapproved code in"
         );
     }
-    for how in ["map-data", "map-image-no-execute"] {
-        assert_eq!(try_library(how, &library), WORKED, "{how} cannot run code");
-    }
     assert_eq!(
-        try_library("map-then-load", &library),
-        REFUSED,
-        "a harmless mapping must not open the way for a real one"
+        try_library("map-data", &library),
+        WORKED,
+        "reading a library as data runs nothing"
     );
     time_starts("blocking", &approved);
 

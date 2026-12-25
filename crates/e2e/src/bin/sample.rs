@@ -8,8 +8,14 @@ fn main() {}
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    use std::{fs::File, os::windows::io::AsRawHandle, process::ExitCode, ptr::null};
+    use std::{
+        fs::OpenOptions,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        process::ExitCode,
+        ptr::null,
+    };
 
+    use windows_sys::Win32::Foundation::{GENERIC_EXECUTE, GENERIC_READ};
     use windows_sys::Win32::System::{
         LibraryLoader::LoadLibraryW,
         Memory::{
@@ -21,7 +27,12 @@ fn main() -> std::process::ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let map = |path: &str, protection: u32, access: u32| {
-        let file = File::open(path).expect("open the library");
+        // Without the right to execute, Windows itself refuses the mapping, and
+        // the driver is never asked.
+        let file = OpenOptions::new()
+            .access_mode(GENERIC_READ | GENERIC_EXECUTE)
+            .open(path)
+            .expect("open the library");
         // SAFETY: a live handle, and the view is never read.
         unsafe {
             let section =
@@ -46,20 +57,10 @@ fn main() -> std::process::ExitCode {
             PAGE_EXECUTE_WRITECOPY,
             FILE_MAP_READ | FILE_MAP_EXECUTE,
         ),
-        // These two cannot run code, so they must keep working.
+        // Cannot run code, so it must keep working.
         ["map-data", path] => map(path, PAGE_READONLY, FILE_MAP_READ),
         ["map-image-no-execute", path] => {
             map(path, PAGE_READONLY | SEC_IMAGE_NO_EXECUTE, FILE_MAP_READ)
-        }
-        ["map-then-load", path] => {
-            assert!(map(
-                path,
-                PAGE_READONLY | SEC_IMAGE_NO_EXECUTE,
-                FILE_MAP_READ
-            ));
-            let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
-            // SAFETY: the name ends in zero.
-            unsafe { !LoadLibraryW(path.as_ptr()).is_null() }
         }
         _ => panic!("unknown arguments"),
     };
