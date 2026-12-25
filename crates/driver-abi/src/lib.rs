@@ -58,7 +58,9 @@ pub struct VerdictRequest {
     /// and must confirm it reached the same file.
     pub file_index: u64,
     pub path_units: u32,
-    pub reserved: u32,
+    /// The page protection and section flags Windows was asked for, combined.
+    /// For the log only.
+    pub section: u32,
     pub path: [u16; MAX_PATH_UNITS],
 }
 

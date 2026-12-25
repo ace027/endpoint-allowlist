@@ -214,6 +214,11 @@ async fn the_driver_learns_blocks_and_lets_go() {
     for how in ["map-data", "map-image-no-execute"] {
         assert_eq!(try_library(how, &library), WORKED, "{how} cannot run code");
     }
+    assert_eq!(
+        try_library("map-then-load", &library),
+        REFUSED,
+        "a harmless mapping must not open the way for a real one"
+    );
     time_starts("blocking", &approved);
 
     println!("A changed file");

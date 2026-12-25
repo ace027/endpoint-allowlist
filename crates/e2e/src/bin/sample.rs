@@ -51,6 +51,16 @@ fn main() -> std::process::ExitCode {
         ["map-image-no-execute", path] => {
             map(path, PAGE_READONLY | SEC_IMAGE_NO_EXECUTE, FILE_MAP_READ)
         }
+        ["map-then-load", path] => {
+            assert!(map(
+                path,
+                PAGE_READONLY | SEC_IMAGE_NO_EXECUTE,
+                FILE_MAP_READ
+            ));
+            let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            // SAFETY: the name ends in zero.
+            unsafe { !LoadLibraryW(path.as_ptr()).is_null() }
+        }
         _ => panic!("unknown arguments"),
     };
     ExitCode::from(if worked { 0 } else { 5 })

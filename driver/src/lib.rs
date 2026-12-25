@@ -154,13 +154,16 @@ fn operation(
     }
 }
 
-/// Whether this section would let the file's contents run. An image section can
-/// be created read-only and still end up executable, so the image flag counts
-/// on its own unless the caller asked for the no-execute kind.
+/// Whether this section would let the file's contents run. For an image section
+/// only the kind counts: the ordinary kind can be created read-only and still
+/// end up executable, and the no-execute kind never can, whatever page
+/// protection Windows reports for it.
 fn is_executable(protection: u32, attributes: u32) -> bool {
-    protection & PAGE_EXECUTE_ANY != 0
-        || (attributes & SEC_IMAGE != 0
-            && attributes & SEC_IMAGE_NO_EXECUTE != SEC_IMAGE_NO_EXECUTE)
+    if attributes & SEC_IMAGE != 0 {
+        attributes & SEC_IMAGE_NO_EXECUTE != SEC_IMAGE_NO_EXECUTE
+    } else {
+        protection & PAGE_EXECUTE_ANY != 0
+    }
 }
 
 /// Runs before Windows creates a section backed by a file.
@@ -200,7 +203,11 @@ unsafe extern "C" fn before_section(
         return PASS;
     }
 
-    let answer = decide(data, objects);
+    let answer = decide(
+        data,
+        objects,
+        section.PageProtection | section.AllocationAttributes,
+    );
     // The mode is read again here, so a switch away from enforce while a
     // program was waiting takes effect at once.
     if answer == Answer::Deny && MODE.load(SeqCst) == MODE_ENFORCE {
@@ -215,7 +222,7 @@ unsafe extern "C" fn before_section(
 }
 
 /// Uses a remembered "allow" when it still holds, and asks the agent if not.
-fn decide(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS) -> Answer {
+fn decide(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS, kind: u32) -> Answer {
     let network = is_network(objects);
     let stream = Stream::get_or_create(objects);
     let mut answer = Answer::Deny;
@@ -225,7 +232,7 @@ fn decide(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS) -> Answer {
         if !network && stream.as_ref().is_some_and(|s| s.is_allowed(epoch)) {
             return Answer::Allow;
         }
-        answer = ports::ask(data, objects, network);
+        answer = ports::ask(data, objects, network, kind);
         let Some(stream) = &stream else { break };
         if Some(stream.generation()) != generation {
             // Written while the agent was reading it. A file that never settles

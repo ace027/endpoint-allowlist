@@ -131,6 +131,12 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
         Ok(file) => {
             let (run, outcome) = judge.outcome(&judge.decide(&file));
             driver.answer(question, run);
+            if !run {
+                log(format!(
+                    "blocked {shown} (section {:#x})",
+                    question.request.section
+                ));
+            }
             if let Some(outcome) = outcome {
                 shared
                     .events

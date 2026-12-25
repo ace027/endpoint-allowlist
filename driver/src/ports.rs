@@ -220,13 +220,19 @@ impl<T> Drop for Pool<T> {
 
 /// Asks the agent whether this file may run. Anything but a clear "allow" from
 /// a connected agent is a "deny".
-pub fn ask(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS, network: bool) -> Answer {
+pub fn ask(
+    data: PFLT_CALLBACK_DATA,
+    objects: &FLT_RELATED_OBJECTS,
+    network: bool,
+    section: u32,
+) -> Answer {
     let Some(request) = Pool::<VerdictRequest>::new() else {
         return Answer::Deny;
     };
     // SAFETY: zeroed, exclusively owned, and all-zero is a valid request.
     let message = unsafe { &mut *request.0 };
     message.version = ABI_VERSION;
+    message.section = section;
     message.process_id = current_process() as u64;
     if network {
         message.flags |= FLAG_NETWORK;
