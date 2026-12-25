@@ -1,0 +1,33 @@
+# Kept out of the main workspace: it builds only on Windows with the Windows
+# Driver Kit, and it needs kernel-specific compiler settings.
+[workspace]
+
+[package]
+name = "allowlist-driver"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "allowlist"
+crate-type = ["cdylib"]
+test = false
+
+[package.metadata.wdk.driver-model]
+driver-type = "WDM"
+
+[dependencies]
+driver-abi = { path = "../crates/driver-abi" }
+
+[build-dependencies]
+bindgen = "0.73"
+wdk-build = "0.6"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+lto = true
+debug = 2

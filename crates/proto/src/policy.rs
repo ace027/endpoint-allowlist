@@ -1,0 +1,302 @@
+//! What a policy says and how a file is judged against it.
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Ordered from mildest to strictest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Records unknown files so they can be reviewed as a baseline.
+    Learning,
+    /// Records what would have been blocked, and blocks nothing.
+    Audit,
+    /// Blocks. Only lab computers accept it in this version.
+    Enforce,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Learning => "learning",
+            Self::Audit => "audit",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Allow,
+    Deny,
+}
+
+/// Who signed a file, as verified by the operating system.
+///
+/// Both halves are needed. A publisher name alone proves nothing, since anyone
+/// can put any name on a certificate they issue themselves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signer {
+    /// Hash of the to-be-signed part of the issuing certificate.
+    pub issuer_tbs: String,
+    /// The common name on the signing certificate.
+    pub publisher: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct File {
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<Signer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Match {
+    Hash { sha256: String },
+    Publisher { signer: Signer },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rule {
+    #[serde(default)]
+    pub id: String,
+    pub action: Action,
+    #[serde(flatten)]
+    pub matches: Match,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+pub const SCHEMA: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bundle {
+    pub schema: u32,
+    pub group_id: String,
+    pub version: i64,
+    pub mode: Mode,
+    pub issued_at: DateTime<Utc>,
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub allowed: bool,
+    /// The rule that decided, or `None` when no rule matched.
+    pub rule_id: Option<String>,
+}
+
+fn is_lower_hex(text: &str) -> bool {
+    text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn check_sha256(text: &str) -> Result<()> {
+    ensure!(
+        text.len() == 64 && is_lower_hex(text),
+        "sha256 must be 64 lowercase hex characters"
+    );
+    Ok(())
+}
+
+impl Signer {
+    pub fn validate(&self) -> Result<()> {
+        // Certificates may be hashed with SHA-1, SHA-256, SHA-384 or SHA-512.
+        ensure!(
+            matches!(self.issuer_tbs.len(), 40 | 64 | 96 | 128) && is_lower_hex(&self.issuer_tbs),
+            "issuer_tbs must be a lowercase hex certificate hash"
+        );
+        ensure!(
+            !self.publisher.trim().is_empty() && self.publisher.len() <= 256,
+            "publisher must be 1 to 256 bytes"
+        );
+        Ok(())
+    }
+}
+
+impl File {
+    pub fn validate(&self) -> Result<()> {
+        check_sha256(&self.sha256)?;
+        ensure!(self.signers.len() <= 16, "too many signers");
+        self.signers.iter().try_for_each(Signer::validate)
+    }
+}
+
+impl Rule {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.note.len() <= 2000, "the note is too long");
+        match &self.matches {
+            Match::Hash { sha256 } => check_sha256(sha256),
+            Match::Publisher { signer } => signer.validate(),
+        }
+    }
+
+    fn covers(&self, file: &File) -> bool {
+        match &self.matches {
+            Match::Hash { sha256 } => *sha256 == file.sha256,
+            Match::Publisher { signer } => file.signers.contains(signer),
+        }
+    }
+}
+
+impl Bundle {
+    pub fn parse(raw: &[u8]) -> Result<Self> {
+        let bundle: Self = serde_json::from_slice(raw).context("the policy is not valid")?;
+        if bundle.schema != SCHEMA {
+            bail!("policy schema {} is not supported", bundle.schema);
+        }
+        ensure!(
+            !bundle.group_id.is_empty() && bundle.version >= 1,
+            "the policy is missing its group or version"
+        );
+        for rule in &bundle.rules {
+            rule.validate()
+                .with_context(|| format!("rule {}", rule.id))?;
+        }
+        Ok(bundle)
+    }
+
+    /// Default deny. A deny rule beats any allow rule.
+    pub fn evaluate(&self, file: &File) -> Decision {
+        let mut allowed_by = None;
+        for rule in self.rules.iter().filter(|rule| rule.covers(file)) {
+            if rule.action == Action::Deny {
+                return Decision {
+                    allowed: false,
+                    rule_id: Some(rule.id.clone()),
+                };
+            }
+            allowed_by.get_or_insert_with(|| rule.id.clone());
+        }
+        Decision {
+            allowed: allowed_by.is_some(),
+            rule_id: allowed_by,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signer(issuer: char, publisher: &str) -> Signer {
+        Signer {
+            issuer_tbs: issuer.to_string().repeat(64),
+            publisher: publisher.into(),
+        }
+    }
+
+    fn file(hash: char, signers: Vec<Signer>) -> File {
+        File {
+            sha256: hash.to_string().repeat(64),
+            signers,
+        }
+    }
+
+    fn rule(id: &str, action: Action, matches: Match) -> Rule {
+        Rule {
+            id: id.into(),
+            action,
+            matches,
+            note: String::new(),
+        }
+    }
+
+    fn hash(c: char) -> Match {
+        Match::Hash {
+            sha256: c.to_string().repeat(64),
+        }
+    }
+
+    fn bundle(rules: Vec<Rule>) -> Bundle {
+        Bundle {
+            schema: SCHEMA,
+            group_id: "g".into(),
+            version: 1,
+            mode: Mode::Audit,
+            issued_at: Utc::now(),
+            rules,
+        }
+    }
+
+    #[test]
+    fn unknown_files_are_denied() {
+        let decision = bundle(vec![]).evaluate(&file('a', vec![]));
+        assert_eq!((decision.allowed, decision.rule_id), (false, None));
+    }
+
+    #[test]
+    fn deny_beats_allow_in_any_order() {
+        let publisher = Match::Publisher {
+            signer: signer('1', "Good Software"),
+        };
+        let target = file('a', vec![signer('1', "Good Software")]);
+        let mut rules = vec![
+            rule("allow", Action::Allow, publisher),
+            rule("deny", Action::Deny, hash('a')),
+        ];
+        for _ in 0..2 {
+            let decision = bundle(rules.clone()).evaluate(&target);
+            assert_eq!(decision.rule_id.as_deref(), Some("deny"));
+            assert!(!decision.allowed);
+            rules.reverse();
+        }
+        // The publisher's other files still run.
+        let other = file('b', vec![signer('1', "Good Software")]);
+        assert!(bundle(rules).evaluate(&other).allowed);
+    }
+
+    #[test]
+    fn a_publisher_needs_both_name_and_issuer() {
+        let rules = vec![rule(
+            "r",
+            Action::Allow,
+            Match::Publisher {
+                signer: signer('1', "Good Software"),
+            },
+        )];
+        let policy = bundle(rules);
+        assert!(
+            !policy
+                .evaluate(&file('a', vec![signer('2', "Good Software")]))
+                .allowed
+        );
+        assert!(
+            !policy
+                .evaluate(&file('a', vec![signer('1', "Good software")]))
+                .allowed
+        );
+    }
+
+    #[test]
+    fn bad_policies_are_refused() {
+        let good = serde_json::to_value(bundle(vec![rule("r", Action::Allow, hash('a'))])).unwrap();
+        let parse = |v: &serde_json::Value| Bundle::parse(&serde_json::to_vec(v).unwrap());
+        assert!(parse(&good).is_ok());
+        for (field, value) in [
+            ("schema", serde_json::json!(2)),
+            ("version", serde_json::json!(0)),
+            ("group_id", serde_json::json!("")),
+            ("mode", serde_json::json!("block-everything")),
+            (
+                "rules",
+                serde_json::json!([{"id":"r","action":"allow","kind":"path","path":"C:\\"}]),
+            ),
+            (
+                "rules",
+                serde_json::json!([{"id":"r","action":"allow","kind":"hash","sha256":"AA"}]),
+            ),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(parse(&bad).is_err(), "accepted a bad {field}");
+        }
+    }
+
+    #[test]
+    fn modes_are_ordered_by_strictness() {
+        assert!(Mode::Learning < Mode::Audit && Mode::Audit < Mode::Enforce);
+    }
+}

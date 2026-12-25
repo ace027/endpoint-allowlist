@@ -1,0 +1,334 @@
+//! Starts a real server on its own database, over TLS with a private CA.
+//!
+//! Needs `DATABASE_URL` to name a PostgreSQL server on which databases may be
+//! created, and `cargo build --workspace` to have built the agent.
+
+use std::{
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::Arc,
+};
+
+use base64::{Engine, prelude::BASE64_STANDARD};
+use proto::{
+    random_hex,
+    sign::PrivateKey,
+    wire::{
+        CheckinRequest, EnrollRequest, EnrollResponse, HEADER_DEVICE, HEADER_SEQUENCE,
+        HEADER_SIGNATURE, PATH_CHECKIN, PATH_ENROLL, signing_input,
+    },
+};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use server::{App, store::Store};
+use sqlx::PgPool;
+use tempfile::TempDir;
+
+pub struct Server {
+    pub url: String,
+    pub db: PgPool,
+    pub app: Arc<App>,
+    pub folder: TempDir,
+    pub client: reqwest::Client,
+}
+
+pub struct Admin<'a> {
+    server: &'a Server,
+    cookie: String,
+}
+
+impl Server {
+    pub async fn start() -> Self {
+        let base = std::env::var("DATABASE_URL").expect("set DATABASE_URL");
+        let name = format!("allowlist_test_{}", random_hex(6));
+        let setup = PgPool::connect(&base).await.expect("connect to PostgreSQL");
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&setup)
+            .await
+            .expect("create a database");
+        let (address, _) = base.rsplit_once('/').expect("a database URL");
+        let store = Store::open(&format!("{address}/{name}"), PrivateKey::generate(), 10)
+            .await
+            .expect("open the store");
+        let db = store.db.clone();
+        let app = Arc::new(App {
+            store,
+            poll_seconds: 1,
+            secure_cookies: true,
+        });
+
+        let folder = tempfile::tempdir().unwrap();
+        let (certificate, key, ca) = certificates();
+        std::fs::write(folder.path().join("ca.pem"), &ca).unwrap();
+        drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+            certificate.into_bytes(),
+            key.into_bytes(),
+        )
+        .await
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = server::router(app.clone()).into_make_service();
+        tokio::spawn(axum_server::from_tcp_rustls(listener, tls).serve(service));
+
+        let client = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
+            .no_proxy()
+            .build()
+            .unwrap();
+        Self {
+            url: format!("https://localhost:{port}"),
+            db,
+            app,
+            folder,
+            client,
+        }
+    }
+
+    pub async fn sign_in(&self, name: &str, role: &str) -> Admin<'_> {
+        let token = self
+            .app
+            .store
+            .set_admin("test", name, role)
+            .await
+            .expect("add an admin");
+        let answer = self
+            .client
+            .post(format!("{}/admin/api/login", self.url))
+            .header("x-allowlist-admin", "1")
+            .json(&json!({ "token": token }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let cookie = answer.headers()["set-cookie"].to_str().unwrap();
+        assert!(
+            ["HttpOnly", "SameSite=Strict", "Secure"]
+                .iter()
+                .all(|part| cookie.contains(part))
+        );
+        Admin {
+            server: self,
+            cookie: cookie.split(';').next().unwrap().into(),
+        }
+    }
+
+    /// Enrolls a computer and returns the agent running on it.
+    pub async fn computer(&self, token: &str, lab: bool) -> Agent {
+        let agent = Agent {
+            folder: tempfile::tempdir().unwrap(),
+        };
+        let ca = self.folder.path().join("ca.pem");
+        let mut arguments = vec![
+            "enroll",
+            "--server",
+            &self.url,
+            "--ca",
+            ca.to_str().unwrap(),
+            "--token",
+            token,
+        ];
+        if lab {
+            arguments.push("--lab");
+        }
+        agent.ok(&arguments).await;
+        agent.ok(&["sync"]).await;
+        agent
+    }
+
+    /// Enrolls a made-up computer whose requests the test can shape freely.
+    pub async fn raw_computer(&self, token: &str, lab: bool) -> RawComputer<'_> {
+        let key = PrivateKey::generate();
+        let request = EnrollRequest {
+            token: token.into(),
+            public_key: key.public().to_der().unwrap(),
+            hostname: "raw".into(),
+            platform: "linux".into(),
+            lab,
+            agent_version: "test".into(),
+        };
+        let answer = self
+            .client
+            .post(format!("{}{PATH_ENROLL}", self.url))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let answer: EnrollResponse = answer.error_for_status().unwrap().json().await.unwrap();
+        RawComputer {
+            server: self,
+            key,
+            id: answer.device_id,
+        }
+    }
+}
+
+fn certificates() -> (String, String, String) {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+    let mut ca = CertificateParams::new(vec![]).unwrap();
+    // Windows takes a certificate with the same name as its issuer for a
+    // self-signed one, so the names must differ.
+    ca.distinguished_name.push(DnType::CommonName, "Test CA");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_certificate = ca.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let certificate = CertificateParams::new(vec!["localhost".into()])
+        .unwrap()
+        .signed_by(&key, &Issuer::new(ca, ca_key))
+        .unwrap();
+    (certificate.pem(), key.serialize_pem(), ca_certificate.pem())
+}
+
+impl Admin<'_> {
+    pub async fn get(&self, path: &str) -> Value {
+        let answer = self
+            .server
+            .client
+            .get(format!("{}/admin/api/{path}", self.server.url))
+            .header("cookie", &self.cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK, "GET {path}");
+        answer.json().await.unwrap()
+    }
+
+    pub async fn try_post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let answer = self
+            .server
+            .client
+            .post(format!("{}/admin/api/{path}", self.server.url))
+            .header("cookie", &self.cookie)
+            .header("x-allowlist-admin", "1")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (answer.status(), answer.json().await.unwrap_or_default())
+    }
+
+    pub async fn post(&self, path: &str, body: Value) -> Value {
+        let (status, answer) = self.try_post(path, body).await;
+        assert_eq!(status, StatusCode::OK, "POST {path}: {answer}");
+        answer
+    }
+
+    pub async fn group(&self, name: &str, lab: bool) -> String {
+        let answer = self.post("groups", json!({"name": name, "lab": lab})).await;
+        answer["id"].as_str().unwrap().into()
+    }
+
+    pub async fn token(&self, group: &str, uses: u32) -> String {
+        let path = format!("groups/{group}/tokens");
+        let answer = self.post(&path, json!({"uses": uses, "hours": 1})).await;
+        answer["token"].as_str().unwrap().into()
+    }
+
+    pub async fn mode(&self, group: &str, mode: &str) {
+        self.post(&format!("groups/{group}/mode"), json!({ "mode": mode }))
+            .await;
+    }
+
+    /// The same request a browser would send if another website made it.
+    pub async fn from_another_site(&self, path: &str) -> StatusCode {
+        self.server
+            .client
+            .post(format!("{}/admin/api/{path}", self.server.url))
+            .header("cookie", &self.cookie)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+}
+
+/// A real agent process with its own folder.
+pub struct Agent {
+    pub folder: TempDir,
+}
+
+/// The agent sits in the build folder, somewhere above this test program.
+pub fn agent_program() -> PathBuf {
+    let name = format!("allowlist-agent{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .map(|folder| folder.join(&name))
+        .find(|path| path.is_file())
+        .expect("run `cargo build --workspace` first")
+}
+
+impl Agent {
+    pub async fn run(&self, arguments: &[&str]) -> Output {
+        let mut command = Command::new(agent_program());
+        command
+            .arg("--dir")
+            .arg(self.folder.path())
+            .args(arguments)
+            .env_remove("HTTPS_PROXY");
+        tokio::task::spawn_blocking(move || command.output().expect("start the agent"))
+            .await
+            .unwrap()
+    }
+
+    pub async fn ok(&self, arguments: &[&str]) -> String {
+        let output = self.run(arguments).await;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        text
+    }
+
+    /// Starts a program through the lab gate and returns its exit code.
+    pub async fn exec(&self, program: &Path) -> i32 {
+        let output = self.run(&["exec", program.to_str().unwrap()]).await;
+        output.status.code().unwrap()
+    }
+
+    pub fn id(&self) -> String {
+        let raw = std::fs::read(self.folder.path().join("state.json")).unwrap();
+        let state: Value = serde_json::from_slice(&raw).unwrap();
+        state["device_id"].as_str().unwrap().into()
+    }
+}
+
+pub struct RawComputer<'a> {
+    server: &'a Server,
+    pub key: PrivateKey,
+    pub id: String,
+}
+
+impl RawComputer<'_> {
+    pub async fn check_in(&self, sequence: i64, request: &CheckinRequest) -> (StatusCode, Value) {
+        let body = serde_json::to_vec(request).unwrap();
+        self.send(sequence, &body, &body).await
+    }
+
+    /// Signs one body and sends another.
+    pub async fn send(&self, sequence: i64, signed: &[u8], sent: &[u8]) -> (StatusCode, Value) {
+        let message = signing_input("POST", PATH_CHECKIN, &self.id, sequence, signed);
+        let answer = self
+            .server
+            .client
+            .post(format!("{}{PATH_CHECKIN}", self.server.url))
+            .header(HEADER_DEVICE, &self.id)
+            .header(HEADER_SEQUENCE, sequence)
+            .header(
+                HEADER_SIGNATURE,
+                BASE64_STANDARD.encode(self.key.sign_request(&message)),
+            )
+            .body(sent.to_vec())
+            .send()
+            .await
+            .unwrap();
+        (answer.status(), answer.json().await.unwrap_or_default())
+    }
+}

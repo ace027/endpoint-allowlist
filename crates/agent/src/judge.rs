@@ -1,0 +1,64 @@
+//! Decides what happens to one file. The driver and the lab gate both use this.
+
+use std::path::Path;
+
+use anyhow::Result;
+use proto::{
+    policy::{Bundle, Decision, File, Mode},
+    wire::Outcome,
+};
+
+use crate::{os, state::Agent};
+
+/// The policy and mode in use at one moment.
+pub struct Judge {
+    pub mode: Mode,
+    pub policy: Option<Bundle>,
+    /// Why there is no usable policy.
+    pub problem: Option<String>,
+    /// This program. It must always run, or a recovery code could not be typed
+    /// in on a computer that is blocking.
+    own_hash: String,
+}
+
+impl Judge {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let agent = Agent::load(dir)?;
+        let (policy, problem) = match agent.policy() {
+            Ok(policy) => (Some(policy), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        let own = std::env::current_exe()?;
+        Ok(Self {
+            mode: agent.mode(policy.as_ref()),
+            policy,
+            problem,
+            own_hash: os::hash(&mut std::fs::File::open(own)?)?,
+        })
+    }
+
+    pub fn decide(&self, file: &File) -> Decision {
+        if file.sha256 == self.own_hash {
+            return Decision {
+                allowed: true,
+                rule_id: Some("built-in: this agent".into()),
+            };
+        }
+        match &self.policy {
+            Some(policy) => policy.evaluate(file),
+            None => Decision {
+                allowed: false,
+                rule_id: None,
+            },
+        }
+    }
+
+    /// Whether a file with this decision may run, and what to report if no rule
+    /// allows it.
+    pub fn outcome(&self, decision: &Decision) -> (bool, Option<Outcome>) {
+        if decision.allowed {
+            return (true, None);
+        }
+        (self.mode != Mode::Enforce, Some(self.mode.into()))
+    }
+}

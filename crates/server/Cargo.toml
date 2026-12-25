@@ -1,0 +1,32 @@
+[package]
+name = "server"
+description = "The central service: rules, signed policies, check-ins and the admin screen"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "server"
+
+[[bin]]
+name = "allowlist-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum = "0.8"
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+proto.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["chrono", "derive", "json", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "limit", "set-header", "timeout"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

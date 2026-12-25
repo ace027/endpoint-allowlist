@@ -1,0 +1,308 @@
+//! Enrollment and check-ins.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use proto::{
+    random_hex,
+    sign::{PrivateKey, PublicKey},
+    wire::*,
+};
+use serde::de::DeserializeOwned;
+use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
+
+use crate::{
+    events::Batch,
+    os,
+    state::{Agent, State, VERSION, lock, read_json, write_json},
+};
+
+const MAX_ANSWER: u64 = 64 << 20;
+
+struct Client {
+    agent: ureq::Agent,
+    server: String,
+}
+
+fn is_loopback(server: &str) -> bool {
+    server
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next()?.parse::<std::net::SocketAddr>().ok())
+        .is_some_and(|address| address.ip().is_loopback())
+}
+
+impl Client {
+    fn new(server: &str, ca_file: Option<&Path>) -> Result<Self> {
+        ensure!(
+            server.starts_with("https://") || is_loopback(server),
+            "the server address must start with https://"
+        );
+        let roots = match ca_file {
+            None => RootCerts::PlatformVerifier,
+            Some(path) => {
+                let pem = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                let certificates: Vec<_> = parse_pem(&pem)
+                    .filter_map(|item| match item {
+                        Ok(PemItem::Certificate(certificate)) => Some(certificate),
+                        _ => None,
+                    })
+                    .collect();
+                ensure!(
+                    !certificates.is_empty(),
+                    "the CA file has no certificates in it"
+                );
+                RootCerts::Specific(Arc::new(certificates))
+            }
+        };
+        let provider = if cfg!(windows) {
+            TlsProvider::NativeTls
+        } else {
+            TlsProvider::Rustls
+        };
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(60)))
+            // The server never redirects agents, so a redirect is a mistake or
+            // an attack.
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .proxy(None)
+            .tls_config(
+                TlsConfig::builder()
+                    .provider(provider)
+                    .root_certs(roots)
+                    .build(),
+            )
+            .build();
+        Ok(Self {
+            agent: config.into(),
+            server: server.trim_end_matches('/').into(),
+        })
+    }
+
+    fn call<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<T> {
+        let mut request = self
+            .agent
+            .post(format!("{}{path}", self.server))
+            .content_type("application/json");
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let mut answer = request.send(body).context("reach the server")?;
+        let status = answer.status();
+        let raw = answer
+            .body_mut()
+            .with_config()
+            .limit(MAX_ANSWER)
+            .read_to_vec()?;
+        if status != 200 {
+            let reason = serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|answer| answer["error"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            bail!("the server answered {}: {reason}", status.as_u16());
+        }
+        serde_json::from_slice(&raw).context("read the server's answer")
+    }
+}
+
+pub struct Enrollment {
+    pub server: String,
+    pub ca_file: Option<PathBuf>,
+    pub token: String,
+    pub lab: bool,
+}
+
+pub fn enroll(dir: &Path, options: Enrollment) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    os::protect_folder(dir).context("protect the agent folder")?;
+    let _lock = lock(dir)?;
+    ensure!(
+        !dir.join("state.json").exists(),
+        "this computer is already enrolled"
+    );
+    let ca_file = options.ca_file.map(std::path::absolute).transpose()?;
+    let client = Client::new(&options.server, ca_file.as_deref())?;
+    // A key left by an earlier failed attempt is used again.
+    let key_path = dir.join("device.key");
+    if !key_path.exists() {
+        PrivateKey::generate().save_new(&key_path)?;
+    }
+    let key = PrivateKey::load(&key_path)?;
+    let request = EnrollRequest {
+        token: options.token,
+        public_key: key.public().to_der()?,
+        hostname: hostname::get()?.to_string_lossy().into_owned(),
+        platform: std::env::consts::OS.into(),
+        lab: options.lab,
+        agent_version: VERSION.into(),
+    };
+    let answer: EnrollResponse = client.call(PATH_ENROLL, &[], &serde_json::to_vec(&request)?)?;
+    PublicKey::from_der(&answer.policy_key).context("the server sent a bad policy key")?;
+    write_json(
+        &dir.join("state.json"),
+        &State {
+            server: options.server,
+            ca_file,
+            lab: options.lab,
+            device_id: answer.device_id,
+            group_id: answer.group_id,
+            policy_key: hex::encode(answer.policy_key),
+            sequence: 0,
+            batch_seq: 0,
+            min_version: 0,
+            challenge: None,
+            recovered_at: 0,
+            requests: Default::default(),
+        },
+    )
+}
+
+/// Queues an access request for the next check-in and returns its ID.
+pub fn request_access(dir: &Path, path: &Path, reason: &str) -> Result<String> {
+    ensure!(
+        !reason.trim().is_empty(),
+        "give a reason, so the approver can decide"
+    );
+    Agent::load(dir)?;
+    let path = std::path::absolute(path)?;
+    let request = AccessRequest {
+        id: random_hex(12),
+        file: os::inspect(&path)?,
+        path: path.to_string_lossy().into_owned(),
+        user: os::user_name(),
+        reason: reason.into(),
+    };
+    let folder = dir.join("requests");
+    fs::create_dir_all(&folder)?;
+    write_json(&folder.join(format!("{}.json", request.id)), &request)?;
+    Ok(request.id)
+}
+
+fn waiting_requests(folder: &Path) -> Result<Vec<AccessRequest>> {
+    if !folder.exists() {
+        return Ok(vec![]);
+    }
+    let mut requests = vec![];
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        if requests.len() == MAX_REQUESTS {
+            break;
+        }
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+            && let Some(request) = read_json(&path)?
+        {
+            requests.push(request);
+        }
+    }
+    Ok(requests)
+}
+
+/// What the running agent adds to a check-in.
+#[derive(Default)]
+pub struct Report {
+    pub driver: String,
+    pub error: String,
+}
+
+/// Does one check-in and returns how long to wait before the next.
+pub fn check_in(dir: &Path, report: &Report) -> Result<Duration> {
+    Agent::locked(dir, |agent| agent.check_in(report))
+}
+
+impl Agent {
+    fn check_in(&mut self, report: &Report) -> Result<Duration> {
+        let client = Client::new(&self.state.server, self.state.ca_file.as_deref())?;
+        let policy = self.policy();
+        let mut error = report.error.clone();
+        if let Err(problem) = &policy
+            && self.state.min_version > 0
+        {
+            // The server sends a fresh copy, because the version below is zero.
+            error = format!("{problem:#} {error}").trim().into();
+        }
+        let batch = Batch::next(self)?;
+        let folder = self.dir.join("requests");
+        let requests = waiting_requests(&folder)?;
+        let request = CheckinRequest {
+            agent_version: VERSION.into(),
+            applied_version: policy.as_ref().map_or(0, |policy| policy.version),
+            applied_mode: policy.as_ref().ok().map(|policy| self.mode(Some(policy))),
+            driver: report.driver.clone(),
+            error,
+            batch_seq: batch.seq,
+            events: batch.events.clone(),
+            open_requests: self
+                .state
+                .requests
+                .iter()
+                .filter(|(_, status)| *status == "pending")
+                .map(|(id, _)| id.clone())
+                .take(MAX_OPEN_REQUESTS)
+                .collect(),
+            requests,
+        };
+        let body = serde_json::to_vec(&request)?;
+
+        // Saved before sending: a counter must never be used twice, even after
+        // a crash.
+        self.state.sequence += 1;
+        self.save()?;
+        let message = signing_input(
+            "POST",
+            PATH_CHECKIN,
+            &self.state.device_id,
+            self.state.sequence,
+            &body,
+        );
+        let answer: CheckinResponse = client.call(
+            PATH_CHECKIN,
+            &[
+                (HEADER_DEVICE, self.state.device_id.clone()),
+                (HEADER_SEQUENCE, self.state.sequence.to_string()),
+                (
+                    HEADER_SIGNATURE,
+                    BASE64_STANDARD.encode(self.key.sign_request(&message)),
+                ),
+            ],
+            &body,
+        )?;
+
+        batch.confirm(self)?;
+        for sent in &request.requests {
+            self.state
+                .requests
+                .insert(sent.id.clone(), "pending".into());
+        }
+        for decided in answer.requests {
+            if let Some(status) = self.state.requests.get_mut(&decided.id) {
+                *status = decided.status;
+            }
+        }
+        self.save()?;
+        for sent in &request.requests {
+            fs::remove_file(folder.join(format!("{}.json", sent.id)))
+                .map_err(|error| anyhow!("remove a sent request: {error}"))?;
+        }
+        if let Some(envelope) = &answer.policy {
+            self.accept(envelope)?;
+        }
+        if batch.more {
+            return Ok(Duration::from_secs(1));
+        }
+        Ok(Duration::from_secs(answer.poll_seconds.clamp(1, 86_400)))
+    }
+}

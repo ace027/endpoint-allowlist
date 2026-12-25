@@ -1,0 +1,142 @@
+//! The messages the agent and server exchange.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    policy::{File, Mode},
+    sign::Envelope,
+};
+
+pub const PATH_ENROLL: &str = "/v1/enroll";
+pub const PATH_CHECKIN: &str = "/v1/checkin";
+
+pub const HEADER_DEVICE: &str = "x-device-id";
+pub const HEADER_SEQUENCE: &str = "x-sequence";
+pub const HEADER_SIGNATURE: &str = "x-signature";
+
+pub const MAX_BODY: usize = 1 << 20;
+pub const MAX_EVENTS: usize = 500;
+pub const MAX_REQUESTS: usize = 20;
+pub const MAX_OPEN_REQUESTS: usize = 100;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EnrollRequest {
+    pub token: String,
+    #[serde(with = "crate::base64_bytes")]
+    pub public_key: Vec<u8>,
+    pub hostname: String,
+    pub platform: String,
+    /// A throwaway test computer. Only these may ever block anything.
+    pub lab: bool,
+    pub agent_version: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EnrollResponse {
+    pub device_id: String,
+    pub group_id: String,
+    #[serde(with = "crate::base64_bytes")]
+    pub policy_key: Vec<u8>,
+}
+
+/// What happened when a file that no rule allows was about to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Learned,
+    WouldBlock,
+    Blocked,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Learned => "learned",
+            Self::WouldBlock => "would_block",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+impl From<Mode> for Outcome {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Learning => Self::Learned,
+            Mode::Audit => Self::WouldBlock,
+            Mode::Enforce => Self::Blocked,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub file: File,
+    pub path: String,
+    pub outcome: Outcome,
+    pub count: i64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AccessRequest {
+    pub id: String,
+    pub file: File,
+    pub path: String,
+    pub user: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct CheckinRequest {
+    pub agent_version: String,
+    /// Zero when the computer has no usable policy, which gets it a fresh copy.
+    pub applied_version: i64,
+    #[serde(default)]
+    pub applied_mode: Option<Mode>,
+    /// `off`, `watching` or `blocking`, or empty where there is no driver.
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub batch_seq: i64,
+    #[serde(default)]
+    pub events: Vec<Event>,
+    #[serde(default)]
+    pub requests: Vec<AccessRequest>,
+    #[serde(default)]
+    pub open_requests: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RequestStatus {
+    pub id: String,
+    pub status: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckinResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Envelope>,
+    #[serde(default)]
+    pub requests: Vec<RequestStatus>,
+    pub poll_seconds: u64,
+}
+
+/// What a computer signs. It covers everything that gives the request meaning,
+/// so no part can be swapped after signing.
+pub fn signing_input(
+    method: &str,
+    path: &str,
+    device_id: &str,
+    sequence: i64,
+    body: &[u8],
+) -> Vec<u8> {
+    let digest = hex::encode(Sha256::digest(body));
+    format!("{method}\n{path}\n{device_id}\n{sequence}\n{digest}").into_bytes()
+}

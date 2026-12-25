@@ -1,0 +1,287 @@
+// Text from computers is only ever added as text nodes, never as HTML.
+const el = (tag, props = {}, ...children) => {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key in node && key !== "list") node[key] = value;
+    else node.setAttribute(key, value);
+  }
+  node.append(...children.flat().filter((child) => child != null && child !== false));
+  return node;
+};
+const byId = (id) => document.getElementById(id);
+const RANK = { viewer: 1, approver: 2, admin: 3 };
+let me = null;
+const can = (role) => RANK[me?.role] >= RANK[role];
+
+function notify(text, kind = "") {
+  const notice = byId("notice");
+  notice.textContent = text;
+  notice.className = kind;
+  notice.hidden = !text;
+}
+
+async function api(path, body) {
+  const response = await fetch(`/admin/api/${path}`, body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Allowlist-Admin": "1" },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({ error: "the server gave no answer" }));
+  if (!response.ok) {
+    if (response.status === 401 && me) { me = null; signIn(); }
+    throw new Error(data.error);
+  }
+  return data;
+}
+
+// Runs a change, says how it went, and shows the page again.
+async function act(work, done) {
+  notify("");
+  try {
+    await work();
+    await show();
+    notify(done, "good");
+  } catch (error) {
+    notify(error.message, "bad");
+  }
+}
+
+const date = (value) => value ? new Date(value).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "Never";
+const tag = (text, kind = "") => el("span", { className: `tag ${kind}` }, text);
+const publisher = (signers) => signers?.[0]?.publisher;
+const button = (text, onclick, className = "") => el("button", { type: "button", onclick, className }, text);
+
+function table(heads, rows, empty) {
+  if (!rows.length) return el("div", { className: "scroll" }, el("p", { className: "empty" }, empty));
+  return el("div", { className: "scroll" }, el("table", {},
+    el("thead", {}, el("tr", {}, heads.map((head) => el("th", { scope: "col" }, head)))),
+    el("tbody", {}, rows.map((cells) => el("tr", {}, cells.map((cell) =>
+      typeof cell === "number" ? el("td", { className: "number" }, cell.toLocaleString()) : el("td", {}, cell)))))));
+}
+
+// Asks for a few values in a dialog. Resolves to null when cancelled.
+function ask(title, text, fields, confirm) {
+  const dialog = byId("dialog");
+  return new Promise((resolve) => {
+    let answer = null;
+    const form = el("form", {
+      onsubmit: (event) => {
+        event.preventDefault();
+        answer = Object.fromEntries(new FormData(form));
+        dialog.close();
+      },
+    },
+    el("h1", {}, title), text && el("p", { className: "lead" }, text),
+    fields.map(([name, label, props = {}]) => el("label", {}, label, el("input", { name, required: true, ...props }))),
+    el("div", { className: "actions" }, el("button", { className: "main" }, confirm), button("Cancel", () => dialog.close())));
+    dialog.replaceChildren(form);
+    dialog.onclose = () => resolve(answer);
+    dialog.showModal();
+  });
+}
+
+function reveal(title, text, secret) {
+  const dialog = byId("dialog");
+  dialog.replaceChildren(el("h1", {}, title), el("p", { className: "lead" }, text),
+    el("code", { className: "secret" }, secret), el("p", {}, button("Close", () => dialog.close(), "main")));
+  dialog.onclose = null;
+  dialog.showModal();
+}
+
+const pages = {
+  requests: { title: "Requests", draw: requests },
+  groups: { title: "Groups", draw: groups },
+  computers: { title: "Computers", draw: computers },
+  audit: { title: "Audit log", draw: auditLog },
+};
+
+async function requests() {
+  const [pending, decided] = await Promise.all([api("requests"), api("requests?status=decided")]);
+  const file = (r) => [el("span", { className: "path" }, r.path),
+    el("span", { className: "sub" }, publisher(r.file.signers) ? `Signed by ${publisher(r.file.signers)}` : "Not signed"),
+    el("span", { className: "sub" }, `SHA-256 ${r.file.sha256}`)];
+  const who = (r) => [r.hostname, el("span", { className: "sub" }, [r.username, r.group_name].filter(Boolean).join(", "))];
+  const decide = (r, approve, done) => async () => {
+    const answer = await ask(approve ? "Approve this program?" : "Deny this request?",
+      { hash: `Every computer in ${r.group_name} will be able to run this exact file.`,
+        publisher: `Every computer in ${r.group_name} will be able to run anything signed by ${publisher(r.file.signers)}.` }[approve]
+        ?? "The program stays unapproved.",
+      [["note", "Note (optional)", { required: false, maxLength: 500 }]], approve ? "Approve" : "Deny");
+    if (answer) act(() => api(`requests/${r.device_id}/${r.id}/decide`, { approve, note: answer.note }), done);
+  };
+  return [
+    el("h1", {}, "Requests"),
+    el("p", { className: "lead" }, "People asking to run a program that the policy does not allow."),
+    table(["Program", "Asked by", "Reason", "Asked", ""], pending.map((r) => [file(r), who(r), r.reason, date(r.created_at),
+      can("approver") && el("div", { className: "actions" },
+        button("Approve this file", decide(r, "hash", "Approved. Computers get it at their next check-in."), "main"),
+        publisher(r.file.signers) && button("Approve publisher", decide(r, "publisher", "Publisher approved. Computers get it at their next check-in.")),
+        button("Deny", decide(r, null, "Request denied.")))]), "Nothing is waiting for a decision."),
+    el("h2", {}, "Decided"),
+    table(["Program", "Asked by", "Decision", "Decided"], decided.map((r) => [file(r), who(r),
+      [tag(r.status, r.status === "approved" ? "good" : "bad"), el("span", { className: "sub" }, `by ${r.decided_by}`), r.note && el("span", { className: "sub" }, r.note)],
+      date(r.decided_at)]), "No decisions yet."),
+  ];
+}
+
+const MODES = { learning: ["Learning", ""], audit: ["Audit", "warn"], enforce: ["Blocking", "bad"] };
+const modeTag = (mode) => MODES[mode] ? tag(...MODES[mode]) : "None yet";
+
+async function groups(id) {
+  const all = await api("groups");
+  const group = all.find((g) => g.id === id);
+  if (group) return groupPage(group);
+  return [
+    el("div", { className: "bar" }, el("h1", {}, "Groups"), can("admin") && button("New group", async () => {
+      const answer = await ask("New group", "Lab groups are for throwaway test computers. Only they can block programs in this version.",
+        [["name", "Name", { maxLength: 100 }], ["lab", "Lab group", { type: "checkbox", required: false }]], "Create group");
+      if (answer) act(() => api("groups", { name: answer.name, lab: answer.lab === "on" }), "Group created.");
+    })),
+    table(["Group", "Mode", "Rules", "Computers", "On the latest policy", "Not seen for a day"], all.map((g) => [
+      [button(g.name, () => go("groups", g.id), "quiet"), g.lab && tag("Lab")], modeTag(g.mode), g.rules, g.devices, g.up_to_date, g.silent,
+    ]), "Create a group to start."),
+  ];
+}
+
+async function groupPage(group) {
+  const base = `groups/${group.id}`;
+  const [unapproved, rules, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/versions`)]);
+  const allow = (matches, note) => ({ action: "allow", note, ...matches });
+  const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
+  const setMode = (mode, text) => async () => {
+    if (await ask(`Switch to ${MODES[mode][0].toLowerCase()}?`, text, [], "Switch")) act(() => api(`${base}/mode`, { mode }), "Mode changed.");
+  };
+  const describe = (rule) => rule.kind === "hash"
+    ? [el("span", { className: "path" }, rule.note || "One file"), el("span", { className: "sub" }, `SHA-256 ${rule.sha256}`)]
+    : [`Anything signed by ${rule.signer.publisher}`, el("span", { className: "sub" }, `Issuer ${rule.signer.issuer_tbs}`)];
+  return [
+    button("All groups", () => go("groups"), "quiet"),
+    el("div", { className: "bar" }, el("h1", {}, group.name), modeTag(group.mode), group.lab && tag("Lab"), `Policy version ${group.current_version}`),
+    can("admin") && el("div", { className: "bar" },
+      group.mode !== "learning" && button("Switch to learning", setMode("learning", "Computers record new programs and block nothing.")),
+      group.mode !== "audit" && button("Switch to audit", setMode("audit", "Computers record what would have been blocked and block nothing.")),
+      group.lab && group.mode !== "enforce" && button("Switch to blocking", setMode("enforce", `Computers will block everything without a rule. ${unapproved.length} files seen in this group have no rule yet.`)),
+      button("New enrollment token", async () => {
+        const answer = await ask("New enrollment token", "Computers use it once each to join this group.",
+          [["uses", "How many computers", { type: "number", min: 1, max: 100000, value: 1 }], ["hours", "Expires after how many hours", { type: "number", min: 1, max: 720, value: 24 }]], "Create token");
+        if (!answer) return;
+        try {
+          const { token } = await api(`${base}/tokens`, { uses: Number(answer.uses), hours: Number(answer.hours) });
+          reveal("Enrollment token", "Copy it now. It is not shown again.", token);
+        } catch (error) { notify(error.message, "bad"); }
+      })),
+    el("h2", {}, "Programs without a rule"),
+    can("approver") && unapproved.length > 1 && el("div", { className: "bar" }, button(`Approve all ${unapproved.length} files`, async () => {
+      if (!await ask("Approve everything in this list?", "Do this only for a baseline you trust. Each file gets its own rule.", [], "Approve all")) return;
+      act(async () => {
+        await api(`${base}/rules`, { rules: unapproved.map(hashRule) });
+      }, "Baseline approved.");
+    })),
+    table(["Program", "Computers", "Times run", "Last run", ""], unapproved.slice(0, 200).map((f) => [
+      [el("span", { className: "path" }, f.path), el("span", { className: "sub" }, publisher(f.signers) ? `Signed by ${publisher(f.signers)}` : "Not signed"), el("span", { className: "sub" }, `SHA-256 ${f.sha256}`)],
+      f.devices, f.runs, date(f.last_seen),
+      can("approver") && el("div", { className: "actions" },
+        button("Approve file", () => act(() => api(`${base}/rules`, { rules: [hashRule(f)] }), "File approved.")),
+        publisher(f.signers) && button("Approve publisher", () => act(() => api(`${base}/rules`, { rules: [allow({ kind: "publisher", signer: f.signers[0] }, "")] }), "Publisher approved."))),
+    ]), "Every program seen in this group has a rule."),
+    unapproved.length > 200 && el("p", { className: "lead" }, `Showing the 200 most common of ${unapproved.length}.`),
+    el("h2", {}, "Rules"),
+    table(["Rule", "Effect", "Added", ""], rules.map((r) => [describe(r.body), tag(r.body.action === "allow" ? "Allow" : "Deny", r.body.action === "allow" ? "good" : "bad"),
+      [date(r.created_at), el("span", { className: "sub" }, `by ${r.created_by}`)],
+      can("approver") && button("Remove", () => act(() => api(`rules/${r.id}/revoke`, {}), "Rule removed."))]), "No rules yet. Everything counts as unapproved."),
+    el("h2", {}, "Policy versions"),
+    table(["Version", "Change", "Published", ""], versions.map((v, i) => [v.version, v.reason, [date(v.created_at), el("span", { className: "sub" }, `by ${v.created_by}`)],
+      i > 0 && can("admin") && button("Go back to this", async () => {
+        if (await ask(`Go back to version ${v.version}?`, "Its rules are published again as a new version. This never makes the group stricter.", [], "Go back")) act(() => api(`${base}/rollback`, { version: v.version }), "Rolled back.");
+      })]), ""),
+  ];
+}
+
+let search = "";
+async function computers() {
+  const list = await api(`devices?search=${encodeURIComponent(search)}`);
+  const state = (d) => d.revoked_at ? tag("Removed", "bad")
+    : d.duplicate_at ? tag("Possible copy", "bad")
+    : d.last_error ? tag("Problem", "warn")
+    : d.applied_version === d.current_version ? tag("Up to date", "good") : tag("Waiting for policy", "warn");
+  return [
+    el("h1", {}, "Computers"),
+    el("form", { className: "bar", onsubmit: (event) => { event.preventDefault(); search = new FormData(event.target).get("q"); show(); } },
+      el("input", { name: "q", value: search, placeholder: "Computer name", ariaLabel: "Computer name" }), el("button", {}, "Search")),
+    table(["Computer", "Group", "State", "Mode", "Last check-in", ""], list.map((d) => [
+      [d.hostname, el("span", { className: "sub" }, `${d.platform}, ${d.id}`)], d.group_name,
+      [state(d), d.last_error && el("span", { className: "sub" }, d.last_error)],
+      [modeTag(d.applied_mode), d.driver && el("span", { className: "sub" }, `Driver ${d.driver}`)], date(d.last_seen),
+      can("admin") && !d.revoked_at && el("div", { className: "actions" },
+        button("Recovery code", async () => {
+          const answer = await ask("Recovery code", "Run the challenge command on the computer, then type what it shows.", [["challenge", "Challenge"]], "Make code");
+          if (!answer) return;
+          try {
+            const { code } = await api(`devices/${d.id}/recovery`, answer);
+            reveal("Recovery code", "It works once, on this computer only, and turns blocking off until the next policy.", code);
+          } catch (error) { notify(error.message, "bad"); }
+        }),
+        button("Remove", async () => {
+          if (await ask(`Remove ${d.hostname}?`, "The server will stop accepting this computer. It must enroll again to come back.", [], "Remove")) act(() => api(`devices/${d.id}/revoke`, {}), "Computer removed.");
+        })),
+    ]), "No computers found."),
+    list.length === 100 && el("p", { className: "lead" }, "Showing the first 100. Search to narrow the list."),
+  ];
+}
+
+async function auditLog() {
+  const [entries, check] = await Promise.all([api("audit"), api("audit/verify")]);
+  return [
+    el("h1", {}, "Audit log"),
+    el("p", { className: "lead" }, check.ok ? tag("Intact", "good") : tag("Altered", "bad"), " ",
+      check.ok ? `All ${check.entries.toLocaleString()} entries match their chain. ` : `${check.problem}. `,
+      el("span", { className: "sub" }, `Latest hash ${check.head}`)),
+    table(["Entry", "When", "Who", "What", "Details"], entries.map((e) => [e.seq, date(e.at), e.actor, [e.action, el("span", { className: "sub" }, e.target)],
+      el("span", { className: "sub" }, e.detail)]), "Nothing recorded yet."),
+  ];
+}
+
+const place = () => location.hash.slice(1).split("/");
+function go(page, id) {
+  const hash = `#${page}${id ? `/${id}` : ""}`;
+  if (location.hash === hash) show();
+  else location.hash = hash;
+}
+
+let drawing = 0;
+async function show() {
+  if (!me) return signIn();
+  const [name, id] = place();
+  const page = pages[name] ? name : "requests";
+  byId("top").hidden = false;
+  byId("who").textContent = `${me.name} (${me.role})`;
+  byId("tabs").replaceChildren(...Object.entries(pages).map(([key, { title }]) =>
+    el("button", { type: "button", onclick: () => go(key), ...(key === page && { "aria-current": "page" }) }, title)));
+  const turn = ++drawing;
+  try {
+    const nodes = await pages[page].draw(id);
+    if (turn === drawing) byId("main").replaceChildren(...nodes.filter(Boolean));
+  } catch (error) {
+    notify(error.message, "bad");
+  }
+}
+
+function signIn() {
+  byId("top").hidden = true;
+  byId("main").replaceChildren(el("form", {
+    className: "signin",
+    onsubmit: async (event) => {
+      event.preventDefault();
+      notify("");
+      try {
+        me = await api("login", Object.fromEntries(new FormData(event.target)));
+        await show();
+      } catch (error) { notify(error.message, "bad"); }
+    },
+  }, el("h1", {}, "Endpoint allowlist"), el("label", {}, "Access token ", el("input", { name: "token", type: "password", required: true, autocomplete: "off" })), el("button", { className: "main" }, "Sign in")));
+}
+
+byId("logout").addEventListener("click", async () => { await api("logout", {}).catch(() => {}); me = null; signIn(); });
+addEventListener("hashchange", () => { notify(""); show(); });
+api("me").then((actor) => { me = actor; }).catch(() => {}).finally(show);
