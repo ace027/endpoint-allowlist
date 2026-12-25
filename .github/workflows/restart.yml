@@ -1,0 +1,12 @@
+name: Restart
+on:
+  push:
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          ls -l /dev/kvm; nproc; free -g; df -h / /mnt; lsblk
+          grep -oE 'vmx|svm' /proc/cpuinfo | sort | uniq -c
+          which qemu-system-x86_64 qemu-img virt-customize; ls /usr/share/OVMF 2>&1 | head
