@@ -308,6 +308,10 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     works("sc.exe start allowlist-agent");
     shows(&admin, "on").await;
     denied("write after the restart", open_to_write(&control));
+    // Windows does some of this work in other processes, which the agent must
+    // still be able to use when it was protected from its first moment.
+    let signed = agent_works(&["check", r"C:\Windows\System32\notepad.exe"]);
+    assert!(signed.contains("signed by: "), "{signed}");
 
     println!("Uninstall");
     let (_, shown) = challenge();

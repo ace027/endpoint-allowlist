@@ -60,11 +60,6 @@ impl Client {
                 RootCerts::Specific(Arc::new(certificates))
             }
         };
-        let provider = if cfg!(windows) {
-            TlsProvider::NativeTls
-        } else {
-            TlsProvider::Rustls
-        };
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(60)))
             // The server never redirects agents, so a redirect is a mistake or
@@ -75,7 +70,7 @@ impl Client {
             .proxy(None)
             .tls_config(
                 TlsConfig::builder()
-                    .provider(provider)
+                    .provider(TlsProvider::Rustls)
                     .root_certs(roots)
                     .build(),
             )

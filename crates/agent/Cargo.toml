@@ -21,11 +21,12 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# Not the TLS that Windows ships: that needs the lsass process to open the
+# agent's process, which tamper protection refuses.
+ureq = { version = "3", default-features = false, features = ["gzip", "platform-verifier", "rustls"] }
 
 [target.'cfg(windows)'.dependencies]
 driver-abi.workspace = true
-# Uses the TLS that Windows ships and patches.
-ureq = { version = "3", default-features = false, features = ["gzip", "native-tls"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -43,5 +44,3 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
-[target.'cfg(not(windows))'.dependencies]
-ureq = { version = "3", default-features = false, features = ["gzip", "platform-verifier", "rustls"] }

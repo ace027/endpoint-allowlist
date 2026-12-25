@@ -47,6 +47,35 @@ allowlist-agent --dir /tmp/agent sync
 allowlist-agent --dir /tmp/agent exec /usr/bin/true
 ```
 
+## Install on a Windows test computer
+
+Windows must be in test-signing mode and trust the certificate that signed the
+driver. Put `allowlist.sys` next to `allowlist-agent.exe`, and run as an
+administrator:
+
+```
+allowlist-agent install --server https://SERVER --lab --token TOKEN
+allowlist-agent uninstall
+```
+
+The agent runs as a service, which Windows starts again after a crash. Its log is
+`C:\Program Files\EndpointAllowlist\data\agent.log`.
+
+## Tamper protection
+
+A lab group can turn this on. Administrators of its computers then cannot stop,
+change or remove the agent or the driver without a one-time code:
+
+1. `allowlist-agent challenge` on the computer shows a challenge.
+2. An admin turns it into an unlock code on the Computers page.
+3. `allowlist-agent unlock CODE` switches protection off for an hour, or
+   `allowlist-agent uninstall --code CODE` removes everything at once.
+
+If a code is not possible, start Windows in Safe Mode, where the driver does not
+load. **Neither that nor starting with Windows has been tested yet.** Protection
+begins when the agent connects to the driver, so there is a gap while Windows
+starts. Administrators can still read the agent's files.
+
 ## Tests
 
 ```sh
@@ -67,8 +96,8 @@ about: they change which certificates it trusts and make it block programs.
 2. If the computer cannot reach the server, run `allowlist-agent challenge` on it
    and give the challenge to an admin. They get a one-time code on the Computers
    page. `allowlist-agent recover CODE` turns blocking off until the next policy.
-3. Stopping the agent stops all blocking. The driver does not start with Windows,
-   so a restart does too.
+3. Stopping the agent stops all blocking. With tamper protection on, that needs
+   an unlock code.
 
 ## The signing key
 
