@@ -108,6 +108,10 @@ async fn the_driver_learns_blocks_and_lets_go() {
             .output()
             .unwrap();
     }
+    // PostgreSQL starts itself again for every connection, also later on when
+    // this test blocks, so that has to be learned too.
+    server.connect_again().await;
+    lab.sees("postgres.exe").await;
     lab.sees("approved.exe").await;
     lab.sees("good-library.dll").await;
 

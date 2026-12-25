@@ -69,6 +69,8 @@ jobs:
           ALLOWLIST_WINDOWS_FILES: ${{ github.workspace }}/files
           DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
         run: cargo test --locked -p e2e --test restart -- --ignored --nocapture
-      - name: Show the screen
+      - name: Show what went wrong
         if: failure()
-        run: ./scripts/vm/screen.sh "$RUNNER_TEMP/vm"; df -h /
+        run: |
+          ./scripts/vm/screen.sh "$RUNNER_TEMP/vm" || true
+          ./scripts/vm/autopsy.sh "$RUNNER_TEMP/vm"

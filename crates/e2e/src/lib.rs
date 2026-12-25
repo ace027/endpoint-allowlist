@@ -89,6 +89,13 @@ impl Server {
         }
     }
 
+    /// Makes PostgreSQL start a new process, as it does for each connection.
+    pub async fn connect_again(&self) {
+        let options = (*self.db.connect_options()).clone();
+        let connection = PgPool::connect_with(options).await;
+        connection.expect("connect to PostgreSQL").close().await;
+    }
+
     pub async fn sign_in(&self, name: &str, role: &str) -> Admin<'_> {
         let token = self
             .app
