@@ -1,0 +1,8 @@
+[package]
+name = "driver-abi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Messages exchanged between the kernel driver and the agent"
+
+[dependencies]
