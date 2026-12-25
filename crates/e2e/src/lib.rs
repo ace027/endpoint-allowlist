@@ -167,8 +167,11 @@ impl Server {
 }
 
 fn certificates() -> (String, String, String) {
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
     let mut ca = CertificateParams::new(vec![]).unwrap();
+    // Windows takes a certificate with the same name as its issuer for a
+    // self-signed one, so the names must differ.
+    ca.distinguished_name.push(DnType::CommonName, "Test CA");
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let ca_key = KeyPair::generate().unwrap();
     let ca_certificate = ca.self_signed(&ca_key).unwrap();
