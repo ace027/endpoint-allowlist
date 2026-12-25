@@ -14,20 +14,39 @@ jobs:
     timeout-minutes: 20
     defaults: { run: { shell: pwsh, working-directory: driver } }
     steps:
-      - uses: actions/checkout@v4
-      - run: rustc --version; clang --version
-      - run: |
-          $k = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\km\fltKernel.h" | Select-Object -Last 1
-          $k.FullName; Select-String -Path $k -Pattern 'IRP_MJ_ACQUIRE_FOR_SECTION|IRP_MJ_PREPARE_MDL_WRITE|IRP_MJ_OPERATION_END'
-      - run: cargo build --release
-        env:
-          ALLOWLIST_KEEP_BINDINGS: ${{ runner.temp }}\filter.rs
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v5
         with:
-          name: build
-          retention-days: 1
           path: |
-            ${{ runner.temp }}/filter.rs
-            driver/Cargo.lock
-            driver/target/x86_64-pc-windows-msvc/release/*.dll
+            ~/.cargo/registry
+            driver/target
+          key: driver-${{ hashFiles('driver/Cargo.lock', 'driver/Cargo.toml') }}
+      - run: cargo build --release
+      - name: Sign with a throwaway certificate, load and unload
+        run: |
+          $dll = "target\x86_64-pc-windows-msvc\release\allowlist.dll"
+          Copy-Item $dll "$env:RUNNER_TEMP\allowlist.sys"
+          $sys = "$env:RUNNER_TEMP\allowlist.sys"
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Allowlist CI test" -CertStoreLocation Cert:\LocalMachine\My
+          foreach ($store in 'Root','TrustedPublisher') {
+            $s = [System.Security.Cryptography.X509Certificates.X509Store]::new($store,'LocalMachine'); $s.Open('ReadWrite'); $s.Add($cert); $s.Close()
+          }
+          $signtool = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10*\x64\signtool.exe" | Select-Object -Last 1).FullName
+          & $signtool sign /v /fd SHA256 /sm /sha1 $cert.Thumbprint $sys; if ($LASTEXITCODE) { exit 1 }
+          Copy-Item $sys C:\Windows\System32\drivers\allowlist.sys
+          sc.exe create allowlist type= filesys start= demand binPath= system32\drivers\allowlist.sys group= "FSFilter Activity Monitor" depend= FltMgr
+          $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\allowlist'
+          foreach ($i in "$k\Instances", "$k\Parameters\Instances") {
+            New-Item "$i\Default" -Force | Out-Null
+            Set-ItemProperty $i DefaultInstance Default
+            Set-ItemProperty "$i\Default" Altitude '385210.4711'
+            Set-ItemProperty "$i\Default" Flags 0 -Type DWord
+          }
+          fltmc load allowlist; if ($LASTEXITCODE) { Get-WinEvent -LogName Microsoft-Windows-CodeIntegrity/Operational -MaxEvents 5 | Format-List; Get-WinEvent -LogName System -MaxEvents 5 | Format-List; exit 1 }
+          fltmc filters; fltmc instances -f allowlist
+          cmd /c "echo still running"
+          fltmc unload allowlist; if ($LASTEXITCODE) { exit 1 }
+          fltmc filters
+      - name: Keep the lock file visible
+        if: always()
+        run: Get-Content Cargo.lock | Select-String -Context 0,1 '^name = "(bindgen|wdk-build)"'

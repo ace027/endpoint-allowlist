@@ -135,7 +135,7 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn stop_on_signal(handle: Handle<SocketAddr>) {
+async fn stop_on_signal(handle: Handle) {
     let interrupt = tokio::signal::ctrl_c();
     #[cfg(unix)]
     {

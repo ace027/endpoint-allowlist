@@ -127,7 +127,7 @@ unsafe extern "C" fn unload(_flags: FLT_FILTER_UNLOAD_FLAGS) -> NTSTATUS {
 unsafe extern "C" fn attach(
     _objects: PCFLT_RELATED_OBJECTS,
     _flags: FLT_INSTANCE_SETUP_FLAGS,
-    device_type: DEVICE_TYPE,
+    device_type: ULONG,
     _file_system: FLT_FILESYSTEM_TYPE,
 ) -> NTSTATUS {
     match device_type {
