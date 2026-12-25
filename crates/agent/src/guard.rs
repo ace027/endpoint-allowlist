@@ -59,10 +59,17 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
         .map(|_| {
             let (shared, driver, open) = (shared.clone(), driver.clone(), open.clone());
             thread::spawn(move || {
-                while let Ok(question) = driver.next() {
-                    answer(&shared, &driver, &question);
+                while open.load(Ordering::SeqCst) {
+                    match driver.next() {
+                        Ok(question) => answer(&shared, &driver, &question),
+                        // The first thread to fail speaks for all of them.
+                        Err(error) => {
+                            if open.swap(false, Ordering::SeqCst) {
+                                log(format!("the connection to the driver ended: {error:#}"));
+                            }
+                        }
+                    }
                 }
-                open.store(false, Ordering::SeqCst);
             })
         })
         .collect();
@@ -96,8 +103,12 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
         }
         thread::sleep(Duration::from_millis(200));
     }
-    drop(driver);
     for worker in workers {
+        // Repeated, because a thread may start waiting just after a cancel.
+        while !worker.is_finished() {
+            driver.stop_waiting();
+            thread::sleep(Duration::from_millis(20));
+        }
         drop(worker.join());
     }
 }

@@ -41,4 +41,4 @@ jobs:
         run: ./scripts/load-test-driver.ps1
       - name: Test
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        run: cargo test --locked -p e2e --test driver -- --ignored --nocapture
+        run: cargo test --workspace --locked --test driver -- --ignored --nocapture

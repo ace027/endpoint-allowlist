@@ -14,18 +14,28 @@ use std::{
 
 use anyhow::{Result, bail, ensure};
 use driver_abi::*;
-use windows_sys::Win32::Storage::{
-    FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+use windows_sys::Win32::{
+    Foundation::ERROR_IO_PENDING,
+    Storage::{
+        FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        },
+        InstallableFileSystems::{
+            FILTER_MESSAGE_HEADER, FILTER_REPLY_HEADER, FilterConnectCommunicationPort,
+            FilterGetMessage, FilterReplyMessage,
+        },
     },
-    InstallableFileSystems::{
-        FILTER_MESSAGE_HEADER, FILTER_REPLY_HEADER, FilterConnectCommunicationPort,
-        FilterGetMessage, FilterReplyMessage,
+    System::{
+        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+        Threading::CreateEventW,
     },
 };
 
 use crate::os::wide;
+
+/// "The request was accepted and is still waiting", as this library reports it.
+const HRESULT_IO_PENDING: i32 = (0x8007_0000 | ERROR_IO_PENDING) as i32;
 
 #[repr(C)]
 struct Incoming {
@@ -86,23 +96,44 @@ impl Driver {
     /// Waits for the next question. Several threads may wait at once.
     pub fn next(&self) -> Result<Question> {
         let mut message = Box::<Incoming>::new_uninit();
-        // SAFETY: the buffer is as long as stated, and every byte pattern is a
-        // valid message once the call has filled it.
+        // Each wait has an event of its own. Without one, Windows signals the
+        // shared handle, and every waiting thread wakes for any one message.
+        // SAFETY: the buffer and the overlapped record stay in place until the
+        // request has finished, and every byte pattern is a valid message.
         unsafe {
             message.as_mut_ptr().write_bytes(0, 1);
+            let event = CreateEventW(null(), 1, 0, null());
+            ensure!(!event.is_null(), "{}", std::io::Error::last_os_error());
+            let event = OwnedHandle::from_raw_handle(event);
+            let mut waiting = OVERLAPPED {
+                hEvent: event.as_raw_handle(),
+                ..Default::default()
+            };
             let status = FilterGetMessage(
                 self.0.as_raw_handle(),
                 message.as_mut_ptr().cast(),
                 size_of::<Incoming>() as u32,
-                null_mut(),
+                &mut waiting,
             );
-            ensure!(status >= 0, "{}", std::io::Error::from_raw_os_error(status));
+            if status == HRESULT_IO_PENDING {
+                let mut length = 0;
+                let done = GetOverlappedResult(self.0.as_raw_handle(), &waiting, &mut length, 1);
+                ensure!(done != 0, "{}", std::io::Error::last_os_error());
+            } else {
+                ensure!(status >= 0, "{}", std::io::Error::from_raw_os_error(status));
+            }
             let message = message.assume_init();
             Ok(Question {
                 id: message.header.MessageId,
                 request: message.request,
             })
         }
+    }
+
+    /// Makes every thread inside [`Self::next`] return an error.
+    pub fn stop_waiting(&self) {
+        // SAFETY: a live handle; cancelling when nothing waits does nothing.
+        unsafe { CancelIoEx(self.0.as_raw_handle(), null()) };
     }
 
     /// The driver may have given up waiting, so a failure here is not an error.
