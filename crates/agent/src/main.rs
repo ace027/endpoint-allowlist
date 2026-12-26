@@ -13,6 +13,7 @@ mod run;
 mod state;
 mod sync;
 mod task;
+mod version;
 #[cfg(windows)]
 mod windows;
 

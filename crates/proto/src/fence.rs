@@ -137,7 +137,7 @@ impl<T> Limit<T> {
 }
 
 /// Windows adds this to the recorded name when the text is in a language file.
-fn plain_name(name: &str) -> String {
+pub(crate) fn plain_name(name: &str) -> String {
     let name = name.trim().to_lowercase();
     name.strip_suffix(".mui").unwrap_or(&name).to_owned()
 }
@@ -611,6 +611,7 @@ mod tests {
     fn programs() {
         let file = File {
             sha256: "a".repeat(64),
+            name: String::new(),
             signers: vec![],
         };
         let mut fence = fence();

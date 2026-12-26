@@ -105,14 +105,13 @@ impl Known {
         }
         let complete = self.can_search.load(Ordering::SeqCst);
         let signers = os::signers(file, path, complete);
-        if !signers.is_empty() {
+        if complete && !signers.is_empty() {
             let mut known = lock(&self.signers);
             if known.len() < MAX_FILES {
                 known.insert(sha256.into(), signers.clone());
                 self.unsaved.store(true, Ordering::SeqCst);
             }
         }
-        let complete = complete || !signers.is_empty();
         (signers, complete)
     }
 

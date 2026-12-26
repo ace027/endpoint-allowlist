@@ -52,6 +52,7 @@ use crate::{
     names::{self, Drives},
     os,
     run::{Shared, lock, log},
+    version,
 };
 
 /// One program file that a process runs or was started by.
@@ -68,7 +69,11 @@ struct Image {
 impl Image {
     fn new(path: PathBuf, index: Option<u64>) -> Self {
         Self {
-            name: os::original_name(&global(&path)).unwrap_or_default(),
+            name: fs::File::open(global(&path))
+                .ok()
+                .filter(|file| index.is_none() || index == file_index(file))
+                .and_then(|mut file| version::original_name(&mut file))
+                .unwrap_or_default(),
             path,
             index,
             file: Mutex::default(),
@@ -91,7 +96,12 @@ impl Image {
             );
             let sha256 = os::hash(&mut file)?;
             let (signers, complete) = shared.known.signers(&sha256, &mut file, &path);
-            Ok((Arc::new(File { sha256, signers }), complete))
+            let file = File {
+                sha256,
+                name: self.name.clone(),
+                signers,
+            };
+            Ok((Arc::new(file), complete))
         };
         match read() {
             Ok(file) => *lock(&self.file) = Some(file),

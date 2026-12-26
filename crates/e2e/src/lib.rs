@@ -321,8 +321,26 @@ impl Lab<'_> {
     pub async fn learn_postgres(&self) {
         self.admin.server.connect_again().await;
         self.sees("postgres.exe").await;
-        // Its libraries can come in the next report.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Its libraries come in later reports, the largest ones last.
+        let (mut seen, mut since) = (0, Instant::now());
+        until("PostgreSQL is learned", self.patience, async || {
+            let files = self.unapproved().await;
+            let count = files
+                .iter()
+                .filter(|file| file["path"].as_str().unwrap().contains("PostgreSQL"))
+                .count();
+            if count != seen {
+                (seen, since) = (count, Instant::now());
+            }
+            since.elapsed() > Duration::from_secs(8)
+        })
+        .await;
+    }
+
+    /// Adds the ready-made rules for Windows itself.
+    pub async fn add_windows_rules(&self) {
+        let rules = self.admin.get("rules/windows").await;
+        self.add(rules.as_array().unwrap().clone()).await;
     }
 
     pub async fn add(&self, rules: Vec<Value>) {
@@ -336,6 +354,9 @@ impl Lab<'_> {
     pub async fn approve_all(&self) {
         let mut rules: Vec<Value> = vec![];
         for file in self.unapproved().await {
+            if file["denied"] == true {
+                continue;
+            }
             let rule = match file["signers"].get(0) {
                 Some(signer) => json!({"action": "allow", "kind": "publisher", "signer": signer}),
                 None => {
@@ -349,12 +370,6 @@ impl Lab<'_> {
         let publishers = rules.iter().filter(|rule| rule["kind"] == "publisher");
         println!("  {} rules, of which publishers:", rules.len());
         publishers.for_each(|rule| println!("    {}", rule["signer"]["publisher"]));
-        assert!(
-            rules
-                .iter()
-                .any(|rule| rule["signer"]["publisher"] == "Microsoft Windows"),
-            "Windows' own files must be recognized by publisher"
-        );
         self.add(rules).await;
     }
 }
