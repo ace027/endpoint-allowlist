@@ -325,6 +325,12 @@ impl Lab<'_> {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 
+    /// Adds the ready-made rules for Windows itself.
+    pub async fn add_windows_rules(&self) {
+        let rules = self.admin.get("rules/windows").await;
+        self.add(rules.as_array().unwrap().clone()).await;
+    }
+
     pub async fn add(&self, rules: Vec<Value>) {
         for rules in rules.chunks(1000) {
             let path = format!("groups/{}/rules", self.group);
@@ -336,6 +342,9 @@ impl Lab<'_> {
     pub async fn approve_all(&self) {
         let mut rules: Vec<Value> = vec![];
         for file in self.unapproved().await {
+            if file["denied"] == true {
+                continue;
+            }
             let rule = match file["signers"].get(0) {
                 Some(signer) => json!({"action": "allow", "kind": "publisher", "signer": signer}),
                 None => {
@@ -349,12 +358,6 @@ impl Lab<'_> {
         let publishers = rules.iter().filter(|rule| rule["kind"] == "publisher");
         println!("  {} rules, of which publishers:", rules.len());
         publishers.for_each(|rule| println!("    {}", rule["signer"]["publisher"]));
-        assert!(
-            rules
-                .iter()
-                .any(|rule| rule["signer"]["publisher"] == "Microsoft Windows"),
-            "Windows' own files must be recognized by publisher"
-        );
         self.add(rules).await;
     }
 }

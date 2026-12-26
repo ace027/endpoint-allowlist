@@ -228,6 +228,7 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
         windows.works(tool);
     }
     tokio::time::sleep(Duration::from_secs(60)).await;
+    lab.add_windows_rules().await;
     lab.approve_all().await;
     windows.copy(&[game]);
     admin.protect(&lab.group, true).await;
