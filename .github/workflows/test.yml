@@ -1,7 +1,7 @@
 name: Test
 on:
   push:
-    paths-ignore: ["**.md"]
+    paths-ignore: ["**.md", "try-it/**", ".github/workflows/try-it.yml"]
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
