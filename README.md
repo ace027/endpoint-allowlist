@@ -14,6 +14,22 @@ computer, by design, and it is not ready to be installed on one.**
 | Shared | `crates/proto`, `crates/driver-abi` | Policy rules, signatures, and the messages between the parts. |
 | Tests | `crates/e2e` | Runs the real parts together, and measures load. |
 
+## Clients
+
+One server looks after many client companies. Each client has its own groups,
+computers, rules, requests and audit log. A computer belongs to the client whose
+enrollment token it used.
+
+A person can look, approve or do everything, either for all clients or for the
+ones you pick. To anyone without access to a client, it and all it has do not
+exist. The People page is for admins of all clients, and `set-admin` makes one.
+
+- The clients share one database and one signing key. The server keeps them
+  apart, not the database.
+- A client's own admin cannot add people yet.
+- A client cannot be renamed or removed yet, and rules cannot be shared between
+  clients.
+
 ## Modes
 
 A group of computers is in one of three modes.
@@ -167,8 +183,8 @@ allowlist-server set-admin --name me        # prints an access token
 allowlist-server serve --listen 127.0.0.1:8080
 ```
 
-Open http://127.0.0.1:8080, sign in with the token, create a lab group, and
-create an enrollment token. Then, in another terminal:
+Open http://127.0.0.1:8080, sign in with the token, create a client and a lab
+group, and create an enrollment token. Then, in another terminal:
 
 ```sh
 allowlist-agent --dir /tmp/agent enroll --server http://127.0.0.1:8080 --lab --token TOKEN

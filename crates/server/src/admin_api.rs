@@ -21,35 +21,92 @@ use serde_json::{Value, json};
 use sqlx::{FromRow, types::Json as Db};
 
 use crate::{
-    App, audit,
+    App,
+    audit::{self, SERVICE},
     device_api::clean,
-    error::{Error, Result, forbidden, missing, unauthorized},
+    error::{Error, Result, bad, forbidden, missing, unauthorized},
     rule_sets,
-    store::{Limit, Scope, hash_secret, new_secret},
+    store::{Access, Role, Scope, hash_secret, new_secret},
 };
 
 const COOKIE: &str = "allowlist_session";
 const SESSION_HOURS: i32 = 8;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Role {
-    Viewer,
-    Approver,
-    Admin,
-}
-
-/// The signed-in person, holding at least role `R`.
+/// The signed-in person.
 struct Actor {
     name: String,
-    role: Role,
+    access: Access,
+}
+
+/// What the routes name by an id, and the table it is in.
+#[derive(Clone, Copy)]
+enum Thing {
+    Group,
+    Rule,
+    Fence,
+    StorageRule,
+    Computer,
 }
 
 impl Actor {
-    fn needs(&self, role: Role) -> Result<&str> {
-        if self.role < role {
+    /// For what is not about one client.
+    fn everywhere(&self, role: Role) -> Result<&str> {
+        self.enough(self.access.role, role)
+    }
+
+    fn enough(&self, has: Option<Role>, needs: Role) -> Result<&str> {
+        if has < Some(needs) {
             return Err(forbidden("your role does not allow that"));
         }
         Ok(&self.name)
+    }
+
+    /// To someone with no role there, a client and all it has do not exist.
+    fn at(&self, client: &str, role: Role) -> Result<&str> {
+        let has = self.access.at(client);
+        if has.is_none() {
+            return Err(missing("no such client"));
+        }
+        self.enough(has, role)
+    }
+
+    /// Every route that takes an id goes through here before anything else.
+    async fn on(&self, app: &App, thing: Thing, id: &str, role: Role) -> Result<&str> {
+        let (table, word) = match thing {
+            Thing::Group => ("groups", "group"),
+            Thing::Rule => ("rules", "rule"),
+            Thing::Fence => ("fences", "fence"),
+            Thing::StorageRule => ("storage_rules", "storage rule"),
+            Thing::Computer => ("devices", "computer"),
+        };
+        let sql = match thing {
+            Thing::Group => "SELECT client_id FROM groups WHERE id=$1".into(),
+            _ => format!(
+                "SELECT g.client_id FROM {table} t JOIN groups g ON g.id = t.group_id WHERE t.id=$1"
+            ),
+        };
+        let row: Option<(String,)> = sqlx::query_as(&sql)
+            .bind(id)
+            .fetch_optional(&app.store.db)
+            .await?;
+        let has = row.and_then(|(client,)| self.access.at(&client));
+        if has.is_none() {
+            return Err(missing(format!("no such {word}")));
+        }
+        self.enough(has, role)
+    }
+
+    /// The clients that a list is about: the one it asks for, or else all that
+    /// this person can see. `None` stands for every client.
+    fn sees(&self, query: &HashMap<String, String>) -> Result<Option<Vec<String>>> {
+        if let Some(client) = query.get("client").filter(|client| !client.is_empty()) {
+            self.at(client, Role::Viewer)?;
+            return Ok(Some(vec![client.clone()]));
+        }
+        Ok(match self.access.role {
+            Some(_) => None,
+            None => Some(self.access.clients.keys().cloned().collect()),
+        })
     }
 }
 
@@ -83,20 +140,18 @@ impl FromRequestParts<Arc<App>> for Actor {
         }
         let secret =
             session_cookie(&parts.headers).ok_or_else(|| unauthorized("please sign in"))?;
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT a.name, a.role FROM sessions s JOIN admins a ON a.name = s.admin
+        let row: Option<(String, Db<Access>)> = sqlx::query_as(
+            "SELECT a.name, json_build_object('role', a.role, 'clients', coalesce(
+                 (SELECT json_object_agg(r.client_id, r.role) FROM client_roles r WHERE r.admin = a.name),
+                 '{}'::json)) AS access
+             FROM sessions s JOIN admins a ON a.name = s.admin
              WHERE s.token_hash=$1 AND s.expires_at > now() AND NOT a.disabled",
         )
         .bind(hash_secret(secret))
         .fetch_optional(&app.store.db)
         .await?;
-        let (name, role) = row.ok_or_else(|| unauthorized("please sign in again"))?;
-        let role = match role.as_str() {
-            "admin" => Role::Admin,
-            "approver" => Role::Approver,
-            _ => Role::Viewer,
-        };
-        Ok(Self { name, role })
+        let (name, Db(access)) = row.ok_or_else(|| unauthorized("please sign in again"))?;
+        Ok(Self { name, access })
     }
 }
 
@@ -107,18 +162,23 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/login", post(login))
         .route("/logout", post(logout))
         .route("/me", get(me))
+        .route("/clients", get(list_clients).post(create_client))
+        .route("/people", get(list_people).post(add_person))
+        .route("/people/{name}/access", post(set_access))
+        .route("/people/{name}/token", post(new_person_token))
+        .route("/people/{name}/disable", post(disable_person))
         .route("/groups", get(list_groups).post(create_group))
         .route("/groups/{id}/rules", get(list_rules).post(add_rules))
         .route("/rules/windows", get(windows_rules))
         .route("/groups/{id}/fences", get(list_fences).post(save_fence))
         .route("/fences/{id}/events", get(list_fence_events))
-        .route("/fences/{id}/revoke", post(revoke_limit::<Fence>))
+        .route("/fences/{id}/revoke", post(revoke_fence))
         .route(
             "/groups/{id}/storage",
             get(list_storage_rules).post(save_storage_rule),
         )
         .route("/storage/{id}/events", get(list_storage_events))
-        .route("/storage/{id}/revoke", post(revoke_limit::<StorageRule>))
+        .route("/storage/{id}/revoke", post(revoke_storage_rule))
         .route("/groups/{id}/versions", get(list_versions))
         .route("/groups/{id}/unapproved", get(list_unapproved))
         .route("/groups/{id}/mode", post(set_mode))
@@ -167,12 +227,12 @@ async fn login(
     check_same_site(&headers)?;
     let (secret, hash) = new_secret();
     let mut tx = app.store.db.begin().await?;
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT name, role FROM admins WHERE token_hash=$1 AND NOT disabled")
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT name FROM admins WHERE token_hash=$1 AND NOT disabled")
             .bind(hash_secret(input.token.trim()))
             .fetch_optional(&mut *tx)
             .await?;
-    let (name, role) = row.ok_or_else(|| unauthorized("that access token is not valid"))?;
+    let (name,) = row.ok_or_else(|| unauthorized("that access token is not valid"))?;
     sqlx::query("DELETE FROM sessions WHERE expires_at < now()")
         .execute(&mut *tx)
         .await?;
@@ -182,12 +242,9 @@ async fn login(
         .bind(SESSION_HOURS)
         .execute(&mut *tx)
         .await?;
-    audit::record(&mut tx, &name, "admin.login", &name, json!({})).await?;
+    audit::record(&mut tx, SERVICE, &name, "admin.login", &name, json!({})).await?;
     tx.commit().await?;
-    Ok((
-        set_cookie(&app, &secret, SESSION_HOURS * 3600)?,
-        Json(json!({"name": name, "role": role})),
-    ))
+    Ok((set_cookie(&app, &secret, SESSION_HOURS * 3600)?, done()))
 }
 
 async fn logout(
@@ -204,13 +261,21 @@ async fn logout(
     Ok((set_cookie(&app, "", 0)?, done()))
 }
 
-async fn me(actor: Actor) -> Json<Value> {
-    let role = match actor.role {
-        Role::Viewer => "viewer",
-        Role::Approver => "approver",
-        Role::Admin => "admin",
-    };
-    Json(json!({"name": actor.name, "role": role}))
+/// Who is signed in, and the clients they can see with what they may do there.
+async fn me(State(app): Shared, actor: Actor) -> Result<Json<Value>> {
+    let clients: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, name FROM clients WHERE $1::text[] IS NULL OR id = ANY($1) ORDER BY name",
+    )
+    .bind(actor.sees(&HashMap::new())?)
+    .fetch_all(&app.store.db)
+    .await?;
+    let clients: Vec<_> = clients
+        .into_iter()
+        .map(|(id, name)| json!({"role": actor.access.at(&id), "id": id, "name": name}))
+        .collect();
+    Ok(Json(
+        json!({"name": actor.name, "role": actor.access.role, "clients": clients}),
+    ))
 }
 
 // ---- lists ----
@@ -228,26 +293,62 @@ macro_rules! list {
     }};
 }
 
-async fn list_groups(State(app): Shared, _: Actor) -> Result<Json<Value>> {
+async fn list_clients(State(app): Shared, actor: Actor) -> Result<Json<Value>> {
     list!(
         app,
-        "SELECT g.id, g.name, g.lab, g.mode, g.protect, g.current_version,
+        "SELECT c.id, c.name,
+           (SELECT count(*) FROM groups g WHERE g.client_id = c.id) AS groups,
+           count(d.id) AS devices,
+           count(d.id) FILTER (WHERE d.last_seen IS NULL OR d.last_seen < now() - interval '1 day') AS silent,
+           (SELECT count(*) FROM access_requests r JOIN groups g ON g.id = r.group_id
+            WHERE g.client_id = c.id AND r.status = 'pending') AS requests
+         FROM clients c LEFT JOIN groups g ON g.client_id = c.id
+           LEFT JOIN devices d ON d.group_id = g.id AND d.revoked_at IS NULL
+         WHERE $1::text[] IS NULL OR c.id = ANY($1)
+         GROUP BY c.id ORDER BY c.name",
+        actor.sees(&HashMap::new())?
+    )
+}
+
+async fn list_people(State(app): Shared, actor: Actor) -> Result<Json<Value>> {
+    actor.everywhere(Role::Admin)?;
+    list!(
+        app,
+        "SELECT a.name, a.role, a.disabled, coalesce(
+             (SELECT json_object_agg(r.client_id, r.role) FROM client_roles r WHERE r.admin = a.name),
+             '{}'::json) AS clients
+         FROM admins a ORDER BY a.name"
+    )
+}
+
+async fn list_groups(
+    State(app): Shared,
+    actor: Actor,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>> {
+    list!(
+        app,
+        "SELECT g.id, g.client_id, c.name AS client_name, g.name, g.lab, g.mode, g.protect, g.current_version,
            (SELECT count(*) FROM rules r WHERE r.group_id = g.id AND r.revoked_at IS NULL) AS rules,
            (SELECT count(*) FROM fences f WHERE f.group_id = g.id AND f.revoked_at IS NULL) AS fences,
            (SELECT count(*) FROM storage_rules s WHERE s.group_id = g.id AND s.revoked_at IS NULL) AS storage_rules,
            count(d.id) AS devices,
            count(d.id) FILTER (WHERE d.applied_version = g.current_version) AS up_to_date,
            count(d.id) FILTER (WHERE d.last_seen IS NULL OR d.last_seen < now() - interval '1 day') AS silent
-         FROM groups g LEFT JOIN devices d ON d.group_id = g.id AND d.revoked_at IS NULL
-         GROUP BY g.id ORDER BY g.name"
+         FROM groups g JOIN clients c ON c.id = g.client_id
+           LEFT JOIN devices d ON d.group_id = g.id AND d.revoked_at IS NULL
+         WHERE $1::text[] IS NULL OR g.client_id = ANY($1)
+         GROUP BY g.id, c.id ORDER BY c.name, g.name",
+        actor.sees(&query)?
     )
 }
 
 async fn list_rules(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Path(group): Path<String>,
 ) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
     list!(
         app,
         "SELECT id, body, created_by, created_at FROM rules
@@ -258,9 +359,10 @@ async fn list_rules(
 
 async fn list_fences(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Path(group): Path<String>,
 ) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
     list!(
         app,
         "SELECT id, body, created_by, created_at FROM fences
@@ -285,9 +387,10 @@ struct Refused {
 /// What a fence refused, or would have, as far as it still would.
 async fn list_fence_events(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<Refused>>> {
+    actor.on(&app, Thing::Fence, &id, Role::Viewer).await?;
     let row: Option<(Db<Fence>,)> = sqlx::query_as("SELECT body FROM fences WHERE id=$1")
         .bind(&id)
         .fetch_optional(&app.store.db)
@@ -318,9 +421,10 @@ async fn list_fence_events(
 
 async fn list_storage_rules(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Path(group): Path<String>,
 ) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
     list!(
         app,
         "SELECT id, body, created_by, created_at FROM storage_rules
@@ -348,9 +452,12 @@ struct RefusedStorage {
 /// What a storage rule refused, or would have, as far as it still would.
 async fn list_storage_events(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<RefusedStorage>>> {
+    actor
+        .on(&app, Thing::StorageRule, &id, Role::Viewer)
+        .await?;
     let row: Option<(Db<StorageRule>,)> =
         sqlx::query_as("SELECT body FROM storage_rules WHERE id=$1")
             .bind(&id)
@@ -395,9 +502,10 @@ async fn list_storage_events(
 
 async fn list_versions(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Path(group): Path<String>,
 ) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
     list!(
         app,
         "SELECT version, reason, created_by, created_at FROM policies
@@ -408,7 +516,7 @@ async fn list_versions(
 
 async fn list_devices(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>> {
     let text = |name: &str| query.get(name).cloned().unwrap_or_default();
@@ -420,48 +528,64 @@ async fn list_devices(
         app,
         "SELECT d.id, d.hostname, d.platform, d.lab, d.agent_version, d.applied_version,
            d.applied_mode, d.driver, d.protection, d.last_error, d.duplicate_at, d.last_seen, d.revoked_at,
-           g.name AS group_name, g.current_version
-         FROM devices d JOIN groups g ON g.id = d.group_id
+           g.name AS group_name, g.current_version, g.client_id, c.name AS client_name
+         FROM devices d JOIN groups g ON g.id = d.group_id JOIN clients c ON c.id = g.client_id
          WHERE d.id > $1 AND ($2 = '' OR d.group_id = $2)
            AND ($3 = '' OR d.hostname ILIKE '%' || $3 || '%')
+           AND ($4::text[] IS NULL OR g.client_id = ANY($4))
          ORDER BY d.id LIMIT 100",
         text("after"),
         text("group"),
-        search
+        search,
+        actor.sees(&query)?
     )
 }
 
 async fn list_requests(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>> {
+    let sees = actor.sees(&query)?;
     if query
         .get("status")
         .is_some_and(|status| status == "decided")
     {
         return list!(
             app,
-            "SELECT r.*, d.hostname, g.name AS group_name
+            "SELECT r.*, d.hostname, g.name AS group_name, g.client_id, c.name AS client_name
              FROM access_requests r JOIN devices d ON d.id = r.device_id
-               JOIN groups g ON g.id = r.group_id
-             WHERE r.status <> 'pending' ORDER BY r.decided_at DESC LIMIT 100"
+               JOIN groups g ON g.id = r.group_id JOIN clients c ON c.id = g.client_id
+             WHERE r.status <> 'pending' AND ($1::text[] IS NULL OR g.client_id = ANY($1))
+             ORDER BY r.decided_at DESC LIMIT 100",
+            sees
         );
     }
     list!(
         app,
-        "SELECT r.*, d.hostname, g.name AS group_name
+        "SELECT r.*, d.hostname, g.name AS group_name, g.client_id, c.name AS client_name
          FROM access_requests r JOIN devices d ON d.id = r.device_id
-           JOIN groups g ON g.id = r.group_id
-         WHERE r.status = 'pending' ORDER BY r.created_at LIMIT 100"
+           JOIN groups g ON g.id = r.group_id JOIN clients c ON c.id = g.client_id
+         WHERE r.status = 'pending' AND ($1::text[] IS NULL OR g.client_id = ANY($1))
+         ORDER BY r.created_at LIMIT 100",
+        sees
     )
+}
+
+/// The client whose log this is about, or else the service's own log.
+fn which_log<'a>(actor: &Actor, query: &'a HashMap<String, String>) -> Result<&'a str> {
+    match query.get("client").filter(|client| !client.is_empty()) {
+        Some(client) => actor.at(client, Role::Viewer).map(|_| client.as_str()),
+        None => actor.everywhere(Role::Viewer).map(|_| SERVICE),
+    }
 }
 
 async fn list_audit(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>> {
+    let client = which_log(&actor, &query)?;
     let before: i64 = query
         .get("before")
         .and_then(|text| text.parse().ok())
@@ -469,13 +593,19 @@ async fn list_audit(
     list!(
         app,
         "SELECT seq, at, actor, action, target, detail FROM audit_log
-         WHERE seq < $1 ORDER BY seq DESC LIMIT 100",
+         WHERE client_id = $1 AND seq < $2 ORDER BY seq DESC LIMIT 100",
+        client,
         before
     )
 }
 
-async fn verify_audit(State(app): Shared, _: Actor) -> Result<Json<audit::Check>> {
-    Ok(Json(audit::verify(&app.store.db).await?))
+async fn verify_audit(
+    State(app): Shared,
+    actor: Actor,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<audit::Check>> {
+    let client = which_log(&actor, &query)?;
+    Ok(Json(audit::verify(&app.store.db, client).await?))
 }
 
 /// Ready-made rules for Windows itself. An admin picks which ones to add.
@@ -501,9 +631,10 @@ struct Unapproved {
 /// widespread first.
 async fn list_unapproved(
     State(app): Shared,
-    _: Actor,
+    actor: Actor,
     Path(group): Path<String>,
 ) -> Result<Json<Vec<Unapproved>>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
     let row: Option<(i64,)> = sqlx::query_as("SELECT current_version FROM groups WHERE id=$1")
         .bind(&group)
         .fetch_optional(&app.store.db)
@@ -541,7 +672,90 @@ async fn list_unapproved(
 // ---- changes ----
 
 #[derive(Deserialize)]
+struct NewClient {
+    name: String,
+}
+
+async fn create_client(
+    State(app): Shared,
+    actor: Actor,
+    Json(input): Json<NewClient>,
+) -> Result<Json<Value>> {
+    let actor = actor.everywhere(Role::Admin)?;
+    let id = app.store.create_client(actor, &input.name).await?;
+    Ok(Json(json!({ "id": id })))
+}
+
+#[derive(Deserialize)]
+struct NewPerson {
+    name: String,
+    access: Access,
+}
+
+async fn add_person(
+    State(app): Shared,
+    actor: Actor,
+    Json(input): Json<NewPerson>,
+) -> Result<Json<Value>> {
+    let actor = actor.everywhere(Role::Admin)?;
+    let token = app
+        .store
+        .add_person(actor, &input.name, &input.access)
+        .await?;
+    Ok(Json(json!({ "token": token })))
+}
+
+/// Keeps the last admin from locking everyone out by mistake.
+fn someone_else<'a>(actor: &'a Actor, name: &str) -> Result<&'a str> {
+    let me = actor.everywhere(Role::Admin)?;
+    if me == name {
+        return Err(bad("another admin has to change your own access"));
+    }
+    Ok(me)
+}
+
+async fn set_access(
+    State(app): Shared,
+    actor: Actor,
+    Path(name): Path<String>,
+    Json(access): Json<Access>,
+) -> Result<Json<Value>> {
+    let actor = someone_else(&actor, &name)?;
+    app.store.set_access(actor, &name, &access).await?;
+    Ok(done())
+}
+
+async fn new_person_token(
+    State(app): Shared,
+    actor: Actor,
+    Path(name): Path<String>,
+) -> Result<Json<Value>> {
+    let actor = someone_else(&actor, &name)?;
+    let token = app.store.new_person_token(actor, &name).await?;
+    Ok(Json(json!({ "token": token })))
+}
+
+#[derive(Deserialize)]
+struct Disable {
+    disabled: bool,
+}
+
+async fn disable_person(
+    State(app): Shared,
+    actor: Actor,
+    Path(name): Path<String>,
+    Json(input): Json<Disable>,
+) -> Result<Json<Value>> {
+    let actor = someone_else(&actor, &name)?;
+    app.store
+        .disable_person(actor, &name, input.disabled)
+        .await?;
+    Ok(done())
+}
+
+#[derive(Deserialize)]
 struct NewGroup {
+    client: String,
     name: String,
     #[serde(default)]
     lab: bool,
@@ -552,10 +766,10 @@ async fn create_group(
     actor: Actor,
     Json(input): Json<NewGroup>,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Admin)?;
+    let actor = actor.at(&input.client, Role::Admin)?;
     let id = app
         .store
-        .create_group(actor, &input.name, input.lab)
+        .create_group(actor, &input.client, &input.name, input.lab)
         .await?;
     Ok(Json(json!({"id": id})))
 }
@@ -571,7 +785,7 @@ async fn set_mode(
     Path(group): Path<String>,
     Json(input): Json<NewMode>,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Admin)?;
+    let actor = actor.on(&app, Thing::Group, &group, Role::Admin).await?;
     app.store.set_mode(actor, &group, input.mode).await?;
     Ok(done())
 }
@@ -587,7 +801,7 @@ async fn set_protect(
     Path(group): Path<String>,
     Json(input): Json<NewProtect>,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Admin)?;
+    let actor = actor.on(&app, Thing::Group, &group, Role::Admin).await?;
     app.store.set_protect(actor, &group, input.protect).await?;
     Ok(done())
 }
@@ -603,7 +817,7 @@ async fn add_rules(
     Path(group): Path<String>,
     Json(input): Json<NewRules>,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Approver)?;
+    let actor = actor.on(&app, Thing::Group, &group, Role::Approver).await?;
     app.store.add_rules(actor, &group, input.rules).await?;
     Ok(done())
 }
@@ -619,7 +833,7 @@ async fn rollback(
     Path(group): Path<String>,
     Json(input): Json<Rollback>,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Admin)?;
+    let actor = actor.on(&app, Thing::Group, &group, Role::Admin).await?;
     app.store.rollback(actor, &group, input.version).await?;
     Ok(done())
 }
@@ -636,7 +850,7 @@ async fn create_token(
     Path(group): Path<String>,
     Json(input): Json<NewToken>,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Admin)?;
+    let actor = actor.on(&app, Thing::Group, &group, Role::Admin).await?;
     let token = app
         .store
         .create_token(actor, &group, input.uses, input.hours)
@@ -649,9 +863,8 @@ async fn revoke_rule(
     actor: Actor,
     Path(rule): Path<String>,
 ) -> Result<Json<Value>> {
-    app.store
-        .revoke_rule(actor.needs(Role::Approver)?, &rule)
-        .await?;
+    let actor = actor.on(&app, Thing::Rule, &rule, Role::Approver).await?;
+    app.store.revoke_rule(actor, &rule).await?;
     Ok(done())
 }
 
@@ -668,7 +881,7 @@ async fn save_fence(
     Path(group): Path<String>,
     Json(input): Json<NewFence>,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Approver)?;
+    let actor = actor.on(&app, Thing::Group, &group, Role::Approver).await?;
     let id = app
         .store
         .save_limit(actor, &group, input.fence, input.replaces.as_deref())
@@ -689,7 +902,7 @@ async fn save_storage_rule(
     Path(group): Path<String>,
     Json(input): Json<NewStorageRule>,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Approver)?;
+    let actor = actor.on(&app, Thing::Group, &group, Role::Approver).await?;
     let id = app
         .store
         .save_limit(actor, &group, input.rule, input.replaces.as_deref())
@@ -697,14 +910,25 @@ async fn save_storage_rule(
     Ok(Json(json!({"id": id})))
 }
 
-async fn revoke_limit<L: Limit>(
+async fn revoke_fence(
     State(app): Shared,
     actor: Actor,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    app.store
-        .revoke_limit::<L>(actor.needs(Role::Approver)?, &id)
+    let actor = actor.on(&app, Thing::Fence, &id, Role::Approver).await?;
+    app.store.revoke_limit::<Fence>(actor, &id).await?;
+    Ok(done())
+}
+
+async fn revoke_storage_rule(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let actor = actor
+        .on(&app, Thing::StorageRule, &id, Role::Approver)
         .await?;
+    app.store.revoke_limit::<StorageRule>(actor, &id).await?;
     Ok(done())
 }
 
@@ -713,9 +937,10 @@ async fn revoke_device(
     actor: Actor,
     Path(device): Path<String>,
 ) -> Result<Json<Value>> {
-    app.store
-        .revoke_device(actor.needs(Role::Admin)?, &device)
+    let actor = actor
+        .on(&app, Thing::Computer, &device, Role::Admin)
         .await?;
+    app.store.revoke_device(actor, &device).await?;
     Ok(done())
 }
 
@@ -749,7 +974,7 @@ async fn code(
     device: &str,
     input: &Challenge,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Admin)?;
+    let actor = actor.on(app, Thing::Computer, device, Role::Admin).await?;
     let code = app
         .store
         .code(actor, purpose, device, &input.challenge)
@@ -771,7 +996,9 @@ async fn decide(
     Path((device, id)): Path<(String, String)>,
     Json(input): Json<Decision>,
 ) -> Result<Json<Value>> {
-    let actor = actor.needs(Role::Approver)?;
+    let actor = actor
+        .on(&app, Thing::Computer, &device, Role::Approver)
+        .await?;
     app.store
         .decide(actor, &device, &id, input.approve, &clean(&input.note, 500))
         .await?;
