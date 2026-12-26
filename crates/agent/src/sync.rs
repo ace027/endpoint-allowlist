@@ -241,6 +241,7 @@ impl Agent {
             error,
             batch_seq: batch.seq,
             events: batch.events.clone(),
+            fenced: batch.fenced.clone(),
             open_requests: self
                 .state
                 .requests

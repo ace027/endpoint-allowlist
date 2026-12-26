@@ -13,11 +13,14 @@ use std::{
 };
 
 use anyhow::Result;
-use driver_abi::{ASK_HOST, ASK_SCRIPT, ASK_START, hosts_of};
+use driver_abi::{
+    ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, REPORT_CONNECT, REPORT_CONTROL, hosts_of,
+};
 use proto::policy::{File, Mode};
 
 use super::{
-    driver::{Driver, Question},
+    driver::{Driver, Question, global},
+    fences,
     known::belongs_to_windows,
 };
 use crate::{
@@ -94,9 +97,13 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
         })
         .collect();
 
-    // Keeps the driver's mode in step with the policy. Setting it again after
-    // every policy change also voids the answers the driver remembers.
+    shared.fences.find_running();
+    // Keeps the driver in step with the policy. Setting its mode again after
+    // every policy change also voids the answers it remembers.
     let mut current = None;
+    let mut network_done = true;
+    let mut told = false;
+    let mut round = 0u32;
     while open.load(Ordering::SeqCst) {
         let judge = shared.judge();
         let version = judge.policy.as_ref().map_or(0, |policy| policy.version);
@@ -105,8 +112,11 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
             blocking: wants_blocking(&judge),
             protecting: shared.wants_protection(&judge),
         };
-        if current != Some((version, wanted)) {
-            match driver.set_mode(wanted.blocking, wanted.protecting) {
+        // Signers can decide who a fence is for, and are not known at first.
+        let state = Some((version, wanted, shared.known.can_search()));
+        let settings = fences::settings(&judge, wanted.protecting);
+        if current != state {
+            match driver.set(settings) {
                 Ok(()) => {
                     shared.set_driver(wanted);
                     log(format!(
@@ -124,7 +134,25 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
                     log(format!("the driver refused the mode: {error:#}"));
                 }
             }
-            current = Some((version, wanted));
+            if let Err(error) = shared.fences.tell(shared, &judge, &driver) {
+                shared.cannot_check(format!("which programs belong in a fence: {error:#}"));
+            }
+            current = state;
+            (network_done, told) = (false, false);
+        }
+        if !network_done && round.is_multiple_of(5) {
+            match driver.limit_network(settings, &fences::ranges(&judge)) {
+                Ok(()) => network_done = true,
+                Err(error) if !told => {
+                    told = true;
+                    log(format!("the network cannot be limited yet: {error:#}"));
+                }
+                Err(_) => {}
+            }
+        }
+        round = round.wrapping_add(1);
+        if round.is_multiple_of(300) {
+            shared.fences.clean_up();
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -139,54 +167,60 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
 }
 
 fn answer(shared: &Shared, driver: &Driver, question: &Question) {
+    let fences = &shared.fences;
     match question.request.ask {
-        ASK_HOST => {
+        ASK_PROCESS => {
             // It started before this agent was there to stop it.
-            let host = question.path().map_or(0, |path| host(&path));
-            driver.answer(question, true, host);
+            let judge = shared.judge();
+            let process = fences.add(shared, &judge, question);
+            driver.answer(question, true, process.host(), process.bits(&judge));
         }
         ASK_START => answer_start(shared, driver, question),
+        ASK_OPEN | ASK_KEY => {
+            let allowed = fences.may_do(shared, &shared.judge(), question);
+            driver.answer(question, allowed, 0, 0);
+        }
+        // The driver waits for no answer to these.
+        REPORT_CONNECT => fences.connected(shared, &shared.judge(), question),
+        REPORT_CONTROL => fences.reached_out(shared, &shared.judge(), question),
         _ => answer_file(shared, driver, question),
     }
 }
 
-fn host(program: &Path) -> u32 {
-    os::original_name(&global(program)).map_or(0, |name| commands::host(&name))
-}
-
-/// The program itself is checked when Windows maps it. This is about code in the
-/// command line of a script host.
+/// The program itself is checked when Windows maps it. This is about the fences
+/// around whoever starts it, and code in the command line of a script host.
 fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
     let judge = shared.judge();
-    let found = question
+    let checked = question
         .path()
         .ok_or_else(|| anyhow::anyhow!("no usable path"))
-        .and_then(|path| {
-            question.open(&path)?;
-            let host = host(&path);
-            // Nobody swapped the file while its name was being read.
-            question.open(&path)?;
-            Ok((host, path))
-        });
-    let (host, path) = match found {
-        Ok(found) => found,
+        .and_then(|path| question.open(&path).map(|_| path));
+    let process = shared.fences.add(shared, &judge, question);
+    let (host, fences) = (process.host(), process.bits(&judge));
+    // Nobody swapped the file while its name was being read.
+    let checked = checked.and_then(|path| question.open(&path).map(|_| path));
+    let path = match checked {
+        Ok(path) => path,
         Err(error) => {
-            driver.answer(question, !wants_blocking(&judge), 0);
+            driver.answer(question, !wants_blocking(&judge), host, fences);
             let shown = question.path().unwrap_or_default();
             shared.cannot_check(format!("the start of {} ({error:#})", shown.display()));
             return;
         }
     };
+    if !shared.fences.may_start(shared, &judge, question, &process) {
+        return driver.answer(question, false, host, fences);
+    }
     let read = match &question.command {
         Some(line) => commands::read(host, line),
         None if host == 0 => Command::ScriptsOnly,
         None => Command::Unknown("no command line"),
     };
     match read {
-        Command::ScriptsOnly => driver.answer(question, true, host),
+        Command::ScriptsOnly => driver.answer(question, true, host, fences),
         Command::Code(file, shown) => {
             let (run, outcome) = judge.outcome(&judge.decide(&file));
-            driver.answer(question, run, host);
+            driver.answer(question, run, host, fences);
             if !run {
                 log(format!("blocked {shown}"));
             }
@@ -195,7 +229,7 @@ fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
             }
         }
         Command::Unknown(why) => {
-            driver.answer(question, !wants_blocking(&judge), host);
+            driver.answer(question, !wants_blocking(&judge), host, fences);
             let line = question.command.as_deref().unwrap_or_default();
             let line = String::from_utf16_lossy(&line[..line.len().min(500)]);
             shared.cannot_check(format!("{}: {why}: {line}", path.display()));
@@ -225,7 +259,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
             harmless,
         }) => {
             if harmless {
-                return driver.answer(question, true, 0);
+                return driver.answer(question, true, 0, 0);
             }
             let decision = judge.decide(&file);
             let (mut run, mut outcome) = judge.outcome(&decision);
@@ -240,7 +274,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
                     log(format!("allowed {shown}, a part of Windows, unchecked"));
                 }
             }
-            driver.answer(question, run, 0);
+            driver.answer(question, run, 0, 0);
             if !run && question.request.ask == ASK_SCRIPT {
                 log(format!("blocked {shown}, opened as a script"));
             } else if !run {
@@ -255,7 +289,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         }
         Err(error) => {
             // What cannot be checked cannot be allowed.
-            driver.answer(question, !wants_blocking(&judge), 0);
+            driver.answer(question, !wants_blocking(&judge), 0, 0);
             shared.cannot_check(format!("{shown} ({error:#})"));
         }
     }
@@ -320,11 +354,4 @@ fn check_again(shared: &Shared, paths: &[PathBuf]) {
         "{} files from the start of Windows were checked again",
         paths.len()
     ));
-}
-
-/// The form of a kernel path that ordinary Windows functions accept.
-fn global(path: &Path) -> PathBuf {
-    let mut name = std::ffi::OsString::from(r"\\?\GLOBALROOT");
-    name.push(path);
-    name.into()
 }

@@ -4,6 +4,8 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::fence::{Fence, MAX_ADDRESSES, MAX_FENCES};
+
 /// Ordered from mildest to strictest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -84,6 +86,9 @@ pub struct Bundle {
     pub protect: bool,
     pub issued_at: DateTime<Utc>,
     pub rules: Vec<Rule>,
+    /// Limits on what approved programs may do.
+    #[serde(default)]
+    pub fences: Vec<Fence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,7 +102,7 @@ fn is_lower_hex(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn check_sha256(text: &str) -> Result<()> {
+pub(crate) fn check_sha256(text: &str) -> Result<()> {
     ensure!(
         text.len() == 64 && is_lower_hex(text),
         "sha256 must be 64 lowercase hex characters"
@@ -159,6 +164,19 @@ impl Bundle {
             rule.validate()
                 .with_context(|| format!("rule {}", rule.id))?;
         }
+        for fence in &bundle.fences {
+            fence
+                .validate()
+                .with_context(|| format!("fence {}", fence.name))?;
+        }
+        ensure!(
+            bundle.fences.len() <= MAX_FENCES,
+            "a group can have {MAX_FENCES} fences"
+        );
+        ensure!(
+            bundle.fences.iter().map(Fence::addresses).sum::<usize>() <= MAX_ADDRESSES,
+            "the fences of a group can list {MAX_ADDRESSES} addresses in all"
+        );
         Ok(bundle)
     }
 
@@ -223,6 +241,7 @@ mod tests {
             protect: false,
             issued_at: Utc::now(),
             rules,
+            fences: vec![],
         }
     }
 
@@ -292,6 +311,13 @@ mod tests {
             (
                 "rules",
                 serde_json::json!([{"id":"r","action":"allow","kind":"hash","sha256":"AA"}]),
+            ),
+            ("fences", serde_json::json!([{"name":"f","programs":[]}])),
+            // A limit that this version does not know must not be passed over.
+            (
+                "fences",
+                serde_json::json!([{"name":"f","programs":[{"name":"a.exe"}],
+                    "read":{"only":["*.pdf"]},"clipboard":{"only":[]}}]),
             ),
         ] {
             let mut bad = good.clone();

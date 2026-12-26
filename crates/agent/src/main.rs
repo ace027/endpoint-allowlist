@@ -6,6 +6,8 @@
 mod commands;
 mod events;
 mod judge;
+#[cfg_attr(not(windows), expect(dead_code))]
+mod names;
 mod os;
 mod run;
 mod state;

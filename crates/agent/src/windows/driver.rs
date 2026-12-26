@@ -10,6 +10,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    slice,
 };
 
 use anyhow::{Result, bail, ensure};
@@ -62,12 +63,21 @@ pub struct Question {
     pub command: Option<Vec<u16>>,
 }
 
-fn connect(port: &str, mode: u32, protect: bool) -> Result<OwnedHandle> {
+/// Connects with a command, and with the entries `T` that belong to it. Those
+/// must be plain integers without gaps.
+fn connect<T>(port: &str, command: Command, entries: &[T]) -> Result<OwnedHandle> {
     let port = wide(port);
-    let hello = Hello {
+    let command = Command {
         version: ABI_VERSION,
-        mode,
-        protect: protect.into(),
+        count: entries.len() as u32,
+        ..command
+    };
+    // SAFETY: both are plain integers without gaps, read as bytes.
+    let context = unsafe {
+        let command =
+            slice::from_raw_parts((&raw const command).cast::<u8>(), size_of::<Command>());
+        let entries = slice::from_raw_parts(entries.as_ptr().cast::<u8>(), size_of_val(entries));
+        [command, entries].concat()
     };
     let mut handle = null_mut();
     // SAFETY: the name and context outlive the call, and the handle is owned
@@ -76,8 +86,8 @@ fn connect(port: &str, mode: u32, protect: bool) -> Result<OwnedHandle> {
         let status = FilterConnectCommunicationPort(
             port.as_ptr(),
             0,
-            (&raw const hello).cast(),
-            size_of::<Hello>() as u16,
+            context.as_ptr().cast(),
+            u16::try_from(context.len())?,
             null(),
             &mut handle,
         );
@@ -86,16 +96,53 @@ fn connect(port: &str, mode: u32, protect: bool) -> Result<OwnedHandle> {
     }
 }
 
+/// The number that a file has on its disk.
+pub fn file_index(file: &File) -> Option<u64> {
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: a live handle and a local.
+    let read = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
+    let index = u64::from(information.nFileIndexHigh) << 32 | u64::from(information.nFileIndexLow);
+    (read != 0).then_some(index)
+}
+
+/// The form of a kernel path that ordinary Windows functions accept.
+pub fn global(path: &Path) -> PathBuf {
+    let mut name = OsString::from(r"\\?\GLOBALROOT");
+    name.push(path);
+    name.into()
+}
+
 impl Driver {
     pub fn connect() -> Result<Self> {
-        connect(VERDICT_PORT, MODE_MONITOR, false).map(Self)
+        connect::<u8>(VERDICT_PORT, Command::default(), &[]).map(Self)
     }
 
-    /// Sets whether the driver blocks and whether it guards the agent, and makes
-    /// it forget earlier answers.
-    pub fn set_mode(&self, enforce: bool, protect: bool) -> Result<()> {
-        let mode = if enforce { MODE_ENFORCE } else { MODE_MONITOR };
-        connect(CONTROL_PORT, mode, protect).map(drop)
+    /// Sets whether the driver blocks, whether it guards the agent and what the
+    /// fences limit, and makes it forget earlier answers.
+    pub fn set(&self, settings: Command) -> Result<()> {
+        let settings = Command {
+            kind: COMMAND_SETTINGS,
+            ..settings
+        };
+        connect::<u8>(CONTROL_PORT, settings, &[]).map(drop)
+    }
+
+    /// Replaces the addresses that the fences allow. This fails while Windows'
+    /// network filter is still starting.
+    pub fn limit_network(&self, settings: Command, ranges: &[Range]) -> Result<()> {
+        let settings = Command {
+            kind: COMMAND_NETWORK,
+            ..settings
+        };
+        connect(CONTROL_PORT, settings, ranges).map(drop)
+    }
+
+    pub fn tell_processes(&self, processes: &[Process]) -> Result<()> {
+        let command = Command {
+            kind: COMMAND_PROCESSES,
+            ..Command::default()
+        };
+        connect(CONTROL_PORT, command, processes).map(drop)
     }
 
     /// Waits for the next question. Several threads may wait at once.
@@ -146,7 +193,7 @@ impl Driver {
     }
 
     /// The driver may have given up waiting, so a failure here is not an error.
-    pub fn answer(&self, question: &Question, allow: bool, host: u32) {
+    pub fn answer(&self, question: &Question, allow: bool, host: u32, fences: u64) {
         let message = Outgoing {
             header: FILTER_REPLY_HEADER {
                 Status: 0,
@@ -157,6 +204,7 @@ impl Driver {
                 verdict: if allow { VERDICT_ALLOW } else { VERDICT_DENY },
                 host,
                 reserved: 0,
+                fences,
             },
         };
         // SAFETY: the message is as long as stated.
@@ -188,22 +236,14 @@ impl Question {
         if self.request.flags & FLAG_LINK != 0 {
             bail!("a link with a script's name");
         }
-        let mut name = OsString::from(r"\\?\GLOBALROOT");
-        name.push(path);
         let file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN)
-            .open(name)?;
+            .open(global(path))?;
         if self.request.flags & FLAG_FILE_INDEX != 0 {
-            let mut information = BY_HANDLE_FILE_INFORMATION::default();
-            // SAFETY: a live handle and a local.
-            let read =
-                unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) };
-            let index =
-                u64::from(information.nFileIndexHigh) << 32 | u64::from(information.nFileIndexLow);
             ensure!(
-                read != 0 && index == self.request.file_index,
+                file_index(&file) == Some(self.request.file_index),
                 "the path now leads to a different file"
             );
         } else {

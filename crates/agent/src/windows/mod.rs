@@ -2,6 +2,7 @@
 //! people's commands arrive on, and the installer.
 
 mod driver;
+pub mod fences;
 pub mod guard;
 pub mod install;
 pub mod known;

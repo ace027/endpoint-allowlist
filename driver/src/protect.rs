@@ -10,7 +10,7 @@
 use core::{
     cell::UnsafeCell,
     mem::zeroed,
-    ptr::{addr_of, null_mut},
+    ptr::null_mut,
     slice,
     sync::atomic::{
         AtomicBool, AtomicI64, AtomicPtr, AtomicUsize,
@@ -18,7 +18,7 @@ use core::{
     },
 };
 
-use crate::{AGENT, ffi::*};
+use crate::{AGENT, fences, ffi::*};
 
 /// Whether protection is on. It outlives the agent, so that a crash does not
 /// open a gap, and only the agent can clear it.
@@ -208,23 +208,23 @@ pub enum Open {
     LookAgain,
 }
 
+/// Writing data or attributes, deleting, changing permissions or the owner, and
+/// the requests that could stand for any of those.
+pub const CHANGES: u32 = 0x0002
+    | 0x0004
+    | 0x0010
+    | 0x0040
+    | 0x0100
+    | 0x0001_0000
+    | 0x000C_0000
+    | 0x0200_0000
+    | 0x5000_0000;
+pub const FILE_OPEN: u32 = 1;
+pub const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
+pub const FILE_OPEN_BY_FILE_ID: u32 = 0x2000;
+
 /// Refuses to open a protected file for anything but reading.
 pub fn check_open(data: PFLT_CALLBACK_DATA) -> Open {
-    // Writing data or attributes, deleting, changing permissions or the owner,
-    // and the requests that could stand for any of those.
-    const CHANGES: u32 = 0x0002
-        | 0x0004
-        | 0x0010
-        | 0x0040
-        | 0x0100
-        | 0x0001_0000
-        | 0x000C_0000
-        | 0x0200_0000
-        | 0x5000_0000;
-    const FILE_OPEN: u32 = 1;
-    const FILE_DELETE_ON_CLOSE: u32 = 0x1000;
-    const FILE_OPEN_BY_FILE_ID: u32 = 0x2000;
-
     if !is_outsider(data) {
         return Open::Pass;
     }
@@ -273,38 +273,20 @@ pub unsafe fn moves_protected_file(
     data: PFLT_CALLBACK_DATA,
     objects: &FLT_RELATED_OBJECTS,
 ) -> bool {
-    // Rename, link, and the newer form of each.
-    const MOVES: [i32; 4] = [10, 11, 65, 72];
-    if !is_outsider(data) {
-        return false;
-    }
-    // SAFETY: the caller vouches for the operation, and the filter manager has
-    // copied the request into kernel memory.
+    // SAFETY: the caller vouches for the operation.
     unsafe {
-        let request = &(*(*data).Iopb).Parameters.SetFileInformation;
-        if !MOVES.contains(&request.FileInformationClass) {
-            return false;
-        }
-        if names_protected_file(data) {
-            return true;
-        }
-        let target = request.InfoBuffer.cast::<FILE_RENAME_INFORMATION>();
-        let mut found = null_mut();
-        let status = FltGetDestinationFileNameInformation(
-            objects.Instance,
-            objects.FileObject,
-            (*target).RootDirectory,
-            addr_of!((*target).FileName).cast_mut().cast(),
-            (*target).FileNameLength,
-            FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
-            &mut found,
-        );
-        if status < 0 || found.is_null() {
-            return false;
-        }
-        let protected = is_protected_file(units(&(*found).Name));
-        FltReleaseFileNameInformation(found);
-        protected
+        is_outsider(data)
+            && fences::is_move(data)
+            && (names_protected_file(data)
+                || fences::with_destination(data, objects, |path| {
+                    let mut name = [0; MAX_IMAGE_UNITS];
+                    let mut length = 0;
+                    for unit in path.iter().copied().flatten().take(name.len()) {
+                        name[length] = *unit;
+                        length += 1;
+                    }
+                    is_protected_file(&name[..length])
+                }) == Some(true))
     }
 }
 
@@ -393,7 +375,8 @@ pub unsafe fn stop() {
     }
 }
 
-/// Removes dangerous rights from new handles to the agent.
+/// Removes dangerous rights from new handles to the agent, and from handles that
+/// lead out of a fence.
 unsafe extern "C" fn before_handle(
     _context: PVOID,
     information: POB_PRE_OPERATION_INFORMATION,
@@ -402,7 +385,7 @@ unsafe extern "C" fn before_handle(
     const CREATE: u32 = 1;
     let pass = _OB_PREOP_CALLBACK_STATUS::OB_PREOP_SUCCESS;
     let agent = AGENT.load(SeqCst);
-    if agent == 0 || !ON.load(SeqCst) {
+    if agent == 0 {
         return pass;
     }
     // SAFETY: Windows passes a valid record, the object's type is one of the
@@ -423,10 +406,19 @@ unsafe extern "C" fn before_handle(
                 THREAD_HARMLESS,
             )
         };
-        if owner as usize != agent {
+        let parameters = &mut *information.Parameters;
+        let wanted = if information.Operation == CREATE {
+            parameters.CreateHandleInformation.DesiredAccess
+        } else {
+            parameters.DuplicateHandleInformation.DesiredAccess
+        };
+        if wanted & !harmless == 0 {
             return pass;
         }
-        let parameters = &mut *information.Parameters;
+        let guarded = owner as usize == agent && ON.load(SeqCst);
+        if !guarded && fences::may_control(owner as usize) {
+            return pass;
+        }
         if information.Operation == CREATE {
             parameters.CreateHandleInformation.DesiredAccess &= harmless;
         } else {
@@ -436,7 +428,8 @@ unsafe extern "C" fn before_handle(
     pass
 }
 
-/// Refuses changes to the two services' settings.
+/// Refuses changes to the two services' settings, and those that a fence does not
+/// allow.
 unsafe extern "C" fn before_registry_change(
     _context: PVOID,
     class: PVOID,
@@ -453,13 +446,17 @@ unsafe extern "C" fn before_registry_change(
         Change::RegNtPreRestoreKey,
         Change::RegNtPreReplaceKey,
     ];
-    if !ON.load(SeqCst) || change.is_null() || !guarded.contains(&class) {
+    if change.is_null() || !guarded.contains(&class) {
         return STATUS_SUCCESS;
     }
     // SAFETY: each of these records starts with the key being changed, and the
     // name is released after use.
     unsafe {
         if ExGetPreviousMode() == 0 || PsGetCurrentProcessId() as usize == AGENT.load(SeqCst) {
+            return STATUS_SUCCESS;
+        }
+        let (protects, limits) = (ON.load(SeqCst), fences::limits_registry());
+        if !protects && !limits {
             return STATUS_SUCCESS;
         }
         let key = *change.cast::<PVOID>();
@@ -471,9 +468,10 @@ unsafe extern "C" fn before_registry_change(
         {
             return STATUS_SUCCESS;
         }
-        let protected = is_protected_key(units(&*name));
+        let key = units(&*name);
+        let refused = protects && is_protected_key(key) || limits && fences::is_key_refused(key);
         CmCallbackReleaseKeyObjectIDEx(name);
-        if protected {
+        if refused {
             STATUS_ACCESS_DENIED
         } else {
             STATUS_SUCCESS

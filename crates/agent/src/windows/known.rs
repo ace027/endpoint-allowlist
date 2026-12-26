@@ -87,6 +87,10 @@ impl Known {
         std::mem::take(&mut *lock(&self.unchecked))
     }
 
+    pub fn can_search(&self) -> bool {
+        self.can_search.load(Ordering::SeqCst)
+    }
+
     pub fn check_later(&self, path: &Path) {
         let mut unchecked = lock(&self.unchecked);
         if unchecked.len() < MAX_FILES && !unchecked.iter().any(|known| known == path) {

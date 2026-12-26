@@ -5,10 +5,10 @@
 use core::{
     cell::UnsafeCell,
     ffi::c_void,
-    mem::{size_of, zeroed},
+    mem::{ManuallyDrop, size_of, zeroed},
     ptr::{null_mut, read_unaligned},
     slice,
-    sync::atomic::Ordering::SeqCst,
+    sync::atomic::{AtomicU32, Ordering::SeqCst},
 };
 
 use driver_abi::*;
@@ -16,7 +16,10 @@ use driver_abi::*;
 use crate::{
     AGENT, EPOCH, FILTER, MODE,
     context::Use,
+    fences,
     ffi::*,
+    network,
+    processes::{self, About},
     protect::{self, units, with_image},
     test_signing_is_on,
 };
@@ -127,17 +130,47 @@ pub unsafe fn close() {
 /// Reads the connection context, which the filter manager has already copied
 /// into kernel memory. The address is checked anyway, since reading a user-mode
 /// address here could crash the computer.
-fn hello(context: PVOID, size: ULONG) -> Result<Hello, NTSTATUS> {
+///
+/// # Safety
+/// `context` must be what the filter manager passed for this connection. The
+/// second value is only valid during the callback.
+unsafe fn read_command<'a>(context: PVOID, size: ULONG) -> Result<(Command, &'a [u8]), NTSTATUS> {
     const LOWEST_KERNEL_ADDRESS: usize = 0xFFFF_8000_0000_0000;
-    if (size as usize) < size_of::<Hello>() || (context as usize) < LOWEST_KERNEL_ADDRESS {
+    let size = size as usize;
+    if size < size_of::<Command>() || (context as usize) < LOWEST_KERNEL_ADDRESS {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    // SAFETY: a kernel buffer of at least this size.
-    let hello = unsafe { read_unaligned(context.cast::<Hello>()) };
-    if hello.version != ABI_VERSION {
+    // SAFETY: a kernel buffer of this size, which holds any byte pattern.
+    let (command, rest) = unsafe {
+        (
+            read_unaligned(context.cast::<Command>()),
+            slice::from_raw_parts(
+                context.cast::<u8>().add(size_of::<Command>()),
+                size - size_of::<Command>(),
+            ),
+        )
+    };
+    if command.version != ABI_VERSION {
         return Err(STATUS_REVISION_MISMATCH);
     }
-    Ok(hello)
+    Ok((command, rest))
+}
+
+/// Reads the entries behind a command, whose type `T` must accept any byte
+/// pattern.
+unsafe fn entries<T: Copy>(
+    command: &Command,
+    rest: &[u8],
+    most: usize,
+) -> Result<impl ExactSizeIterator<Item = T>, NTSTATUS> {
+    let count = command.count as usize;
+    if count > most || rest.len() != count * size_of::<T>() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    // SAFETY: each chunk is as long as the type, and the caller vouches for it.
+    Ok(rest
+        .chunks_exact(size_of::<T>())
+        .map(|bytes| unsafe { read_unaligned(bytes.as_ptr().cast::<T>()) }))
 }
 
 fn current_process() -> usize {
@@ -152,7 +185,8 @@ unsafe extern "C" fn agent_connected(
     size: ULONG,
     _cookie: *mut PVOID,
 ) -> NTSTATUS {
-    if let Err(status) = hello(context, size) {
+    // SAFETY: the filter manager passes the context of this connection.
+    if let Err(status) = unsafe { read_command(context, size) } {
         return status;
     }
     if !protect::may_be_agent() {
@@ -160,6 +194,8 @@ unsafe extern "C" fn agent_connected(
     }
     // SAFETY: the port allows one connection, so nothing else is using this.
     unsafe { AGENT_PORT.0.get().write(port) };
+    // An earlier agent may have numbered its fences in another way.
+    processes::forget_all();
     AGENT.store(current_process(), SeqCst);
     EPOCH.fetch_add(1, SeqCst);
     MODE.store(MODE_MONITOR, SeqCst);
@@ -174,7 +210,7 @@ unsafe extern "C" fn agent_disconnected(_cookie: PVOID) {
     unsafe { FltCloseClientPort(FILTER.load(SeqCst), AGENT_PORT.0.get()) };
 }
 
-/// Every connection is one command: set the mode, and forget cached verdicts.
+/// Every connection is one command.
 unsafe extern "C" fn command_connected(
     port: PFLT_PORT,
     _server: PVOID,
@@ -182,34 +218,67 @@ unsafe extern "C" fn command_connected(
     size: ULONG,
     cookie: *mut PVOID,
 ) -> NTSTATUS {
-    let hello = match hello(context, size) {
-        Ok(hello) => hello,
+    // SAFETY: the filter manager passes the context of this connection.
+    let (command, rest) = match unsafe { read_command(context, size) } {
+        Ok(command) => command,
         Err(status) => return status,
     };
     let agent = AGENT.load(SeqCst);
     if agent == 0 || agent != current_process() {
         return STATUS_ACCESS_DENIED;
     }
-    match hello.mode {
+    let status = match command.kind {
+        COMMAND_SETTINGS => change_settings(&command),
+        // SAFETY: both types are made of plain integers.
+        COMMAND_NETWORK => match unsafe { entries::<Range>(&command, rest, MAX_RANGES) } {
+            Ok(ranges) => network::limit(&command, ranges),
+            Err(status) => status,
+        },
+        // SAFETY: as above.
+        COMMAND_PROCESSES => match unsafe { entries::<Process>(&command, rest, MAX_PROCESSES) } {
+            Ok(entries) => {
+                for entry in entries {
+                    processes::remember(
+                        entry.process_id as usize,
+                        About {
+                            host: entry.host,
+                            fences: entry.fences,
+                        },
+                    );
+                }
+                STATUS_SUCCESS
+            }
+            Err(status) => status,
+        },
+        _ => STATUS_INVALID_PARAMETER,
+    };
+    if status >= 0 {
+        // SAFETY: handed back to `command_disconnected`.
+        unsafe { *cookie = port.cast() };
+    }
+    status
+}
+
+fn change_settings(command: &Command) -> NTSTATUS {
+    match command.mode {
         MODE_MONITOR => {}
         MODE_ENFORCE if test_signing_is_on() => {}
         MODE_ENFORCE => return STATUS_ACCESS_DENIED,
         _ => return STATUS_INVALID_PARAMETER,
     }
-    match hello.protect {
+    match command.protect {
         0 => {}
         1 if test_signing_is_on() => {}
         1 => return STATUS_ACCESS_DENIED,
         _ => return STATUS_INVALID_PARAMETER,
     }
-    let status = protect::set(hello.protect == 1);
+    let status = protect::set(command.protect == 1);
     if status < 0 {
         return status;
     }
+    fences::set(command);
     EPOCH.fetch_add(1, SeqCst);
-    MODE.store(hello.mode, SeqCst);
-    // SAFETY: handed back to `command_disconnected`.
-    unsafe { *cookie = port.cast() };
+    MODE.store(command.mode, SeqCst);
     STATUS_SUCCESS
 }
 
@@ -256,9 +325,9 @@ impl Message {
     }
 
     /// Waits for the agent's reply. Anything but a clear "allow" from a connected
-    /// agent is a "deny". The second value is the kind of script host, if the
-    /// agent replied at all.
-    fn send(self) -> (Answer, Option<u32>) {
+    /// agent is a "deny". The second value describes the process, if the agent
+    /// replied at all.
+    fn send(self) -> (Answer, Option<About>) {
         let mut reply = VerdictReply::default();
         let mut reply_length = size_of::<VerdictReply>() as u32;
         // SAFETY: a union of plain integers; negative means "from now".
@@ -284,13 +353,81 @@ impl Message {
             {
                 let allowed = reply.verdict == VERDICT_ALLOW;
                 let answer = if allowed { Answer::Allow } else { Answer::Deny };
-                (answer, Some(reply.host))
+                let about = About {
+                    host: reply.host,
+                    fences: reply.fences,
+                };
+                (answer, Some(about))
             }
             STATUS_PORT_DISCONNECTED => (Answer::NoAgent, None),
             _ if AGENT.load(SeqCst) == 0 => (Answer::NoAgent, None),
             _ => (Answer::Deny, None),
         }
     }
+
+    /// Hands the message to a system thread, which sends it without waiting for
+    /// a reply. Safe at the level at which Windows filters the network.
+    fn report(self) {
+        /// More than this many at a time are dropped.
+        const MAX_WAITING: u32 = 64;
+        const DELAYED: WORK_QUEUE_TYPE = _WORK_QUEUE_TYPE::DelayedWorkQueue;
+        if WAITING.fetch_add(1, SeqCst) >= MAX_WAITING {
+            WAITING.fetch_sub(1, SeqCst);
+            return;
+        }
+        let message = ManuallyDrop::new(self);
+        // SAFETY: the item is used once and freed by the routine, or here when
+        // the routine never runs. So is the message.
+        unsafe {
+            let item = FltAllocateGenericWorkItem();
+            let status = if item.is_null() {
+                STATUS_INVALID_PARAMETER
+            } else {
+                FltQueueGenericWorkItem(
+                    item,
+                    FILTER.load(SeqCst).cast(),
+                    Some(send_report),
+                    DELAYED,
+                    message.request.cast(),
+                )
+            };
+            if status < 0 {
+                if !item.is_null() {
+                    FltFreeGenericWorkItem(item);
+                }
+                drop(ManuallyDrop::into_inner(message));
+                WAITING.fetch_sub(1, SeqCst);
+            }
+        }
+    }
+}
+
+static WAITING: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn send_report(item: PFLT_GENERIC_WORKITEM, _filter: PVOID, request: PVOID) {
+    let message = Message {
+        request: request.cast(),
+        length: size_of::<VerdictRequest>(),
+    };
+    // SAFETY: as in `Message::send`, and the item came from `Message::report`,
+    // which only takes messages without a command line.
+    unsafe {
+        let mut timeout: LARGE_INTEGER = zeroed();
+        timeout.QuadPart = -5 * 10_000_000;
+        // A report that nobody takes is lost, and nothing depends on it.
+        let _ = FltSendMessage(
+            FILTER.load(SeqCst),
+            AGENT_PORT.0.get(),
+            message.request.cast::<c_void>(),
+            message.length as u32,
+            null_mut(),
+            null_mut(),
+            &mut timeout,
+        );
+        FltFreeGenericWorkItem(item);
+    }
+    drop(message);
+    WAITING.fetch_sub(1, SeqCst);
 }
 
 impl Drop for Message {
@@ -337,13 +474,13 @@ pub fn report_script(name: &[u16], flags: u32) -> Answer {
     message.send().0
 }
 
-/// Asks whether a program may start with its command line, and whether it is a
-/// script host.
+/// Asks whether a program may start with its command line, and what it is.
 pub fn ask_start(
     process: PEPROCESS,
     id: usize,
+    starter: usize,
     information: &PS_CREATE_NOTIFY_INFO,
-) -> (Answer, Option<u32>) {
+) -> (Answer, Option<About>) {
     // SAFETY: both strings live as long as the callback's record.
     let command = unsafe {
         information
@@ -356,6 +493,8 @@ pub fn ask_start(
         return (Answer::Deny, None);
     };
     let request = message.request();
+    request.other = starter as u64;
+    request.parent = information.ParentProcessId as u64;
     if command.is_none() {
         request.flags |= FLAG_NO_COMMAND;
     }
@@ -367,11 +506,50 @@ pub fn ask_start(
     message.send()
 }
 
-/// Asks which script host a process is that has been running for a while.
-pub fn ask_host(process: PEPROCESS, id: usize) -> Option<u32> {
-    let mut message = Message::new(ASK_HOST, id, &[])?;
+/// Asks what a process is that has been running for a while.
+pub fn ask_process(process: PEPROCESS, id: usize) -> Option<About> {
+    let mut message = Message::new(ASK_PROCESS, id, &[])?;
     add_image(process, message.request());
     message.send().1
+}
+
+/// The parts of a path that a question is about, one after the other.
+pub type Path<'a> = &'a [&'a [u16]];
+
+/// Asks whether the current process may do this to a file or a key. `ask` is
+/// [`ASK_OPEN`] with its flags, or [`ASK_KEY`].
+pub fn ask_deed(ask: u32, section: u32, path: Option<Path>) -> Answer {
+    let Some(mut message) = Message::new(ask, current_process(), &[]) else {
+        return Answer::Deny;
+    };
+    let request = message.request();
+    request.section = section;
+    match path {
+        Some(parts) => parts.iter().for_each(|part| add_path(part, request)),
+        None => request.flags |= FLAG_NO_PATH,
+    }
+    message.send().0
+}
+
+/// Tells the agent about a connection that a fence does not allow.
+pub fn report_connection(process: usize, address: [u64; 2], port: u16) {
+    if let Some(mut message) = Message::new(REPORT_CONNECT, process, &[]) {
+        let request = message.request();
+        request.section = u32::from(port);
+        let bytes = (u128::from(address[0]) << 64 | u128::from(address[1])).to_ne_bytes();
+        for (unit, pair) in request.path.iter_mut().zip(bytes.as_chunks().0) {
+            *unit = u16::from_ne_bytes(*pair);
+        }
+        message.report();
+    }
+}
+
+/// Tells the agent that the current process asked for control over another.
+pub fn report_control(other: usize) {
+    if let Some(mut message) = Message::new(REPORT_CONTROL, current_process(), &[]) {
+        message.request().other = other as u64;
+        message.report();
+    }
 }
 
 /// Runs `use_instance` with this filter's place on the disk that holds the file.
@@ -449,11 +627,13 @@ fn add_image(process: PEPROCESS, message: &mut VerdictRequest) {
     }
 }
 
+/// Adds to the end of the path so far.
 fn add_path(name: &[u16], message: &mut VerdictRequest) {
-    let copied = name.len().min(MAX_PATH_UNITS);
+    let start = message.path_units as usize;
+    let copied = name.len().min(MAX_PATH_UNITS - start);
     if copied < name.len() {
         message.flags |= FLAG_PATH_TRUNCATED;
     }
-    message.path[..copied].copy_from_slice(&name[..copied]);
-    message.path_units = copied as u32;
+    message.path[start..start + copied].copy_from_slice(&name[..copied]);
+    message.path_units = (start + copied) as u32;
 }

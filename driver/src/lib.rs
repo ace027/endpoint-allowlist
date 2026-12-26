@@ -6,9 +6,13 @@
 //! mode only, refuses the mapping when the agent says no. Scripts that a script
 //! host opens, and programs that start with a command line, go the same way.
 //!
-//! The driver holds no policy and parses no input. It has five jobs: spot
-//! code and scripts, ask, remember an "allow" until the file changes, refuse
-//! what is denied, and get out of the way when the agent is gone.
+//! A program can also be inside a fence, which limits what it may open, change,
+//! start and connect to. See `fences`.
+//!
+//! The driver holds no rules and parses no input. It has five jobs: spot what
+//! has to be checked, ask, remember an "allow" until the file changes, refuse
+//! what is denied, and get out of the way when the agent is gone. The one thing
+//! it decides alone is network connections, by comparing numbers.
 //!
 //! Safety limits built in:
 //! * It never blocks unless the agent has explicitly switched it to enforce.
@@ -19,8 +23,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod context;
+mod fences;
 mod ffi;
+mod network;
 mod ports;
+mod processes;
 mod protect;
 mod scripts;
 
@@ -107,7 +114,11 @@ pub unsafe extern "system" fn DriverEntry(
         status = unsafe { ports::open(filter) };
     }
     if status >= 0 {
-        status = scripts::start();
+        // SAFETY: as above.
+        status = unsafe { network::start(driver) };
+    }
+    if status >= 0 {
+        status = processes::start();
     }
     if status >= 0 {
         // SAFETY: as above.
@@ -117,8 +128,9 @@ pub unsafe extern "system" fn DriverEntry(
         // SAFETY: undoes the registration above; nothing else uses it yet.
         unsafe {
             ports::close();
-            scripts::stop();
+            processes::stop();
             protect::stop();
+            network::stop();
             FltUnregisterFilter(filter);
         }
     }
@@ -135,8 +147,9 @@ unsafe extern "C" fn unload(flags: FLT_FILTER_UNLOAD_FLAGS) -> NTSTATUS {
     // unregistering waits for the callbacks still running.
     unsafe {
         ports::close();
-        scripts::stop();
+        processes::stop();
         protect::stop();
+        network::stop();
         FltUnregisterFilter(FILTER.load(SeqCst));
     }
     STATUS_SUCCESS
@@ -238,6 +251,8 @@ unsafe extern "C" fn before_section(
 /// Why an opened file gets a second look, passed on in the completion context.
 const LOOK_FOR_PROTECTED: usize = 1;
 const LOOK_FOR_SCRIPT: usize = 2;
+/// From here on up it holds the uses to ask a fence about.
+const LOOK_FOR_FENCE: u32 = 8;
 
 /// Runs before Windows opens or creates a file.
 unsafe extern "C" fn before_open(
@@ -252,6 +267,11 @@ unsafe extern "C" fn before_open(
     };
     // SAFETY: the filter manager passes valid pointers for this operation.
     unsafe {
+        match fences::check_open(data, &*objects) {
+            fences::Open::Refuse => return protect::refuse(data),
+            fences::Open::LookAgain(uses) => looks |= (uses as usize) << LOOK_FOR_FENCE,
+            fences::Open::Pass => {}
+        }
         if scripts::may_be_script(data, &*objects) {
             looks |= LOOK_FOR_SCRIPT;
         }
@@ -282,6 +302,8 @@ unsafe extern "C" fn after_open(
     // the file object is the one that was just opened.
     unsafe {
         let refused = looks & LOOK_FOR_PROTECTED != 0 && protect::is_protected(data)
+            || looks >> LOOK_FOR_FENCE != 0
+                && fences::is_open_refused(data, (looks >> LOOK_FOR_FENCE) as u32)
             || looks & LOOK_FOR_SCRIPT != 0 && scripts::is_refused(data, &*objects);
         if !refused {
             return DONE;
@@ -361,7 +383,7 @@ fn is_network(objects: &FLT_RELATED_OBJECTS) -> bool {
     properties.DeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM
 }
 
-/// Renaming is checked against the protected files first.
+/// Renaming is checked against the protected files and the fences first.
 unsafe extern "C" fn before_information(
     data: PFLT_CALLBACK_DATA,
     objects: PCFLT_RELATED_OBJECTS,
@@ -369,7 +391,9 @@ unsafe extern "C" fn before_information(
 ) -> FLT_PREOP_CALLBACK_STATUS {
     // SAFETY: the filter manager passes valid pointers for this operation.
     unsafe {
-        if protect::moves_protected_file(data, &*objects) {
+        if protect::moves_protected_file(data, &*objects)
+            || fences::is_move_refused(data, &*objects)
+        {
             return protect::refuse(data);
         }
         before_change(data, objects, completion)

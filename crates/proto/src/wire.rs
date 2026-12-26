@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    fence::{Deed, Identity},
     policy::{File, Mode},
     sign::Envelope,
 };
@@ -80,6 +81,24 @@ pub struct Event {
     pub last_seen: DateTime<Utc>,
 }
 
+/// Something a fence refused, or would have refused.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FenceEvent {
+    pub fence_id: String,
+    pub deed: Deed,
+    pub outcome: Outcome,
+    /// The path of the program that did it.
+    pub program: String,
+    /// The path, registry key or address it was about.
+    pub target: String,
+    /// What was started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<Identity>,
+    pub count: i64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AccessRequest {
     pub id: String,
@@ -108,6 +127,8 @@ pub struct CheckinRequest {
     pub batch_seq: i64,
     #[serde(default)]
     pub events: Vec<Event>,
+    #[serde(default)]
+    pub fenced: Vec<FenceEvent>,
     #[serde(default)]
     pub requests: Vec<AccessRequest>,
     #[serde(default)]

@@ -112,6 +112,15 @@ async fn main() -> Result<()> {
                 poll_seconds: poll,
                 secure_cookies: tls.is_some(),
             });
+            let cleaner = app.clone();
+            tokio::spawn(async move {
+                loop {
+                    if let Err(error) = cleaner.store.forget_old_fence_events().await {
+                        tracing::warn!(?error, "old fence events were not removed");
+                    }
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+            });
             let service = server::router(app).into_make_service();
             let handle = Handle::new();
             tokio::spawn(stop_on_signal(handle.clone()));

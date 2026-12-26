@@ -200,6 +200,7 @@ mod tests {
             protect: false,
             issued_at: Utc::now(),
             rules: vec![],
+            fences: vec![],
         })
         .unwrap()
     }
