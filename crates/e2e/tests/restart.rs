@@ -8,7 +8,7 @@
 
 use std::{
     fs::OpenOptions,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -160,6 +160,7 @@ impl Windows {
             ))
         );
         let mut letter = None;
+        let mut tries = 0;
         until(&format!("{name} has a letter"), BOOT, async || {
             // Not PowerShell: the agent refuses commands that nobody approved.
             let shown = text(&self.run("for %l in (D E F G H I J) do @vol %l:"));
@@ -170,6 +171,11 @@ impl Windows {
                     .split_once(" is ")?;
                 (label == *name).then(|| letter.chars().next())?
             });
+            tries += 1;
+            if tries == 30 {
+                let list = r"(echo list disk& echo list volume)> C:\lab\list.txt& diskpart.exe /s C:\lab\list.txt";
+                println!("{}", text(&self.run(list)));
+            }
             letter.is_some()
         })
         .await;
@@ -208,22 +214,48 @@ struct Stick {
 impl Stick {
     fn make(folder: &Path, name: &'static str, removable: bool) -> Self {
         let image = folder.join(format!("{name}.img"));
+        // Sticks often come without a partition table. Windows expects one on a
+        // hard disk.
+        let start = 2048 * 512;
         let file = std::fs::File::create(&image).unwrap();
         file.set_len(100 << 20).unwrap();
         let mut format = Command::new(if removable { "mkfs.vfat" } else { "mkfs.ntfs" });
         if removable {
-            format.args(["-n", name]);
+            format.args(["-n", name]).arg(&image);
+            made(&mut format);
         } else {
-            format.args(["-Q", "-F", "-L", name]);
+            let volume = folder.join(format!("{name}.volume"));
+            let file = std::fs::File::create(&volume).unwrap();
+            file.set_len((100 << 20) - start).unwrap();
+            format.args([
+                "-Q", "-F", "-p", "2048", "-H", "255", "-S", "63", "-L", name,
+            ]);
+            made(format.arg(&volume));
+            let list = folder.join(format!("{name}.table"));
+            std::fs::write(&list, "label: dos\nstart=2048, type=7\n").unwrap();
+            made(
+                Command::new("sfdisk")
+                    .arg(&image)
+                    .stdin(std::fs::File::open(&list).unwrap()),
+            );
+            let mut disk = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&image)
+                .unwrap();
+            disk.seek(SeekFrom::Start(start)).unwrap();
+            std::io::copy(&mut std::fs::File::open(&volume).unwrap(), &mut disk).unwrap();
         }
-        let output = format.arg(&image).output().unwrap();
-        assert!(output.status.success(), "{}", text(&output));
         Self {
             name,
             image,
             removable,
         }
     }
+}
+
+fn made(command: &mut Command) {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
 }
 
 /// Rules about USB drives, while the driver is blocking.
