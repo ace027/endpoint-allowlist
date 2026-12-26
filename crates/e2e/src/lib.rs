@@ -321,8 +321,20 @@ impl Lab<'_> {
     pub async fn learn_postgres(&self) {
         self.admin.server.connect_again().await;
         self.sees("postgres.exe").await;
-        // Its libraries can come in the next report.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Its libraries come in later reports, the largest ones last.
+        let (mut seen, mut since) = (0, Instant::now());
+        until("PostgreSQL is learned", self.patience, async || {
+            let files = self.unapproved().await;
+            let count = files
+                .iter()
+                .filter(|file| file["path"].as_str().unwrap().contains("PostgreSQL"))
+                .count();
+            if count != seen {
+                (seen, since) = (count, Instant::now());
+            }
+            since.elapsed() > Duration::from_secs(8)
+        })
+        .await;
     }
 
     /// Adds the ready-made rules for Windows itself.
