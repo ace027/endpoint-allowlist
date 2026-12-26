@@ -217,3 +217,69 @@ fn hosts(path: &str) -> Result<Vec<String>> {
         }
     }
 }
+
+#[cfg(test)]
+mod images {
+    use super::*;
+
+    fn part(script: &str) {
+        let list = std::env::temp_dir().join("part.txt");
+        std::fs::write(&list, script).unwrap();
+        let output = std::process::Command::new("diskpart.exe").arg("/s").arg(&list).output();
+        println!("{}", String::from_utf8_lossy(&output.unwrap().stdout));
+    }
+
+    fn make(file: &str, size: u32, letter: char) {
+        part(&format!(
+            "create vdisk file={file} maximum={size}\r\nattach vdisk\r\ncreate partition primary\r\nformat fs=ntfs quick\r\nassign letter={letter}\r\n"
+        ));
+    }
+
+    #[test]
+    #[ignore]
+    fn images() {
+        make(r"C:\outer.vhd", 100, 'V');
+        make(r"V:\inner.vhd", 20, 'W');
+        std::process::Command::new("mountvol.exe").status().unwrap();
+        for letter in ['C', 'V', 'W'] {
+            for path in [format!(r"\\.\{letter}:"), format!(r"{letter}:\")] {
+                println!("== {path}");
+                let disk = open(&path, 0).and_then(|volume| describe(&volume));
+                match disk {
+                    Ok(disk) => println!("bus {} removable {} {:?}", disk.bus, disk.removable, disk.drive.name),
+                    Err(error) => println!("{error:#}"),
+                }
+                for access in [0, GENERIC_READ] {
+                    for flags in [1u32, 2, 3, 8, 9] {
+                        raw(&path, access, flags);
+                    }
+                }
+                println!("hosts {:?}", hosts(&path));
+            }
+        }
+    }
+
+    fn raw(path: &str, access: u32, flags: u32) {
+        let Ok(volume) = open(path, access) else { return println!("cannot open") };
+        let mut buffer = vec![0u64; 4096];
+        let mut used = 0;
+        unsafe {
+            let found = buffer.as_mut_ptr().cast::<STORAGE_DEPENDENCY_INFO>();
+            (*found).Version = STORAGE_DEPENDENCY_INFO_VERSION_2;
+            let status = GetStorageDependencyInformation(volume.as_raw_handle(), flags, 32768, found, &mut used);
+            println!("access {access:x} flags {flags}: status {status} used {used} entries {}", (*found).NumberEntries);
+            if status != 0 { return; }
+            let first = (&raw const (*found).Anonymous.Version2Entries)
+                .cast::<windows_sys::Win32::Storage::Vhd::STORAGE_DEPENDENCY_INFO_TYPE_2>();
+            for at in 0..(*found).NumberEntries as usize {
+                let entry = &*first.add(at);
+                let text = |name: *const u16| {
+                    if name.is_null() { return "null".to_owned(); }
+                    let length = (0..).take_while(|at| *name.add(*at) != 0).count();
+                    String::from_utf16_lossy(std::slice::from_raw_parts(name, length))
+                };
+                println!("  {} dev {} host {} dep {} rel {}", entry.AncestorLevel, text(entry.DependencyDeviceName), text(entry.HostVolumeName), text(entry.DependentVolumeName), text(entry.DependentVolumeRelativePath));
+            }
+        }
+    }
+}
