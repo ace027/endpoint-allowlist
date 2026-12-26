@@ -1,7 +1,7 @@
 //! Everything that changes groups, rules, policies, computers and admins.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -21,13 +21,13 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions, types::Json};
 
 use crate::{
-    audit,
+    audit::{self, SERVICE},
     error::{Result, bad, missing},
 };
 
 // Any fixed numbers work here; they only have to differ from each other.
 const LOCK_SCHEMA: i64 = 7_214_001;
-pub const LOCK_AUDIT: i64 = 7_214_002;
+pub const LOCK_AUDIT: i32 = 7_214_002;
 
 const CACHED_POLICIES: usize = 256;
 
@@ -60,6 +60,41 @@ pub fn hash_secret(secret: &str) -> Vec<u8> {
 pub enum Scope {
     Hash,
     Publisher,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Approver,
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Approver => "approver",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+/// What a person may do.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access {
+    /// For every client, also ones that are added later.
+    pub role: Option<Role>,
+    /// For single clients, by their id. The higher of the two roles counts.
+    #[serde(default)]
+    pub clients: BTreeMap<String, Role>,
+}
+
+impl Access {
+    pub fn at(&self, client: &str) -> Option<Role> {
+        self.role.max(self.clients.get(client).copied())
+    }
 }
 
 /// What a group can have besides rules. Fences and storage rules are kept in the
@@ -125,7 +160,16 @@ async fn restore<L: Limit>(db: &mut PgConnection, group: &str, ids: Vec<&String>
     Ok(())
 }
 
+fn check_name<'a>(name: &'a str, what: &str) -> Result<&'a str> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+        return Err(bad(format!("the {what} name must be 1 to 100 characters")));
+    }
+    Ok(name)
+}
+
 struct Group {
+    client: String,
     mode: Mode,
     protect: bool,
     lab: bool,
@@ -137,13 +181,14 @@ fn parse_mode(text: &str) -> anyhow::Result<Mode> {
 
 /// Makes changes to one group happen one at a time, so versions never repeat.
 async fn lock_group(db: &mut PgConnection, id: &str) -> Result<Group> {
-    let row: Option<(String, bool, bool)> =
-        sqlx::query_as("SELECT mode, protect, lab FROM groups WHERE id=$1 FOR UPDATE")
+    let row: Option<(String, String, bool, bool)> =
+        sqlx::query_as("SELECT client_id, mode, protect, lab FROM groups WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(db)
             .await?;
-    let (mode, protect, lab) = row.ok_or_else(|| missing("no such group"))?;
+    let (client, mode, protect, lab) = row.ok_or_else(|| missing("no such group"))?;
     Ok(Group {
+        client,
         mode: parse_mode(&mode)?,
         protect,
         lab,
@@ -153,6 +198,7 @@ async fn lock_group(db: &mut PgConnection, id: &str) -> Result<Group> {
 async fn insert_rule(
     db: &mut PgConnection,
     actor: &str,
+    client: &str,
     group: &str,
     mut rule: Rule,
 ) -> Result<String> {
@@ -167,6 +213,7 @@ async fn insert_rule(
         .await?;
     audit::record(
         db,
+        client,
         actor,
         "rule.add",
         &rule.id,
@@ -201,19 +248,51 @@ impl Store {
         })
     }
 
-    // ---- groups and policies ----
+    // ---- clients, groups and policies ----
 
-    pub async fn create_group(&self, actor: &str, name: &str, lab: bool) -> Result<String> {
-        let name = name.trim();
-        if name.is_empty() || name.len() > 100 {
-            return Err(bad("the group name must be 1 to 100 characters"));
+    pub async fn create_client(&self, actor: &str, name: &str) -> Result<String> {
+        let name = check_name(name, "client")?;
+        let id = new_id("client");
+        let mut tx = self.db.begin().await?;
+        let added = sqlx::query(
+            "INSERT INTO clients (id, name) VALUES ($1,$2) ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(&id)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+        if added.rows_affected() == 0 {
+            return Err(bad("a client with that name already exists"));
         }
+        audit::record(
+            &mut tx,
+            SERVICE,
+            actor,
+            "client.create",
+            &id,
+            json!({ "name": name }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub async fn create_group(
+        &self,
+        actor: &str,
+        client: &str,
+        name: &str,
+        lab: bool,
+    ) -> Result<String> {
+        let name = check_name(name, "group")?;
         let id = new_id("grp");
         let mut tx = self.db.begin().await?;
         let added = sqlx::query(
-            "INSERT INTO groups (id, name, lab) VALUES ($1,$2,$3) ON CONFLICT (name) DO NOTHING",
+            "INSERT INTO groups (id, client_id, name, lab) VALUES ($1,$2,$3,$4)
+             ON CONFLICT (client_id, name) DO NOTHING",
         )
         .bind(&id)
+        .bind(client)
         .bind(name)
         .bind(lab)
         .execute(&mut *tx)
@@ -223,6 +302,7 @@ impl Store {
         }
         audit::record(
             &mut tx,
+            client,
             actor,
             "group.create",
             &id,
@@ -242,7 +322,12 @@ impl Store {
         group: &str,
         reason: &str,
     ) -> Result<()> {
-        let Group { mode, protect, .. } = lock_group(db, group).await?;
+        let Group {
+            client,
+            mode,
+            protect,
+            ..
+        } = lock_group(db, group).await?;
         let rules: Vec<(Json<Rule>,)> = sqlx::query_as(
             "SELECT body FROM rules WHERE group_id=$1 AND revoked_at IS NULL ORDER BY id",
         )
@@ -299,6 +384,7 @@ impl Store {
         .await?;
         audit::record(
             db,
+            &client,
             actor,
             "policy.publish",
             group,
@@ -346,6 +432,7 @@ impl Store {
             .await?;
         audit::record(
             &mut tx,
+            &old.client,
             actor,
             "group.mode",
             group,
@@ -380,6 +467,7 @@ impl Store {
             .await?;
         audit::record(
             &mut tx,
+            &old.client,
             actor,
             "group.protect",
             group,
@@ -401,10 +489,10 @@ impl Store {
             return Err(bad("send 1 to 1000 rules"));
         }
         let mut tx = self.db.begin().await?;
-        lock_group(&mut tx, group).await?;
+        let client = lock_group(&mut tx, group).await?.client;
         let reason = format!("{} rules added", rules.len());
         for rule in rules {
-            insert_rule(&mut tx, actor, group, rule).await?;
+            insert_rule(&mut tx, actor, &client, group, rule).await?;
         }
         self.publish(&mut tx, actor, group, &reason).await?;
         tx.commit().await?;
@@ -418,7 +506,7 @@ impl Store {
             .fetch_optional(&mut *tx)
             .await?;
         let (group,) = row.ok_or_else(|| missing("no such rule"))?;
-        lock_group(&mut tx, &group).await?;
+        let client = lock_group(&mut tx, &group).await?.client;
         let removed =
             sqlx::query("UPDATE rules SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL")
                 .bind(rule)
@@ -427,7 +515,15 @@ impl Store {
         if removed.rows_affected() == 0 {
             return Err(bad("that rule is already removed"));
         }
-        audit::record(&mut tx, actor, "rule.revoke", rule, json!({"group": group})).await?;
+        audit::record(
+            &mut tx,
+            &client,
+            actor,
+            "rule.revoke",
+            rule,
+            json!({"group": group}),
+        )
+        .await?;
         self.publish(&mut tx, actor, &group, "rule removed").await?;
         tx.commit().await?;
         Ok(())
@@ -445,7 +541,7 @@ impl Store {
         let id = new_id(L::KIND);
         limit.prepare(&id).map_err(|error| bad(error.to_string()))?;
         let mut tx = self.db.begin().await?;
-        lock_group(&mut tx, group).await?;
+        let client = lock_group(&mut tx, group).await?.client;
         sqlx::query(&format!(
             "INSERT INTO {} (id, group_id, body, created_by) VALUES ($1,$2,$3,$4)",
             L::TABLE
@@ -484,6 +580,7 @@ impl Store {
         }
         audit::record(
             &mut tx,
+            &client,
             actor,
             &format!("{}.save", L::KIND),
             &id,
@@ -511,7 +608,7 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         let (group, body) = row.ok_or_else(|| missing(format!("no such {}", L::WORD)))?;
-        lock_group(&mut tx, &group).await?;
+        let client = lock_group(&mut tx, &group).await?.client;
         let removed = sqlx::query(&format!(
             "UPDATE {} SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL",
             L::TABLE
@@ -524,6 +621,7 @@ impl Store {
         }
         audit::record(
             &mut tx,
+            &client,
             actor,
             &format!("{}.revoke", L::KIND),
             id,
@@ -591,6 +689,7 @@ impl Store {
             .await?;
         audit::record(
             &mut tx,
+            &now.client,
             actor,
             "policy.rollback",
             group,
@@ -627,6 +726,7 @@ impl Store {
         if status != "pending" {
             return Err(bad(format!("that request was already {status}")));
         }
+        let client = lock_group(&mut tx, &group).await?.client;
         let mut rule_id = None;
         if let Some(scope) = approve {
             let matches = match scope {
@@ -645,7 +745,6 @@ impl Store {
                 matches,
                 note: format!("approved request for {path}"),
             };
-            lock_group(&mut tx, &group).await?;
             let denied: Vec<(Json<Rule>,)> = sqlx::query_as(
                 "SELECT body FROM rules
                  WHERE group_id=$1 AND revoked_at IS NULL AND body->>'action' = 'deny'",
@@ -658,7 +757,7 @@ impl Store {
                     "a deny rule covers this file, so remove that rule first or deny the request",
                 ));
             }
-            rule_id = Some(insert_rule(&mut tx, actor, &group, rule).await?);
+            rule_id = Some(insert_rule(&mut tx, actor, &client, &group, rule).await?);
         }
         let status = if approve.is_some() {
             "approved"
@@ -680,6 +779,7 @@ impl Store {
         .await?;
         audit::record(
             &mut tx,
+            &client,
             actor,
             &format!("request.{status}"),
             id,
@@ -711,7 +811,7 @@ impl Store {
         let (secret, hash) = new_secret();
         let id = new_id("tok");
         let mut tx = self.db.begin().await?;
-        lock_group(&mut tx, group).await?;
+        let client = lock_group(&mut tx, group).await?.client;
         sqlx::query(
             "INSERT INTO enrollment_tokens (id, token_hash, group_id, uses_left, expires_at, created_by)
              VALUES ($1,$2,$3,$4, now() + make_interval(hours => $5), $6)",
@@ -726,6 +826,7 @@ impl Store {
         .await?;
         audit::record(
             &mut tx,
+            &client,
             actor,
             "token.create",
             &id,
@@ -738,15 +839,15 @@ impl Store {
 
     pub async fn revoke_device(&self, actor: &str, id: &str) -> Result<()> {
         let mut tx = self.db.begin().await?;
-        let revoked =
-            sqlx::query("UPDATE devices SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        if revoked.rows_affected() == 0 {
-            return Err(missing("no active computer with that ID"));
-        }
-        audit::record(&mut tx, actor, "device.revoke", id, json!({})).await?;
+        let revoked: Option<(String,)> = sqlx::query_as(
+            "UPDATE devices d SET revoked_at=now() FROM groups g
+             WHERE d.id=$1 AND d.revoked_at IS NULL AND g.id = d.group_id RETURNING g.client_id",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (client,) = revoked.ok_or_else(|| missing("no active computer with that ID"))?;
+        audit::record(&mut tx, &client, actor, "device.revoke", id, json!({})).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -764,17 +865,17 @@ impl Store {
             return Err(bad("the challenge does not look right"));
         }
         let mut tx = self.db.begin().await?;
-        let (known,): (bool,) = sqlx::query_as(
-            "SELECT EXISTS (SELECT 1 FROM devices WHERE id=$1 AND revoked_at IS NULL)",
+        let known: Option<(String,)> = sqlx::query_as(
+            "SELECT g.client_id FROM devices d JOIN groups g ON g.id = d.group_id
+             WHERE d.id=$1 AND d.revoked_at IS NULL",
         )
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if !known {
-            return Err(missing("no active computer with that ID"));
-        }
+        let (client,) = known.ok_or_else(|| missing("no active computer with that ID"))?;
         audit::record(
             &mut tx,
+            &client,
             actor,
             match purpose {
                 Purpose::Recovery => "device.recovery_code",
@@ -788,13 +889,14 @@ impl Store {
         Ok(self.key.sign_code(purpose, id, challenge))
     }
 
-    /// Creates an admin, or gives an existing one a new token and role.
+    // ---- people ----
+
+    /// Creates someone who may do this for every client, or gives them a new token
+    /// and that role. This is how the first admin comes to be.
     pub async fn set_admin(&self, actor: &str, name: &str, role: &str) -> Result<String> {
-        if name.is_empty() || name.len() > 100 || !["viewer", "approver", "admin"].contains(&role) {
-            return Err(bad(
-                "an admin needs a name and a role of viewer, approver or admin",
-            ));
-        }
+        let name = check_name(name, "admin's")?;
+        let role: Role = serde_json::from_value(json!(role))
+            .map_err(|_| bad("a role is viewer, approver or admin"))?;
         let (secret, hash) = new_secret();
         let mut tx = self.db.begin().await?;
         sqlx::query(
@@ -803,15 +905,121 @@ impl Store {
         )
         .bind(name)
         .bind(hash)
-        .bind(role)
+        .bind(role.as_str())
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM sessions WHERE admin=$1")
-            .bind(name)
-            .execute(&mut *tx)
-            .await?;
-        audit::record(&mut tx, actor, "admin.set", name, json!({"role": role})).await?;
+        sign_out(&mut tx, name).await?;
+        let detail = json!({ "role": role });
+        audit::record(&mut tx, SERVICE, actor, "admin.set", name, detail).await?;
         tx.commit().await?;
         Ok(secret)
     }
+
+    pub async fn add_person(&self, actor: &str, name: &str, access: &Access) -> Result<String> {
+        let name = check_name(name, "person's")?;
+        let (secret, hash) = new_secret();
+        let mut tx = self.db.begin().await?;
+        let added = sqlx::query(
+            "INSERT INTO admins (name, token_hash) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        )
+        .bind(name)
+        .bind(hash)
+        .execute(&mut *tx)
+        .await?;
+        if added.rows_affected() == 0 {
+            return Err(bad("someone with that name already exists"));
+        }
+        write_access(&mut tx, name, access).await?;
+        let detail = json!({ "access": access });
+        audit::record(&mut tx, SERVICE, actor, "person.add", name, detail).await?;
+        tx.commit().await?;
+        Ok(secret)
+    }
+
+    pub async fn set_access(&self, actor: &str, name: &str, access: &Access) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        write_access(&mut tx, name, access).await?;
+        let detail = json!({ "access": access });
+        audit::record(&mut tx, SERVICE, actor, "person.access", name, detail).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Gives someone a new access token in place of the old one.
+    pub async fn new_person_token(&self, actor: &str, name: &str) -> Result<String> {
+        let (secret, hash) = new_secret();
+        let mut tx = self.db.begin().await?;
+        let found = sqlx::query("UPDATE admins SET token_hash=$2 WHERE name=$1")
+            .bind(name)
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+        if found.rows_affected() == 0 {
+            return Err(missing("no such person"));
+        }
+        sign_out(&mut tx, name).await?;
+        audit::record(&mut tx, SERVICE, actor, "person.token", name, json!({})).await?;
+        tx.commit().await?;
+        Ok(secret)
+    }
+
+    pub async fn disable_person(&self, actor: &str, name: &str, disabled: bool) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let found = sqlx::query("UPDATE admins SET disabled=$2 WHERE name=$1")
+            .bind(name)
+            .bind(disabled)
+            .execute(&mut *tx)
+            .await?;
+        if found.rows_affected() == 0 {
+            return Err(missing("no such person"));
+        }
+        sign_out(&mut tx, name).await?;
+        let detail = json!({ "disabled": disabled });
+        audit::record(&mut tx, SERVICE, actor, "person.disable", name, detail).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn sign_out(db: &mut PgConnection, name: &str) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE admin=$1")
+        .bind(name)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Leaves someone with exactly this access.
+async fn write_access(db: &mut PgConnection, name: &str, access: &Access) -> Result<()> {
+    let found = sqlx::query("UPDATE admins SET role=$2 WHERE name=$1")
+        .bind(name)
+        .bind(access.role.map(Role::as_str))
+        .execute(&mut *db)
+        .await?;
+    if found.rows_affected() == 0 {
+        return Err(missing("no such person"));
+    }
+    sqlx::query("DELETE FROM client_roles WHERE admin=$1")
+        .bind(name)
+        .execute(&mut *db)
+        .await?;
+    let (clients, roles): (Vec<&str>, Vec<&str>) = access
+        .clients
+        .iter()
+        .map(|(client, role)| (client.as_str(), role.as_str()))
+        .unzip();
+    let added = sqlx::query(
+        "INSERT INTO client_roles (admin, client_id, role)
+         SELECT $1, c.id, t.role FROM unnest($2::text[], $3::text[]) AS t(client, role)
+           JOIN clients c ON c.id = t.client",
+    )
+    .bind(name)
+    .bind(&clients)
+    .bind(&roles)
+    .execute(db)
+    .await?;
+    if added.rows_affected() != clients.len() as u64 {
+        return Err(missing("no such client"));
+    }
+    Ok(())
 }

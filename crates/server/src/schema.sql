@@ -1,12 +1,23 @@
+-- The companies whose computers are looked after here. Everything but the people
+-- who sign in belongs to exactly one of them, by way of its group.
+CREATE TABLE IF NOT EXISTS clients (
+  id         text PRIMARY KEY,
+  name       text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS groups (
   id              text PRIMARY KEY,
-  name            text NOT NULL UNIQUE,
+  -- Never changes, so what was looked up once stays true.
+  client_id       text NOT NULL REFERENCES clients(id),
+  name            text NOT NULL,
   lab             boolean NOT NULL DEFAULT false,
   mode            text NOT NULL DEFAULT 'learning' CHECK (mode IN ('learning','audit','enforce')),
   current_version bigint NOT NULL DEFAULT 0,
   created_at      timestamptz NOT NULL DEFAULT now(),
   -- The last line of defence for "never block on a real computer".
-  CONSTRAINT enforce_only_in_lab CHECK (mode <> 'enforce' OR lab)
+  CONSTRAINT enforce_only_in_lab CHECK (mode <> 'enforce' OR lab),
+  UNIQUE (client_id, name)
 );
 -- Stops administrators of a computer from switching the agent off.
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS protect boolean NOT NULL DEFAULT false
@@ -90,12 +101,16 @@ CREATE TABLE IF NOT EXISTS devices (
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS protection text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS devices_group ON devices (group_id, id);
 
+-- Each client has its own, because computers say what is in here, and one client's
+-- computer must not be able to mislead another client.
 CREATE TABLE IF NOT EXISTS files (
   id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  sha256     text NOT NULL UNIQUE,
+  client_id  text NOT NULL REFERENCES clients(id),
+  sha256     text NOT NULL,
   signers    jsonb NOT NULL,
   path       text NOT NULL,
-  first_seen timestamptz NOT NULL DEFAULT now()
+  first_seen timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (client_id, sha256)
 );
 -- What its maker recorded in it. Deny rules can go by this.
 ALTER TABLE files ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT '';
@@ -177,8 +192,18 @@ CREATE INDEX IF NOT EXISTS access_requests_pending ON access_requests (created_a
 CREATE TABLE IF NOT EXISTS admins (
   name       text PRIMARY KEY,
   token_hash bytea NOT NULL UNIQUE,
-  role       text NOT NULL CHECK (role IN ('viewer','approver','admin')),
+  -- What they may do for every client, now and later. Null if they are only
+  -- there for some clients.
+  role       text CHECK (role IN ('viewer','approver','admin')),
   disabled   boolean NOT NULL DEFAULT false
+);
+
+-- What people may do for one client. The higher of the two roles counts.
+CREATE TABLE IF NOT EXISTS client_roles (
+  admin     text NOT NULL REFERENCES admins(name),
+  client_id text NOT NULL REFERENCES clients(id),
+  role      text NOT NULL CHECK (role IN ('viewer','approver','admin')),
+  PRIMARY KEY (admin, client_id)
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -188,14 +213,35 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 -- Each entry's hash covers the one before it, so an edited, removed or
--- reordered entry breaks the chain.
+-- reordered entry breaks the chain. Each client has a chain of its own. The one
+-- with an empty client is about the service itself: clients, people, signing in.
 CREATE TABLE IF NOT EXISTS audit_log (
-  seq       bigint PRIMARY KEY,
+  client_id text NOT NULL,
+  seq       bigint NOT NULL,
   at        text NOT NULL,
   actor     text NOT NULL,
   action    text NOT NULL,
   target    text NOT NULL,
   detail    text NOT NULL,
   prev_hash text NOT NULL,
-  hash      text NOT NULL
+  hash      text NOT NULL,
+  PRIMARY KEY (client_id, seq)
 );
+
+-- Databases from before there were clients get one for all they hold.
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = 'groups' AND column_name = 'client_id') THEN
+    RETURN;
+  END IF;
+  INSERT INTO clients (id, name) SELECT 'client_first', 'First client' WHERE EXISTS (SELECT FROM groups);
+  ALTER TABLE groups ADD COLUMN client_id text REFERENCES clients(id);
+  UPDATE groups SET client_id = 'client_first';
+  ALTER TABLE groups ALTER COLUMN client_id SET NOT NULL, DROP CONSTRAINT groups_name_key, ADD UNIQUE (client_id, name);
+  ALTER TABLE files ADD COLUMN client_id text REFERENCES clients(id);
+  UPDATE files SET client_id = 'client_first';
+  ALTER TABLE files ALTER COLUMN client_id SET NOT NULL, DROP CONSTRAINT files_sha256_key, ADD UNIQUE (client_id, sha256);
+  ALTER TABLE admins ALTER COLUMN role DROP NOT NULL;
+  ALTER TABLE audit_log ADD COLUMN client_id text NOT NULL DEFAULT '';
+  ALTER TABLE audit_log ALTER COLUMN client_id DROP DEFAULT, DROP CONSTRAINT audit_log_pkey, ADD PRIMARY KEY (client_id, seq);
+END $$;

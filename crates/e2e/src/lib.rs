@@ -103,6 +103,10 @@ impl Server {
             .set_admin("test", name, role)
             .await
             .expect("add an admin");
+        self.sign_in_with(&token).await
+    }
+
+    pub async fn sign_in_with(&self, token: &str) -> Admin<'_> {
         let answer = self
             .client
             .post(format!("{}/admin/api/login", self.url))
@@ -194,6 +198,12 @@ fn certificates() -> (String, String, String) {
 
 impl Admin<'_> {
     pub async fn get(&self, path: &str) -> Value {
+        let (status, answer) = self.try_get(path).await;
+        assert_eq!(status, StatusCode::OK, "GET {path}: {answer}");
+        answer
+    }
+
+    pub async fn try_get(&self, path: &str) -> (StatusCode, Value) {
         let answer = self
             .server
             .client
@@ -202,8 +212,7 @@ impl Admin<'_> {
             .send()
             .await
             .unwrap();
-        assert_eq!(answer.status(), StatusCode::OK, "GET {path}");
-        answer.json().await.unwrap()
+        (answer.status(), answer.json().await.unwrap_or_default())
     }
 
     pub async fn try_post(&self, path: &str, body: Value) -> (StatusCode, Value) {
@@ -226,8 +235,25 @@ impl Admin<'_> {
         answer
     }
 
+    /// Returns the id of the client with this name, and creates it if needed.
+    pub async fn client(&self, name: &str) -> String {
+        let clients = self.get("clients").await;
+        let mut clients = clients.as_array().unwrap().iter();
+        let id = match clients.find(|client| client["name"] == name) {
+            Some(client) => client["id"].clone(),
+            None => self.post("clients", json!({ "name": name })).await["id"].clone(),
+        };
+        id.as_str().unwrap().into()
+    }
+
     pub async fn group(&self, name: &str, lab: bool) -> String {
-        let answer = self.post("groups", json!({"name": name, "lab": lab})).await;
+        let client = self.client("Test client").await;
+        self.group_of(&client, name, lab).await
+    }
+
+    pub async fn group_of(&self, client: &str, name: &str, lab: bool) -> String {
+        let group = json!({"client": client, "name": name, "lab": lab});
+        let answer = self.post("groups", group).await;
         answer["id"].as_str().unwrap().into()
     }
 

@@ -48,15 +48,15 @@ pub async fn enroll(
     let mut tx = app.store.db.begin().await?;
     // One statement checks and spends the token, so two computers cannot both
     // take its last use.
-    let row: Option<(String, String, bool)> = sqlx::query_as(
+    let row: Option<(String, String, String, bool)> = sqlx::query_as(
         "UPDATE enrollment_tokens t SET uses_left = uses_left - 1 FROM groups g
          WHERE t.token_hash=$1 AND t.uses_left > 0 AND t.expires_at > now() AND g.id = t.group_id
-         RETURNING t.id, t.group_id, g.lab",
+         RETURNING t.id, t.group_id, g.client_id, g.lab",
     )
     .bind(hash_secret(&request.token))
     .fetch_optional(&mut *tx)
     .await?;
-    let (token, group_id, lab) =
+    let (token, group_id, client, lab) =
         row.ok_or_else(|| unauthorized("the enrollment token is wrong, used up or expired"))?;
     if lab != request.lab {
         return Err(bad(
@@ -82,6 +82,7 @@ pub async fn enroll(
     })?;
     audit::record(
         &mut tx,
+        &client,
         &format!("device:{device_id}"),
         "device.enroll",
         &device_id,
@@ -212,15 +213,15 @@ pub async fn checkin(
         .and_then(|text| BASE64_STANDARD.decode(text).ok())
         .ok_or_else(unknown_computer)?;
 
-    let row: Option<(Vec<u8>, String, i64)> = sqlx::query_as(
-        "SELECT d.public_key, d.group_id, g.current_version
+    let row: Option<(Vec<u8>, String, String, i64)> = sqlx::query_as(
+        "SELECT d.public_key, d.group_id, g.client_id, g.current_version
          FROM devices d JOIN groups g ON g.id = d.group_id
          WHERE d.id=$1 AND d.revoked_at IS NULL",
     )
     .bind(device)
     .fetch_optional(&app.store.db)
     .await?;
-    let (public_key, group, version) = row.ok_or_else(unknown_computer)?;
+    let (public_key, group, client, version) = row.ok_or_else(unknown_computer)?;
     let message = signing_input(method.as_str(), uri.path(), device, sequence, &body);
     if !PublicKey::from_der(&public_key)?.verify_request(&message, &signature) {
         return Err(unknown_computer());
@@ -263,7 +264,7 @@ pub async fn checkin(
     // If our last answer was lost, the agent sends the same batch again.
     let empty = request.events.is_empty() && request.fenced.is_empty() && request.stored.is_empty();
     if !empty && request.batch_seq > last_batch {
-        save_events(&mut tx, device, &group, &request.events).await?;
+        save_events(&mut tx, device, &client, &group, &request.events).await?;
         save_fenced(&mut tx, device, &group, &request.fenced).await?;
         save_stored(&mut tx, device, &group, &request.stored).await?;
         sqlx::query("UPDATE devices SET batch_seq=$2 WHERE id=$1")
@@ -320,6 +321,7 @@ pub async fn checkin(
 async fn save_events(
     db: &mut PgConnection,
     device: &str,
+    client: &str,
     group: &str,
     events: &[Event],
 ) -> Result<()> {
@@ -331,11 +333,12 @@ async fn save_events(
         .map(|e| serde_json::to_value(&e.file.signers))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     sqlx::query(
-        "INSERT INTO files (sha256, signers, path, name)
-         SELECT DISTINCT ON (h) h, s, p, n
-         FROM unnest($1::text[], $2::jsonb[], $3::text[], $4::text[]) AS t(h, s, p, n)
+        "INSERT INTO files (client_id, sha256, signers, path, name)
+         SELECT DISTINCT ON (h) $1, h, s, p, n
+         FROM unnest($2::text[], $3::jsonb[], $4::text[], $5::text[]) AS t(h, s, p, n)
          ORDER BY h ON CONFLICT DO NOTHING",
     )
+    .bind(client)
     .bind(&hashes)
     .bind(signers)
     .bind(&paths)
@@ -347,7 +350,7 @@ async fn save_events(
          SELECT $1, f.id, $2, t.outcome, t.path, t.count, t.first_seen, t.last_seen
          FROM unnest($3::text[], $4::text[], $5::text[], $6::bigint[], $7::timestamptz[], $8::timestamptz[])
            AS t(sha256, outcome, path, count, first_seen, last_seen)
-         JOIN files f ON f.sha256 = t.sha256
+         JOIN files f ON f.client_id = $9 AND f.sha256 = t.sha256
          ON CONFLICT (group_id, file_id, device_id, outcome) DO UPDATE
          SET count = observations.count + excluded.count,
              last_seen = greatest(observations.last_seen, excluded.last_seen),
@@ -361,6 +364,7 @@ async fn save_events(
     .bind(events.iter().map(|e| e.count).collect::<Vec<_>>())
     .bind(events.iter().map(|e| e.first_seen).collect::<Vec<_>>())
     .bind(events.iter().map(|e| e.last_seen).collect::<Vec<_>>())
+    .bind(client)
     .execute(db)
     .await?;
     Ok(())

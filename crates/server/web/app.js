@@ -12,7 +12,22 @@ const el = (tag, props = {}, ...children) => {
 const byId = (id) => document.getElementById(id);
 const RANK = { viewer: 1, approver: 2, admin: 3 };
 let me = null;
-const can = (role) => RANK[me?.role] >= RANK[role];
+// The id of the client that the pages are about, or "" for all of them.
+let client = sessionStorage.getItem("client") ?? "";
+const clientOf = (id) => me?.clients.find((c) => c.id === id);
+// Without a client, only what someone may do everywhere counts.
+const can = (role, at = client) => RANK[at ? clientOf(at)?.role : me?.role] >= RANK[role];
+function pick(id) {
+  client = id;
+  sessionStorage.setItem("client", id);
+}
+// Adds the chosen client to a list's address.
+const ofClient = (path) => `${path}${path.includes("?") ? "&" : "?"}client=${encodeURIComponent(client)}`;
+const loadMe = async () => {
+  me = await api("me");
+  // Someone with one client has nothing to pick.
+  if (!clientOf(client)) pick(me.role || me.clients.length !== 1 ? "" : me.clients[0].id);
+};
 
 function notify(text, kind = "") {
   const notice = byId("notice");
@@ -52,7 +67,10 @@ const tag = (text, kind = "") => el("span", { className: `tag ${kind}` }, text);
 const publisher = (signers) => signers?.[0]?.publisher;
 const button = (text, onclick, className = "") => el("button", { type: "button", onclick, className }, text);
 
+// Columns whose head is false are left out.
 function table(heads, rows, empty) {
+  rows = rows.map((cells) => cells.filter((_, at) => heads[at] !== false));
+  heads = heads.filter((head) => head !== false);
   if (!rows.length) return el("div", { className: "scroll" }, el("p", { className: "empty" }, empty));
   return el("div", { className: "scroll" }, el("table", {},
     el("thead", {}, el("tr", {}, heads.map((head) => el("th", { scope: "col" }, head)))),
@@ -92,22 +110,87 @@ function reveal(title, text, secret) {
 }
 
 const pages = {
+  clients: { title: "Clients", draw: clients, shown: () => me.role || me.clients.length > 1 },
   requests: { title: "Requests", draw: requests },
   groups: { title: "Groups", draw: groups },
   computers: { title: "Computers", draw: computers },
   audit: { title: "Audit log", draw: auditLog },
+  people: { title: "People", draw: people, shown: () => me.role === "admin" },
 };
 
+async function clients() {
+  const all = await api("clients");
+  const open = (c, page) => () => { pick(c.id); go(page); };
+  return [
+    el("div", { className: "bar" }, el("h1", {}, "Clients"), can("admin", "") && button("New client", async () => {
+      const answer = await ask("New client", "Each client has its own groups, computers, rules, requests and audit log.", [["name", "Name", { maxLength: 100 }]], "Create client");
+      if (answer) act(async () => { await api("clients", answer); await loadMe(); }, "Client created.");
+    })),
+    table(["Client", "Groups", "Computers", "Not seen for a day", "Open requests", ""], all.map((c) => [
+      button(c.name, open(c, "groups"), "quiet"), c.groups, c.devices, c.silent, c.requests,
+      c.requests > 0 && button("See requests", open(c, "requests")),
+    ]), me.role ? "Create a client to start." : "You have no access to any client yet."),
+  ];
+}
+
+const ROLES = { viewer: "Can look", approver: "Can approve and change rules", admin: "Can do everything" };
+
+// Asks what someone may do. Resolves to null when cancelled.
+async function askAccess(title, access, fields, confirm) {
+  const roles = (none) => [["", none], ...Object.entries(ROLES)];
+  const answer = await ask(title, "The higher of the two counts for each client. Access to all clients includes clients added later.", [...fields,
+    ["role", "All clients", { value: access.role ?? "", options: roles("Only the clients below") }],
+    ...me.clients.map((c) => [`at ${c.id}`, c.name, { value: access.clients[c.id] ?? "", options: roles("Nothing extra") }])], confirm);
+  if (!answer) return null;
+  const given = me.clients.map((c) => [c.id, answer[`at ${c.id}`]]).filter(([, role]) => role);
+  return { name: answer.name, access: { role: answer.role || null, clients: Object.fromEntries(given) } };
+}
+
+async function people() {
+  const all = await api("people");
+  const at = (person) => `people/${encodeURIComponent(person.name)}`;
+  const token = async (work, text) => {
+    try {
+      const { token } = await work();
+      await show();
+      reveal("Access token", `${text} Copy it now. It is not shown again.`, token);
+    } catch (error) { notify(error.message, "bad"); }
+  };
+  return [
+    el("div", { className: "bar" }, el("h1", {}, "People"), button("Add person", async () => {
+      const answer = await askAccess("Add a person", { clients: {} }, [["name", "Name", { maxLength: 100 }]], "Add person");
+      if (answer) token(() => api("people", answer), `${answer.name} signs in with this.`);
+    })),
+    el("p", { className: "lead" }, "Who can sign in here, and for which clients."),
+    table(["Person", "All clients", "Single clients", ""], all.map((p) => [
+      [p.name, " ", p.disabled && tag("Turned off", "bad")].filter(Boolean), p.role ? ROLES[p.role] : "No",
+      Object.entries(p.clients).map(([id, role]) => el("div", {}, clientOf(id)?.name ?? id, el("span", { className: "sub" }, ROLES[role]))),
+      p.name === me.name ? "You" : el("div", { className: "actions" },
+        button("Change access", async () => {
+          const answer = await askAccess(`What may ${p.name} do?`, p, [], "Save");
+          if (answer) act(() => api(`${at(p)}/access`, answer.access), "Access changed.");
+        }),
+        button("New token", async () => {
+          if (await ask(`Give ${p.name} a new token?`, "The old one stops working at once.", [], "Make token")) token(() => api(`${at(p)}/token`, {}), "The old one no longer works.");
+        }),
+        button(p.disabled ? "Turn on" : "Turn off", async () => {
+          const text = p.disabled ? "Their access token will work again." : "They are signed out at once and cannot sign in.";
+          if (await ask(`Turn ${p.disabled ? "on" : "off"} ${p.name}?`, text, [], p.disabled ? "Turn on" : "Turn off")) act(() => api(`${at(p)}/disable`, { disabled: !p.disabled }), "Saved.");
+        })),
+    ]), ""),
+  ];
+}
+
 async function requests() {
-  const [pending, decided] = await Promise.all([api("requests"), api("requests?status=decided")]);
+  const [pending, decided] = await Promise.all([api(ofClient("requests")), api(ofClient("requests?status=decided"))]);
   const file = (r) => [el("span", { className: "path" }, r.path),
     el("span", { className: "sub" }, publisher(r.file.signers) ? `Signed by ${publisher(r.file.signers)}` : "Not signed"),
     el("span", { className: "sub" }, `SHA-256 ${r.file.sha256}`)];
-  const who = (r) => [r.hostname, el("span", { className: "sub" }, [r.username, r.group_name].filter(Boolean).join(", "))];
+  const who = (r) => [r.hostname, el("span", { className: "sub" }, [r.username, !client && r.client_name, r.group_name].filter(Boolean).join(", "))];
   const decide = (r, approve, done) => async () => {
     const answer = await ask(approve ? "Approve this program?" : "Deny this request?",
-      { hash: `Every computer in ${r.group_name} will be able to run this exact file.`,
-        publisher: `Every computer in ${r.group_name} will be able to run anything signed by ${publisher(r.file.signers)}.` }[approve]
+      { hash: `Every computer in ${r.group_name} at ${r.client_name} will be able to run this exact file.`,
+        publisher: `Every computer in ${r.group_name} at ${r.client_name} will be able to run anything signed by ${publisher(r.file.signers)}.` }[approve]
         ?? "The program stays unapproved.",
       [["note", "Note (optional)", { required: false, maxLength: 500 }]], approve ? "Approve" : "Deny");
     if (answer) act(() => api(`requests/${r.device_id}/${r.id}/decide`, { approve, note: answer.note }), done);
@@ -116,7 +199,7 @@ async function requests() {
     el("h1", {}, "Requests"),
     el("p", { className: "lead" }, "People asking to run a program that the policy does not allow."),
     table(["Program", "Asked by", "Reason", "Asked", ""], pending.map((r) => [file(r), who(r), r.reason, date(r.created_at),
-      can("approver") && el("div", { className: "actions" },
+      can("approver", r.client_id) && el("div", { className: "actions" },
         button("Approve this file", decide(r, "hash", "Approved. Computers get it at their next check-in."), "main"),
         publisher(r.file.signers) && button("Approve publisher", decide(r, "publisher", "Publisher approved. Computers get it at their next check-in.")),
         button("Deny", decide(r, null, "Request denied.")))]), "Nothing is waiting for a decision."),
@@ -131,8 +214,10 @@ const MODES = { learning: ["Learning", ""], audit: ["Audit", "warn"], enforce: [
 const modeTag = (mode) => MODES[mode] ? tag(...MODES[mode]) : "None yet";
 
 async function groups(id, limit) {
-  const all = await api("groups");
+  const all = await api(id ? "groups" : ofClient("groups"));
   const group = all.find((g) => g.id === id);
+  // A link can lead to another client than the last one.
+  if (group && group.client_id !== client) { pick(group.client_id); drawTop(); }
   if (group && limit) {
     const [kind, page] = limit.startsWith("storage_") ? ["storage", storagePage] : ["fences", fencePage];
     const found = (await api(`groups/${id}/${kind}`)).find((l) => l.id === limit);
@@ -140,14 +225,15 @@ async function groups(id, limit) {
   }
   if (group) return groupPage(group);
   return [
-    el("div", { className: "bar" }, el("h1", {}, "Groups"), can("admin") && button("New group", async () => {
+    el("div", { className: "bar" }, el("h1", {}, "Groups"), client && can("admin") && button("New group", async () => {
       const answer = await ask("New group", "Lab groups are for throwaway test computers. Only they can block programs in this version.",
         [["name", "Name", { maxLength: 100 }], ["lab", "Lab group", { type: "checkbox", required: false }]], "Create group");
-      if (answer) act(() => api("groups", { name: answer.name, lab: answer.lab === "on" }), "Group created.");
+      if (answer) act(() => api("groups", { client, name: answer.name, lab: answer.lab === "on" }), "Group created.");
     })),
-    table(["Group", "Mode", "Rules", "Computers", "On the latest policy", "Not seen for a day"], all.map((g) => [
-      [button(g.name, () => go("groups", g.id), "quiet"), g.lab && tag("Lab")], modeTag(g.mode), g.rules, g.devices, g.up_to_date, g.silent,
-    ]), "Create a group to start."),
+    !client && can("admin") && el("p", { className: "lead" }, "Pick a client above to add a group to it."),
+    table(["Group", !client && "Client", "Mode", "Rules", "Computers", "On the latest policy", "Not seen for a day"], all.map((g) => [
+      [button(g.name, () => go("groups", g.id), "quiet"), g.lab && tag("Lab")], !client && g.client_name, modeTag(g.mode), g.rules, g.devices, g.up_to_date, g.silent,
+    ]), "No groups yet."),
   ];
 }
 
@@ -393,7 +479,7 @@ async function storagePage(group, rule) {
 
 let search = "";
 async function computers() {
-  const list = await api(`devices?search=${encodeURIComponent(search)}`);
+  const list = await api(ofClient(`devices?search=${encodeURIComponent(search)}`));
   const state = (d) => d.revoked_at ? tag("Removed", "bad")
     : d.duplicate_at ? tag("Possible copy", "bad")
     : d.last_error ? tag("Problem", "warn")
@@ -402,12 +488,12 @@ async function computers() {
     el("h1", {}, "Computers"),
     el("form", { className: "bar", onsubmit: (event) => { event.preventDefault(); search = new FormData(event.target).get("q"); show(); } },
       el("input", { name: "q", value: search, placeholder: "Computer name", ariaLabel: "Computer name" }), el("button", {}, "Search")),
-    table(["Computer", "Group", "State", "Mode", "Last check-in", ""], list.map((d) => [
-      [d.hostname, el("span", { className: "sub" }, `${d.platform}, ${d.id}`)], d.group_name,
+    table(["Computer", !client && "Client", "Group", "State", "Mode", "Last check-in", ""], list.map((d) => [
+      [d.hostname, el("span", { className: "sub" }, `${d.platform}, ${d.id}`)], !client && d.client_name, d.group_name,
       [state(d), d.last_error && el("span", { className: "sub" }, d.last_error)],
       [modeTag(d.applied_mode), d.driver && el("span", { className: "sub" }, `Driver ${d.driver}`),
         d.protection && el("span", { className: "sub" }, `Tamper protection ${d.protection}`)], date(d.last_seen),
-      can("admin") && !d.revoked_at && el("div", { className: "actions" },
+      can("admin", d.client_id) && !d.revoked_at && el("div", { className: "actions" },
         ...[
           ["recovery", "Recovery code", "It works once, on this computer only, and turns blocking off until the next policy."],
           ["unlock", "Unlock code", "It works once, on this computer only, and turns tamper protection off for one hour."],
@@ -428,9 +514,12 @@ async function computers() {
 }
 
 async function auditLog() {
-  const [entries, check] = await Promise.all([api("audit"), api("audit/verify")]);
+  if (!client && !me.role) return [el("h1", {}, "Audit log"), el("p", { className: "lead" }, "Pick a client above to see its log.")];
+  const [entries, check] = await Promise.all([api(ofClient("audit")), api(ofClient("audit/verify"))]);
   return [
     el("h1", {}, "Audit log"),
+    el("p", { className: "lead" }, client ? `What people and computers did at ${clientOf(client).name}.`
+      : "Changes to clients and people, and who signed in. Each client has a log of its own. Pick the client above to see it."),
     el("p", { className: "lead" }, check.ok ? tag("Intact", "good") : tag("Altered", "bad"), " ",
       check.ok ? `All ${check.entries.toLocaleString()} entries match their chain. ` : `${check.problem}. `,
       el("span", { className: "sub" }, `Latest hash ${check.head}`)),
@@ -446,15 +535,28 @@ function go(page, id) {
   else location.hash = hash;
 }
 
+const isShown = (key) => pages[key] && (pages[key].shown?.() ?? true);
+const currentPage = () => isShown(place()[0]) ? place()[0] : isShown("clients") && !client ? "clients" : "requests";
+
+function drawTop() {
+  const page = currentPage();
+  byId("top").hidden = false;
+  byId("who").textContent = me.name;
+  byId("tabs").replaceChildren(...Object.entries(pages).filter(([key]) => isShown(key)).map(([key, { title }]) =>
+    el("button", { type: "button", onclick: () => go(key), ...(key === page && { "aria-current": "page" }) }, title)));
+  const only = !me.role && me.clients.length === 1;
+  byId("client").replaceChildren(only ? me.clients[0].name : el("select", {
+    ariaLabel: "Client",
+    onchange: (event) => { pick(event.target.value); go(page); },
+  }, [{ id: "", name: "All clients" }, ...me.clients].map((c) => el("option", { value: c.id, selected: c.id === client }, c.name))));
+}
+
 let drawing = 0;
 async function show() {
   if (!me) return signIn();
-  const [name, id, part] = place();
-  const page = pages[name] ? name : "requests";
-  byId("top").hidden = false;
-  byId("who").textContent = `${me.name} (${me.role})`;
-  byId("tabs").replaceChildren(...Object.entries(pages).map(([key, { title }]) =>
-    el("button", { type: "button", onclick: () => go(key), ...(key === page && { "aria-current": "page" }) }, title)));
+  const [, id, part] = place();
+  const page = currentPage();
+  drawTop();
   const turn = ++drawing;
   try {
     const nodes = await pages[page].draw(id, part);
@@ -472,7 +574,8 @@ function signIn() {
       event.preventDefault();
       notify("");
       try {
-        me = await api("login", Object.fromEntries(new FormData(event.target)));
+        await api("login", Object.fromEntries(new FormData(event.target)));
+        await loadMe();
         await show();
       } catch (error) { notify(error.message, "bad"); }
     },
@@ -481,4 +584,4 @@ function signIn() {
 
 byId("logout").addEventListener("click", async () => { await api("logout", {}).catch(() => {}); me = null; signIn(); });
 addEventListener("hashchange", () => { notify(""); show(); });
-api("me").then((actor) => { me = actor; }).catch(() => {}).finally(show);
+loadMe().catch(() => {}).finally(show);
