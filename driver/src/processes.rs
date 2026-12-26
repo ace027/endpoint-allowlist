@@ -20,12 +20,15 @@ pub struct About {
     pub host: u32,
     /// One bit for each fence.
     pub fences: u64,
+    /// One bit for each exception from a network rule that names this program.
+    pub exempt: u64,
 }
 
 struct Slot {
     /// The process number in the high half and the host in the low one.
     process: AtomicU64,
     fences: AtomicU64,
+    exempt: AtomicU64,
     /// The process that the next two are about, or zero.
     child: AtomicU64,
     starter: AtomicU64,
@@ -39,6 +42,7 @@ static PROCESSES: [Slot; 32_768] = [const {
     Slot {
         process: AtomicU64::new(0),
         fences: AtomicU64::new(0),
+        exempt: AtomicU64::new(0),
         child: AtomicU64::new(0),
         starter: AtomicU64::new(0),
         starter_since: AtomicU64::new(0),
@@ -55,6 +59,7 @@ pub fn remember(process: usize, about: About) {
     // Nobody can see half of the change: the number goes first and comes last.
     slot.process.store(0, SeqCst);
     slot.fences.store(about.fences, SeqCst);
+    slot.exempt.store(about.exempt, SeqCst);
     let entry = (process as u64) << 32 | u64::from(about.host);
     slot.process.store(entry, SeqCst);
 }
@@ -98,11 +103,12 @@ pub fn forget_all() {
 pub fn recall(process: usize) -> Option<About> {
     let slot = slot(process);
     let entry = slot.process.load(SeqCst);
-    let fences = slot.fences.load(SeqCst);
+    let (fences, exempt) = (slot.fences.load(SeqCst), slot.exempt.load(SeqCst));
     let known = entry != 0 && entry >> 32 == process as u64 && slot.process.load(SeqCst) == entry;
     known.then_some(About {
         host: entry as u32,
         fences,
+        exempt,
     })
 }
 

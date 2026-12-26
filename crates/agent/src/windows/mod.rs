@@ -7,6 +7,7 @@ pub mod fences;
 pub mod guard;
 pub mod install;
 pub mod known;
+pub mod network;
 mod people;
 pub mod pipe;
 pub mod service;

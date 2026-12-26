@@ -8,7 +8,7 @@ computer, by design, and it is not ready to be installed on one.**
 
 | Part | Folder | What it does |
 | --- | --- | --- |
-| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences and to the storage rules. |
+| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences, the storage rules and the network rules. |
 | Agent | `crates/agent` | Answers the driver from the signed policy, reports what ran, carries access requests. |
 | Server | `crates/server` | Stores rules, signs policies, takes check-ins, serves the admin screen. Needs PostgreSQL. |
 | Shared | `crates/proto`, `crates/driver-abi` | Policy rules, signatures, and the messages between the parts. |
@@ -170,6 +170,38 @@ runs from never does.
 
 A rule against all shares also covers the shares that Windows itself uses in a
 domain, such as `SYSVOL` for group policy. Add exceptions for those.
+
+## Which other computers a computer may talk to
+
+A network rule refuses connections, whatever the program:
+
+- It is about connections to other computers or about those from them.
+- It can be about certain addresses and ports. Without any, it is about all. The
+  port is always that of the computer that the connection goes to.
+- Exceptions name an address, a program, or both. An exception for a program does
+  not cover what that program starts.
+
+A connection is refused if any one rule refuses it, and a new rule only watches.
+Its page lists what it would have refused. A refused program sees "access
+denied"; for a connection from outside, the other computer gets no answer.
+
+**A bad rule must not cut a computer off for good.** So no rule touches
+connections inside the computer, the agent's own connections, or what a computer
+needs to get an address (DHCP) and to look up names (DNS). A computer may still
+need something else to reach the server, such as a VPN program. So new rules have
+ten minutes to show that the agent still gets through. If it does not, they only
+watch, the computer says so once it is back, and then they get another ten
+minutes.
+
+**What a network rule does not stop:**
+
+- Connections that were already open when the rule began.
+- Data hidden in name lookups, because port 53 stays open for outgoing traffic.
+- Anything other than TCP and UDP, such as ping.
+- Virtual machines and Linux under Windows that have a network of their own.
+- Connections through an allowed proxy or VPN server.
+
+Rules go by address, not by name such as `example.com`.
 
 ## Try it without a driver
 

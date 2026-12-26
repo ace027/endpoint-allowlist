@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -53,6 +53,9 @@ pub const FLAG_LINK: u32 = 32;
 /// The command line is missing or did not fit.
 pub const FLAG_NO_COMMAND: u32 = 64;
 
+/// For [`REPORT_RULE`]: another computer started the connection.
+pub const FLAG_INCOMING: u32 = 128;
+
 /// A file is about to be mapped as executable code.
 pub const ASK_CODE: u32 = 1;
 /// A script host opened a script.
@@ -79,6 +82,10 @@ pub const REPORT_CONTROL: u32 = 8;
 /// Can the drive that `path` names be unplugged? The answer is one of the
 /// `DRIVE_*` values, in `host`.
 pub const ASK_DRIVE: u32 = 9;
+/// A network rule is against a connection. No reply either. The other computer's
+/// address is in the first 16 bytes of `path`, `section` holds the port, and
+/// `other` has one bit for each rule. [`FLAG_INCOMING`] tells the direction.
+pub const REPORT_RULE: u32 = 10;
 
 /// Not known, so ask again next time.
 pub const DRIVE_UNKNOWN: u32 = 0;
@@ -206,12 +213,16 @@ pub struct VerdictReply {
     pub reserved: u32,
     /// The fences around the process, one bit for each.
     pub fences: u64,
+    /// The exceptions from network rules that name this program, one bit for each.
+    pub exempt: u64,
 }
 
 /// Fences are numbered from 0 up to this.
 pub const MAX_FENCES: usize = 64;
 /// The most [`Range`]s that a command can bring.
 pub const MAX_RANGES: usize = 1000;
+/// The most [`Target`]s that a command can bring.
+pub const MAX_TARGETS: usize = 1000;
 /// The most [`Process`] entries that a command can bring.
 pub const MAX_PROCESSES: usize = 1000;
 
@@ -222,6 +233,10 @@ pub const COMMAND_SETTINGS: u32 = 1;
 pub const COMMAND_NETWORK: u32 = 2;
 /// Says what the running processes are. [`Process`] entries follow.
 pub const COMMAND_PROCESSES: u32 = 3;
+/// Replaces the network rules. [`Target`]s follow. In the command, `network` has
+/// a bit for each rule, `held` for those that refuse, `network_except` for those
+/// about incoming connections. It can fail like [`COMMAND_NETWORK`].
+pub const COMMAND_RULES: u32 = 4;
 
 /// The connection context on both ports. On the verdict port only `version`
 /// counts, and the driver starts in [`MODE_MONITOR`].
@@ -265,11 +280,82 @@ pub struct Range {
     pub last_port: u16,
 }
 
+/// What a network rule is about, or what it leaves out.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Target {
+    pub first: [u64; 2],
+    pub last: [u64; 2],
+    pub rule: u32,
+    /// 1 for an exception, or 0.
+    pub except: u32,
+    /// For an exception, the number of the bit that a program must have, or
+    /// [`ANY_PROGRAM`].
+    pub program: u32,
+    pub first_port: u16,
+    pub last_port: u16,
+}
+
+pub const ANY_PROGRAM: u32 = u32::MAX;
+
+/// One new connection, or the first packet to or from an address.
+#[derive(Clone, Copy)]
+pub struct Connection {
+    pub incoming: bool,
+    /// The other computer's, as in a [`Target`].
+    pub address: [u64; 2],
+    /// Of the computer that the connection goes to.
+    pub port: u16,
+}
+
+impl Connection {
+    /// Connections inside this computer, and those that it needs to get an address
+    /// (DHCP) and to find others by name (DNS). No rule can refuse them, so that a
+    /// computer can always reach its server for a better rule.
+    pub fn is_vital(&self) -> bool {
+        let [high, low] = self.address;
+        let is_loopback = high == 0 && (low == 1 || low >> 24 == 0x00FF_FF7F);
+        is_loopback || matches!(self.port, 67 | 68 | 546 | 547) || !self.incoming && self.port == 53
+    }
+}
+
+/// The network rules that are against this connection, one bit for each.
+/// `incoming` has the bits of the rules about incoming connections, and `exempt`
+/// those of the exceptions that name the program. The driver asks this.
+pub fn against(targets: &[Target], incoming: u64, connection: &Connection, exempt: u64) -> u64 {
+    if connection.is_vital() {
+        return 0;
+    }
+    let bit = |number: u32| 1u64.checked_shl(number).unwrap_or(0);
+    let (mut about, mut spared) = (0, 0);
+    for target in targets {
+        if target.first > connection.address
+            || connection.address > target.last
+            || !(target.first_port..=target.last_port).contains(&connection.port)
+        {
+            continue;
+        }
+        if target.except == 0 {
+            about |= bit(target.rule);
+        } else if target.program == ANY_PROGRAM || exempt & bit(target.program) != 0 {
+            spared |= bit(target.rule);
+        }
+    }
+    let direction = if connection.incoming {
+        incoming
+    } else {
+        !incoming
+    };
+    about & !spared & direction
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Process {
     pub process_id: u64,
     pub fences: u64,
+    /// As in [`VerdictReply`].
+    pub exempt: u64,
     pub host: u32,
     pub reserved: u32,
 }
@@ -277,12 +363,14 @@ pub struct Process {
 const _: () = assert!(size_of::<VerdictRequest>() == 56 + MAX_PATH_UNITS * 2);
 const _: () =
     assert!(size_of::<StartRequest>() == size_of::<VerdictRequest>() + MAX_COMMAND_UNITS * 2);
-const _: () = assert!(size_of::<VerdictReply>() == 24);
+const _: () = assert!(size_of::<VerdictReply>() == 32);
 const _: () = assert!(size_of::<Command>() == 72);
 const _: () = assert!(size_of::<Range>() == 40);
-const _: () = assert!(size_of::<Process>() == 24);
+const _: () = assert!(size_of::<Process>() == 32);
 // Windows gives the length of a connection context 16 bits.
 const _: () = assert!(size_of::<Command>() + MAX_RANGES * size_of::<Range>() < 60_000);
+const _: () = assert!(size_of::<Target>() == 48);
+const _: () = assert!(size_of::<Command>() + MAX_TARGETS * size_of::<Target>() < 60_000);
 const _: () = assert!(size_of::<Command>() + MAX_PROCESSES * size_of::<Process>() < 60_000);
 
 #[cfg(test)]

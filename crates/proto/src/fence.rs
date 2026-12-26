@@ -344,7 +344,7 @@ impl Range {
             .with_context(|| format!("{text}: not an address such as 10.0.0.0/8 or 10.1.2.3:443"))
     }
 
-    fn holds(&self, address: IpAddr, port: u16) -> bool {
+    pub(crate) fn holds(&self, address: IpAddr, port: u16) -> bool {
         (self.first..=self.last).contains(&number(address))
             && self.port.is_none_or(|wanted| wanted == port)
     }

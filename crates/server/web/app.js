@@ -219,7 +219,7 @@ async function groups(id, limit) {
   // A link can lead to another client than the last one.
   if (group && group.client_id !== client) { pick(group.client_id); drawTop(); }
   if (group && limit) {
-    const [kind, page] = limit.startsWith("storage_") ? ["storage", storagePage] : ["fences", fencePage];
+    const [kind, page] = limit.startsWith("storage_") ? ["storage", storagePage] : limit.startsWith("network_") ? ["network", networkPage] : ["fences", fencePage];
     const found = (await api(`groups/${id}/${kind}`)).find((l) => l.id === limit);
     if (found) return page(group, found);
   }
@@ -239,7 +239,7 @@ async function groups(id, limit) {
 
 async function groupPage(group) {
   const base = `groups/${group.id}`;
-  const [unapproved, rules, fences, storage, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/versions`)]);
+  const [unapproved, rules, fences, storage, network, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/versions`)]);
   const open = unapproved.filter((f) => !f.denied);
   const allow = (matches, note) => ({ action: "allow", note, ...matches });
   const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
@@ -309,6 +309,14 @@ async function groupPage(group) {
           if (await ask(`Remove the storage rule ${r.body.name}?`, "What it refuses will be possible again, unless another rule refuses it too.", [], "Remove")) act(() => api(`storage/${r.id}/revoke`, {}), "Storage rule removed.");
         })),
     ]), "No storage rules. Programs can use every USB drive and network share."),
+    el("div", { className: "bar" }, el("h2", {}, "Network"), can("approver") && button("New network rule", () => editNetwork(base))),
+    table(["Rule", "What it refuses", "Effect", ""], network.map((r) => [
+      button(r.body.name, () => go("groups", `${group.id}/${r.id}`), "quiet"), describeNetwork(r.body), effectTag(r.body, group),
+      can("approver") && el("div", { className: "actions" }, button("Change", () => editNetwork(base, r)),
+        button("Remove", async () => {
+          if (await ask(`Remove the network rule ${r.body.name}?`, "What it refuses will be possible again, unless another rule or a fence refuses it too.", [], "Remove")) act(() => api(`network/${r.id}/revoke`, {}), "Network rule removed.");
+        })),
+    ]), "No network rules. These computers can talk to every other computer."),
     el("h2", {}, "Policy versions"),
     table(["Version", "Change", "Published", ""], versions.map((v, i) => [v.version, v.reason, [date(v.created_at), el("span", { className: "sub" }, `by ${v.created_by}`)],
       i > 0 && can("admin") && button("Go back to this", async () => {
@@ -473,6 +481,60 @@ async function storagePage(group, rule) {
       [e.person || "Unknown user", el("span", { className: "sub" }, e.program)],
       e.blocked ? tag("Refused", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen),
       can("approver") && e.drive?.serial && button("Allow drive", () => allowDrive(group, rule, e.drive))]),
+    "Nothing so far."),
+  ];
+}
+
+// ---- network rules ----
+
+const DIRECTIONS = { out: "Connections to other computers", in: "Connections from other computers" };
+
+// One exception as a line of text, such as "address 10.0.0.0/8 + program Teams.exe".
+const connectionText = (e) => [e.target && `address ${e.target}`, e.program && `program ${programText(e.program)}`].filter(Boolean).join(" + ");
+
+function parseConnection(line) {
+  const exception = {};
+  for (const part of line.split(" + ")) {
+    const [, word, value] = part.trim().match(/^(\S+)\s+(.+)$/) ?? [];
+    const key = { address: "target", program: "program" }[word?.toLowerCase()];
+    if (!key || key in exception) throw new Error(`"${line}" is not an exception. Start each part with address or program, and put " + " between parts.`);
+    exception[key] = key === "program" ? parseProgram(value) : value;
+  }
+  return exception;
+}
+
+function describeNetwork(rule) {
+  const sub = (text) => el("span", { className: "sub" }, text);
+  return [rule.targets.length ? DIRECTIONS[rule.direction] : `All ${DIRECTIONS[rule.direction].toLowerCase()}`,
+    rule.targets.length > 0 && sub(`Only ${rule.targets.join(", ")}`),
+    rule.except.length > 0 && sub(`Except ${rule.except.map(connectionText).join("; ")}`)];
+}
+
+async function editNetwork(base, old) {
+  const body = old?.body ?? { name: "", direction: "in", targets: [], except: [], watch: true };
+  const answer = await ask(old ? "Change the network rule" : "New network rule",
+    "A network rule refuses connections, whatever the program. Let it only watch at first, and see what it would refuse. One item per line. For connections to other computers the port is theirs, and for connections from them it is the port on this side.",
+    [["name", "Name", { maxLength: 100, value: body.name }],
+      ["direction", "It refuses", { value: body.direction, options: Object.entries(DIRECTIONS) }],
+      ["targets", "Only these addresses of the other computer, such as 10.0.0.0/8, 10.1.2.3:443 or *:3389. Empty means all", { rows: 3, required: false, value: body.targets.join("\n") }],
+      ["except", "Exceptions, such as: address 10.0.0.0/8:443 + program Teams.exe. All parts of a line must match", { rows: 3, required: false, value: body.except.map(connectionText).join("\n") }],
+      ["watch", "Only watch, refuse nothing", { type: "checkbox", required: false, checked: body.watch }]], old ? "Save changes" : "Add rule");
+  if (!answer) return;
+  act(async () => {
+    const rule = { name: answer.name, direction: answer.direction, targets: lines(answer.targets), except: lines(answer.except).map(parseConnection), watch: answer.watch === "on" };
+    await api(`${base}/network`, { rule, replaces: old?.id });
+  }, "Network rule saved. Computers get it at their next check-in.");
+}
+
+async function networkPage(group, rule) {
+  const events = await api(`network/${rule.id}/events`);
+  return [
+    button(group.name, () => go("groups", group.id), "quiet"),
+    el("h1", {}, rule.body.name),
+    el("p", { className: "lead" }, "What this rule refused, or would have refused. Things that a later change allows are left out."),
+    table(["What", "Program here", "Result", "Computers", "Times", "Last"], events.map((e) => [
+      [`${e.direction === "in" ? "Connection from" : "Connection to"} `, el("span", { className: "path" }, e.address), el("span", { className: "sub" }, e.direction === "in" ? `To port ${e.port} here` : `Port ${e.port}`)],
+      el("span", { className: "path" }, e.program), e.blocked ? tag("Refused", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen)]),
     "Nothing so far."),
   ];
 }

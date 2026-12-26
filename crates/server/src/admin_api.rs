@@ -11,6 +11,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use proto::{
     fence::{Deed, Fence, Identity},
+    network::{Connection, Direction, NetworkRule},
     policy::{File, Mode, Rule, Signer},
     sign::Purpose,
     storage::{Kind, StorageRule, Use},
@@ -45,6 +46,7 @@ enum Thing {
     Rule,
     Fence,
     StorageRule,
+    NetworkRule,
     Computer,
 }
 
@@ -77,6 +79,7 @@ impl Actor {
             Thing::Rule => ("rules", "rule"),
             Thing::Fence => ("fences", "fence"),
             Thing::StorageRule => ("storage_rules", "storage rule"),
+            Thing::NetworkRule => ("network_rules", "network rule"),
             Thing::Computer => ("devices", "computer"),
         };
         let sql = match thing {
@@ -179,6 +182,12 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/storage/{id}/events", get(list_storage_events))
         .route("/storage/{id}/revoke", post(revoke_storage_rule))
+        .route(
+            "/groups/{id}/network",
+            get(list_network_rules).post(save_network_rule),
+        )
+        .route("/network/{id}/events", get(list_network_events))
+        .route("/network/{id}/revoke", post(revoke_network_rule))
         .route("/groups/{id}/versions", get(list_versions))
         .route("/groups/{id}/unapproved", get(list_unapproved))
         .route("/groups/{id}/mode", post(set_mode))
@@ -332,6 +341,7 @@ async fn list_groups(
            (SELECT count(*) FROM rules r WHERE r.group_id = g.id AND r.revoked_at IS NULL) AS rules,
            (SELECT count(*) FROM fences f WHERE f.group_id = g.id AND f.revoked_at IS NULL) AS fences,
            (SELECT count(*) FROM storage_rules s WHERE s.group_id = g.id AND s.revoked_at IS NULL) AS storage_rules,
+           (SELECT count(*) FROM network_rules n WHERE n.group_id = g.id AND n.revoked_at IS NULL) AS network_rules,
            count(d.id) AS devices,
            count(d.id) FILTER (WHERE d.applied_version = g.current_version) AS up_to_date,
            count(d.id) FILTER (WHERE d.last_seen IS NULL OR d.last_seen < now() - interval '1 day') AS silent
@@ -496,6 +506,80 @@ async fn list_storage_events(
             (name == row.sid.to_lowercase() || name == row.person.to_lowercase()).then_some(true)
         };
         rule.refuses(act, is, &row.identity.name, || row.identity.file.as_ref())
+    });
+    Ok(Json(refused))
+}
+
+async fn list_network_rules(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
+    list!(
+        app,
+        "SELECT id, body, created_by, created_at FROM network_rules
+         WHERE group_id = $1 AND revoked_at IS NULL ORDER BY body->>'name', id",
+        group
+    )
+}
+
+#[derive(Serialize, FromRow)]
+struct RefusedConnection {
+    direction: String,
+    program: String,
+    identity: Db<Identity>,
+    address: String,
+    port: i32,
+    /// Whether any computer really refused it.
+    blocked: bool,
+    devices: i64,
+    count: i64,
+    last_seen: DateTime<Utc>,
+}
+
+/// What a network rule refused, or would have, as far as it still would.
+async fn list_network_events(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<RefusedConnection>>> {
+    actor
+        .on(&app, Thing::NetworkRule, &id, Role::Viewer)
+        .await?;
+    let row: Option<(Db<NetworkRule>,)> =
+        sqlx::query_as("SELECT body FROM network_rules WHERE id=$1")
+            .bind(&id)
+            .fetch_optional(&app.store.db)
+            .await?;
+    let (rule,) = row.ok_or_else(|| missing("no such network rule"))?;
+    let mut refused: Vec<RefusedConnection> = sqlx::query_as(
+        "SELECT direction, program, (array_agg(identity))[1] AS identity, address, port,
+           bool_or(outcome = 'blocked') AS blocked, count(DISTINCT device_id) AS devices,
+           sum(count)::bigint AS count, max(last_seen) AS last_seen
+         FROM network_events WHERE rule_id = $1
+         GROUP BY direction, program, address, port
+         ORDER BY devices DESC, count DESC, address, port LIMIT 2000",
+    )
+    .bind(&id)
+    .fetch_all(&app.store.db)
+    .await?;
+    refused.retain(|row| {
+        let (Ok(address), Ok(port)) = (row.address.parse(), u16::try_from(row.port)) else {
+            return false;
+        };
+        let connection = Connection {
+            direction: if row.direction == Direction::In.as_str() {
+                Direction::In
+            } else {
+                Direction::Out
+            },
+            address,
+            port,
+        };
+        rule.refuses(&connection, &row.identity.name, || {
+            row.identity.file.as_ref()
+        })
     });
     Ok(Json(refused))
 }
@@ -910,6 +994,27 @@ async fn save_storage_rule(
     Ok(Json(json!({"id": id})))
 }
 
+#[derive(Deserialize)]
+struct NewNetworkRule {
+    rule: NetworkRule,
+    /// The rule that this one takes the place of.
+    replaces: Option<String>,
+}
+
+async fn save_network_rule(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+    Json(input): Json<NewNetworkRule>,
+) -> Result<Json<Value>> {
+    let actor = actor.on(&app, Thing::Group, &group, Role::Approver).await?;
+    let id = app
+        .store
+        .save_limit(actor, &group, input.rule, input.replaces.as_deref())
+        .await?;
+    Ok(Json(json!({"id": id})))
+}
+
 async fn revoke_fence(
     State(app): Shared,
     actor: Actor,
@@ -929,6 +1034,18 @@ async fn revoke_storage_rule(
         .on(&app, Thing::StorageRule, &id, Role::Approver)
         .await?;
     app.store.revoke_limit::<StorageRule>(actor, &id).await?;
+    Ok(done())
+}
+
+async fn revoke_network_rule(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let actor = actor
+        .on(&app, Thing::NetworkRule, &id, Role::Approver)
+        .await?;
+    app.store.revoke_limit::<NetworkRule>(actor, &id).await?;
     Ok(done())
 }
 

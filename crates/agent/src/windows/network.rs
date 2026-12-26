@@ -1,0 +1,115 @@
+//! Keeps the driver's network rules in step with the policy, and reports what they
+//! are against.
+
+use std::{
+    sync::{Mutex, MutexGuard},
+    time::Instant,
+};
+
+use anyhow::Result;
+use chrono::Utc;
+use driver_abi::FLAG_INCOMING;
+use proto::{
+    network::{Connection, Direction, NetworkRule},
+    policy::Mode,
+    wire::NetworkEvent,
+};
+
+use super::{
+    driver::{Driver, Question},
+    fences::outcome,
+};
+pub use crate::network::{exempt, needs_files};
+use crate::{
+    judge::Judge,
+    network::{Trial, table},
+    run::{Shared, lock, log},
+};
+
+pub fn rules(judge: &Judge) -> &[NetworkRule] {
+    judge.policy.as_ref().map_or(&[], |policy| &policy.network)
+}
+
+#[derive(Default)]
+pub struct Network(Mutex<Trial>);
+
+impl Network {
+    pub fn trial(&self) -> MutexGuard<'_, Trial> {
+        lock(&self.0)
+    }
+
+    /// For a new connection to the driver, which has no rules yet.
+    pub fn forget(&self) {
+        *self.trial() = Trial::default();
+    }
+
+    /// Whether the rules may refuse connections now.
+    pub fn may_refuse(&self, judge: &Judge) -> bool {
+        let (mark, proven) = (&judge.network_mark, &judge.proven_network);
+        judge.mode == Mode::Enforce && self.trial().may_refuse(mark, proven, Instant::now())
+    }
+
+    pub fn tell(&self, judge: &Judge, driver: &Driver, refusing: bool) -> Result<()> {
+        let (command, targets) = table(rules(judge), refusing);
+        // Until the driver has them, no check-in can prove anything about them.
+        self.trial().refusing = false;
+        driver.set_rules(command, &targets)?;
+        let failed = judge.mode == Mode::Enforce && !refusing;
+        if failed {
+            log("the network rules only watch, because the server cannot be reached under them");
+        }
+        let (mark, proven) = (&judge.network_mark, &judge.proven_network);
+        self.trial()
+            .begin(mark, proven, refusing, failed, Instant::now());
+        Ok(())
+    }
+
+    /// The driver has already refused this, if it was to be refused.
+    pub fn connected(&self, shared: &Shared, judge: &Judge, question: &Question) {
+        let request = &question.request;
+        let (address, port) = question.address();
+        let connection = Connection {
+            direction: if request.flags & FLAG_INCOMING != 0 {
+                Direction::In
+            } else {
+                Direction::Out
+            },
+            address,
+            port,
+        };
+        let rules = rules(judge);
+        let (program, identity) =
+            shared
+                .fences
+                .program(shared, request.process_id, needs_files(rules));
+        for (number, rule) in rules.iter().enumerate() {
+            // The rules can have changed since then.
+            if request.other >> number & 1 == 0
+                || !rule.refuses(&connection, &identity.name, || identity.file.as_ref())
+            {
+                continue;
+            }
+            let held = judge.mode == Mode::Enforce && !rule.watch && self.trial().refusing;
+            if held {
+                log(format!(
+                    "the network rule {} refused {program}: {} {address} port {port}",
+                    rule.name,
+                    connection.direction.as_str()
+                ));
+            }
+            let now = Utc::now();
+            lock(&shared.events).see_connected(NetworkEvent {
+                rule_id: rule.id.clone(),
+                direction: connection.direction,
+                outcome: outcome(judge, held),
+                program: program.clone(),
+                identity: identity.clone(),
+                address,
+                port,
+                count: 1,
+                first_seen: now,
+                last_seen: now,
+            });
+        }
+    }
+}

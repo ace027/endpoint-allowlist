@@ -56,6 +56,17 @@ CREATE TABLE IF NOT EXISTS storage_rules (
 );
 CREATE INDEX IF NOT EXISTS storage_rules_active ON storage_rules (group_id) WHERE revoked_at IS NULL;
 
+-- Limits on which other computers a computer may talk to, kept like fences.
+CREATE TABLE IF NOT EXISTS network_rules (
+  id         text PRIMARY KEY,
+  group_id   text NOT NULL REFERENCES groups(id),
+  body       jsonb NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS network_rules_active ON network_rules (group_id) WHERE revoked_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS policies (
   group_id   text NOT NULL REFERENCES groups(id),
   version    bigint NOT NULL,
@@ -170,6 +181,28 @@ CREATE TABLE IF NOT EXISTS storage_events (
   PRIMARY KEY (rule_id, device_id, key)
 );
 CREATE INDEX IF NOT EXISTS storage_events_age ON storage_events (last_seen);
+
+-- The same for network rules.
+CREATE TABLE IF NOT EXISTS network_events (
+  rule_id    text NOT NULL REFERENCES network_rules(id),
+  device_id  text NOT NULL REFERENCES devices(id),
+  -- A hash of what makes two events the same.
+  key        bytea NOT NULL,
+  direction  text NOT NULL,
+  outcome    text NOT NULL,
+  program    text NOT NULL,
+  -- What rules know the program by.
+  identity   jsonb NOT NULL,
+  -- The other computer.
+  address    text NOT NULL,
+  -- Of the computer that the connection goes to.
+  port       integer NOT NULL,
+  count      bigint NOT NULL,
+  first_seen timestamptz NOT NULL,
+  last_seen  timestamptz NOT NULL,
+  PRIMARY KEY (rule_id, device_id, key)
+);
+CREATE INDEX IF NOT EXISTS network_events_age ON network_events (last_seen);
 
 CREATE TABLE IF NOT EXISTS access_requests (
   device_id  text NOT NULL REFERENCES devices(id),

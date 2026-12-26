@@ -202,6 +202,7 @@ mod tests {
             rules: vec![],
             fences: vec![],
             storage: vec![],
+            network: vec![],
         })
         .unwrap()
     }

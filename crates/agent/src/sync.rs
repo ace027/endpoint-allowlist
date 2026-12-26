@@ -159,6 +159,7 @@ pub fn enroll(dir: &Path, options: Enrollment) -> Result<()> {
             min_version: 0,
             challenge: None,
             recovered_at: 0,
+            proven_network: String::new(),
             requests: Default::default(),
         },
     )
@@ -211,6 +212,9 @@ pub struct Report {
     pub driver: String,
     pub protection: String,
     pub error: String,
+    /// The network rules that the driver had before this check-in, as
+    /// `network::mark` names them. Empty if they refused nothing.
+    pub network: String,
 }
 
 /// Does one check-in and returns how long to wait before the next.
@@ -243,6 +247,7 @@ impl Agent {
             events: batch.events.clone(),
             fenced: batch.fenced.clone(),
             stored: batch.stored.clone(),
+            connected: batch.connected.clone(),
             open_requests: self
                 .state
                 .requests
@@ -279,6 +284,10 @@ impl Agent {
             &body,
         )?;
 
+        // Getting here shows that those rules leave a way to the server.
+        if !report.network.is_empty() {
+            self.state.proven_network.clone_from(&report.network);
+        }
         batch.confirm(self)?;
         for sent in &request.requests {
             self.state
