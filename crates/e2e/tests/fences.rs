@@ -254,7 +254,15 @@ async fn a_fence_holds_a_program_and_what_it_starts() {
     pair.may(&["connect", &open]);
     pair.may_not(&["connect", &closed_address]);
     pair.may_not(&["connect", &closed_long_address]);
-    pair.may_not(&["send", &datagrams_address]);
+    // Windows drops a refused datagram without telling the sender.
+    let wait = Some(Duration::from_secs(1));
+    datagrams.set_read_timeout(wait).unwrap();
+    for (program, arrives) in [(&pair.inside, false), (&pair.outside, true)] {
+        run(program, &["send", &datagrams_address]);
+        if datagrams.recv(&mut [0; 16]).is_ok() != arrives {
+            fault(format!("a datagram should arrive: {arrives}"));
+        }
+    }
     pair.may_not(&["read", r"\\127.0.0.1\C$\Windows\win.ini"]);
     pair.may_not(&["start", child, "connect", &closed_address]);
     for (program, expected) in [(&pair.inside, REFUSED), (&pair.outside, WORKED)] {
@@ -314,7 +322,7 @@ async fn a_fence_holds_a_program_and_what_it_starts() {
         time(&pair.inside)
     );
     files["children"] = json!(false);
-    files["read"] = json!({"only": ["C:\\Windows", "*.txt"]});
+    files["read"] = json!({"only": ["C:\\Windows", "*.txt", child]});
     let files_id = save(&lab, &files, Some(&files_id)).await;
     lab.settled("blocking").await;
     fs::write(path("notes.pdf"), "").unwrap();

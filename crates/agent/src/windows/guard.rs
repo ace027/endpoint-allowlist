@@ -115,32 +115,16 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
         // Signers can decide who a fence is for, and are not known at first.
         let state = Some((version, wanted, shared.known.can_search()));
         let settings = fences::settings(&judge, wanted.protecting);
-        if current != state {
-            match driver.set(settings) {
-                Ok(()) => {
-                    shared.set_driver(wanted);
-                    log(format!(
-                        "the driver is {}, tamper protection is {}",
-                        if wanted.blocking {
-                            "blocking"
-                        } else {
-                            "watching"
-                        },
-                        if wanted.protecting { "on" } else { "off" }
-                    ));
-                }
-                Err(error) => {
-                    // The driver keeps doing what it was told before.
-                    log(format!("the driver refused the mode: {error:#}"));
-                }
-            }
-            if let Err(error) = shared.fences.tell(shared, &judge, &driver) {
-                shared.cannot_check(format!("which programs belong in a fence: {error:#}"));
-            }
-            current = state;
+        let changed = current != state;
+        let accepted = changed && {
             (network_done, told) = (false, false);
-        }
-        if !network_done && round.is_multiple_of(5) {
+            driver
+                .set(settings)
+                // The driver keeps doing what it was told before.
+                .inspect_err(|error| log(format!("the driver refused the mode: {error:#}")))
+                .is_ok()
+        };
+        if !network_done && (changed || round.is_multiple_of(5)) {
             match driver.limit_network(settings, &fences::ranges(&judge)) {
                 Ok(()) => network_done = true,
                 Err(error) if !told => {
@@ -149,6 +133,25 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
                 }
                 Err(_) => {}
             }
+        }
+        if changed {
+            // Comes last, because it can mean reading every program that runs.
+            if let Err(error) = shared.fences.tell(shared, &judge, &driver) {
+                shared.cannot_check(format!("which programs belong in a fence: {error:#}"));
+            }
+            current = state;
+        }
+        if accepted {
+            shared.set_driver(wanted);
+            log(format!(
+                "the driver is {}, tamper protection is {}",
+                if wanted.blocking {
+                    "blocking"
+                } else {
+                    "watching"
+                },
+                if wanted.protecting { "on" } else { "off" }
+            ));
         }
         round = round.wrapping_add(1);
         if round.is_multiple_of(300) {

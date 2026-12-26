@@ -75,7 +75,8 @@ control of a program outside it.
 
 A new fence only watches, and its page lists what it would have refused. A fence
 refuses things only when watching is off and its group is in enforce mode.
-A limit on what may be read must allow Windows' own folders too.
+A limit on what may be read must also allow Windows' own folders, and the
+programs that it should be able to start.
 
 **What a fence does not stop:**
 
