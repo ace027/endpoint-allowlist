@@ -64,17 +64,20 @@ impl Pictures {
     fn window(&self, name: &str, commands: &[&str]) {
         const NEW_CONSOLE: u32 = 0x10;
         let line = Self::line(commands);
-        let mut window = Command::new("cmd.exe")
-            .raw_arg(format!(
-                "/s /c \"(@echo off& title Endpoint allowlist demo& mode con: cols=100 lines=30& color 0F& {line}& pause >nul)>CON 2>&1 <CON\""
-            ))
+        let mut window = Command::new(format!(r"{DEMO}\approved.exe"))
+            .arg("window")
+            .env(
+                "DEMO_WINDOW",
+                format!(
+                    "/s /c \"@echo off& title Endpoint allowlist demo& mode con: cols=90 lines=24& color 0F& {line}& ping -n 16 127.0.0.1 >nul\""
+                ),
+            )
             .current_dir(DEMO)
             .creation_flags(NEW_CONSOLE)
             .spawn()
             .unwrap();
-        std::thread::sleep(Duration::from_secs(6));
+        std::thread::sleep(Duration::from_secs(9));
         self.screen(name);
-        window.kill().unwrap();
         window.wait().unwrap();
     }
 

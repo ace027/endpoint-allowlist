@@ -12,10 +12,27 @@ fn main() {
             .args(["/c", "exit"])
             .status()
             .map(|_| format!("started {program}")),
+        ["window"] => return window(),
         _ => Ok("I am running.".to_owned()),
     };
     match result {
         Ok(text) => println!("{own}: {text}"),
         Err(error) => println!("{own}: {error}"),
     }
+}
+
+/// Runs the commands in this program's own console, not in the pipes of the test.
+fn window() {
+    use std::os::windows::process::CommandExt;
+    let console = |name| {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).open(name).unwrap()
+    };
+    Command::new("cmd.exe")
+        .raw_arg(env::var("DEMO_WINDOW").unwrap())
+        .stdin(console("CONIN$"))
+        .stdout(console("CONOUT$"))
+        .stderr(console("CONOUT$"))
+        .status()
+        .unwrap();
 }
