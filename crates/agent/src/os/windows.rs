@@ -345,3 +345,81 @@ unsafe fn common_name(certificate: *const CERT_CONTEXT) -> String {
     } as usize;
     String::from_utf16_lossy(&name[..length.saturating_sub(1)])
 }
+
+#[cfg(test)]
+mod survey {
+    use super::*;
+    use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Mutex};
+
+    fn walk(folder: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            let lower = path.to_string_lossy().to_lowercase();
+            if kind.is_dir() {
+                if !lower.contains(r"\winsxs") && !lower.contains(r"\windows\installer") && !lower.contains("softwaredistribution") {
+                    walk(&path, found);
+                }
+            } else if kind.is_file() {
+                found.push(path);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn survey() {
+        let mut paths = vec![];
+        for folder in [r"C:\Windows", r"C:\ProgramData\Microsoft\Windows Defender", r"C:\Program Files\Windows Defender", r"C:\Program Files\Windows Defender Advanced Threat Protection", r"C:\Program Files\Common Files", r"C:\Program Files\Internet Explorer", r"C:\Program Files (x86)\Microsoft\Edge", r"C:\Program Files\WindowsApps", r"C:\Program Files\WindowsPowerShell"] {
+            walk(Path::new(folder), &mut paths);
+        }
+        println!("{} files", paths.len());
+        let rows = Mutex::new(vec![]);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(path) = paths.get(at) else { break };
+                    let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+                    let script = ["ps1", "psm1", "psd1", "ps1xml", "cdxml", "vbs", "js", "bat", "cmd", "hta", "wsf"].contains(&&*extension);
+                    let Ok(mut file) = fs::File::open(path) else { continue };
+                    let mut start = [0; 2];
+                    if !script && (file.read_exact(&mut start).is_err() || start != *b"MZ") {
+                        continue;
+                    }
+                    let wide_path = wide(path);
+                    file.rewind().ok();
+                    let embedded = embedded_signer(file.as_raw_handle(), &wide_path);
+                    file.rewind().ok();
+                    let catalog = catalog_signer(file.as_raw_handle(), &wide_path);
+                    let name = if script { None } else { original_name(path) };
+                    rows.lock().unwrap().push((path.clone(), script, embedded, catalog, name));
+                });
+            }
+        });
+        let mut rows = rows.into_inner().unwrap();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let show = |s: &Option<Signer>| s.as_ref().map_or("-".into(), |s| format!("{} / {}", s.publisher, s.issuer_tbs));
+        let mut tally: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+        for (path, script, embedded, catalog, _) in &rows {
+            let key = format!("{} embedded[{}] catalog[{}]", if *script { "script" } else { "binary" }, show(embedded), show(catalog));
+            let entry = tally.entry(key).or_default();
+            entry.0 += 1;
+            if entry.1.len() < 60 { entry.1.push(path.display().to_string()); }
+        }
+        for (key, (count, _)) in &tally { println!("TALLY {count} {key}"); }
+        for (key, (count, examples)) in &tally {
+            if key.contains("embedded[Microsoft Windows /") || key.contains("embedded[-] catalog[Microsoft Windows /") { continue; }
+            println!("GROUP {count} {key}");
+            for example in examples { println!("   {example}"); }
+        }
+        let wanted = "addinprocess addinutil aspnet_compiler bash bginfo cdb.exe cscript csi.exe dbg dnx dotnet fsi host infdefault installutil kd.exe kill lx microsoft.build workflow msbuild mshta ntsd powershell pwsh rcsi runscript texttransform wfc.exe windbg wmic wscript wsl regasm regsvcs ieexec presentationhost cmstp certutil bitsadmin regsvr32 rundll32 msdt forfiles msiexec odbcconf hh.exe jsc.exe csc.exe vbc.exe ilasm cmd.exe schtasks at.exe mavinject xwizard pcalua scriptrunner control.exe te.exe syncappv tttracer squirrel update.exe mmc wsreset esentutl diskshadow ftp ssh winrm wsmprovhost webclnt davsvc system.management.automation scrobj";
+        for (path, _, _, _, name) in &rows {
+            let file = path.file_name().unwrap().to_string_lossy().to_lowercase();
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mui")) && wanted.split(' ').any(|w| file.starts_with(w)) {
+                println!("NAME {} = {:?}", path.display(), name);
+            }
+        }
+    }
+}
