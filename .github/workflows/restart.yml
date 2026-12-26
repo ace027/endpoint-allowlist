@@ -30,9 +30,9 @@ jobs:
           Push-Location driver; cargo build --release --locked; Pop-Location; if ($LASTEXITCODE) { exit 1 }
           $env:RUSTFLAGS = '-C target-feature=+crt-static'
           cargo build --locked -p agent; if ($LASTEXITCODE) { exit 1 }
-          cargo build --locked -p e2e --bin sample; if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked -p e2e --bin sample --bin fenced; if ($LASTEXITCODE) { exit 1 }
           ./scripts/sign-test-driver.ps1 files
-          Copy-Item target/debug/allowlist-agent.exe, target/debug/sample.exe files
+          Copy-Item target/debug/allowlist-agent.exe, target/debug/sample.exe, target/debug/fenced.exe files
       - uses: actions/upload-artifact@v6
         with: { name: windows-files, path: files, retention-days: 1 }
 

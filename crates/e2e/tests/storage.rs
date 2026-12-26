@@ -173,6 +173,8 @@ async fn a_storage_rule_guards_network_shares() {
     may(&person, &["write", &one("a.txt")]);
     may(&backup, &["write", &one("a.txt")]);
     may(&person, &["as", USER, &password, "write", &one("a.txt")]);
+    // Windows itself does not offer this on a share, also without any rule.
+    attempt(&person, &["read-by-number", &one("a.txt")], 1);
     lab.learn_postgres().await;
     for name in ["person.exe", "backup.exe"] {
         lab.sees(name).await;
@@ -210,7 +212,6 @@ async fn a_storage_rule_guards_network_shares() {
     let id = save(&lab, &rule, Some(&id)).await;
     lab.settled("blocking").await;
     may(&person, &["read", &one("a.txt")]);
-    may(&person, &["read-by-number", &one("a.txt")]);
     may(&person, &["list", &one("")]);
     may(&person, &["write", &local]);
     may(&person, &["open", r"\\localhost\pipe\srvsvc"]);
@@ -243,7 +244,7 @@ async fn a_storage_rule_guards_network_shares() {
     lab.settled("blocking").await;
     may(&person, &["write", &two("a.txt")]);
     may_not(&person, &["read", &one("a.txt")]);
-    may_not(&person, &["read-by-number", &one("a.txt")]);
+    attempt(&person, &["read-by-number", &one("a.txt")], 1);
     may_not(&person, &["write", &one("a.txt")]);
     // The group is found by the person that a thread acts for.
     may(&person, &["as", USER, &password, "read", &one("a.txt")]);

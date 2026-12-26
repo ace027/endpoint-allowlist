@@ -161,11 +161,15 @@ impl Windows {
         );
         let mut letter = None;
         until(&format!("{name} has a letter"), BOOT, async || {
-            let shown = text(&self.run(&format!(
-                "powershell.exe -NoProfile -Command \"'<' + (Get-Volume -FileSystemLabel {name}).DriveLetter + '>'\""
-            )));
-            letter = shown.trim().strip_prefix('<').and_then(|rest| rest.chars().next());
-            letter = letter.filter(|letter| letter.is_ascii_alphabetic());
+            // Not PowerShell: the agent refuses commands that nobody approved.
+            let shown = text(&self.run("for %l in (D E F G H I J) do @vol %l:"));
+            letter = shown.lines().find_map(|line| {
+                let (letter, label) = line
+                    .trim()
+                    .strip_prefix("Volume in drive ")?
+                    .split_once(" is ")?;
+                (label == *name).then(|| letter.chars().next())?
+            });
             letter.is_some()
         })
         .await;
@@ -242,6 +246,10 @@ async fn usb_drives(windows: &Windows, lab: &Lab<'_>, folder: &Path) {
     windows.works(&format!(r"echo text> {e}:\old.txt"));
     windows.works(&format!(r"copy C:\lab\sample.exe {e}:\"));
     assert_eq!(windows.start(&format!(r"{e}:\sample.exe")), RAN);
+    let f = windows.plug_in(&disk).await;
+    windows.works(&format!(r"echo text> {f}:\old.txt"));
+    let by_number = format!(r"C:\lab\fenced.exe read-by-number {f}:\old.txt");
+    assert_eq!(windows.start(&by_number), "0");
     // A disk image on the stick, which Windows shows as one more drive.
     windows.works(&format!(
         r"(echo create vdisk file={e}:\image.vhd maximum=20& echo attach vdisk& echo create partition primary& echo format fs=ntfs quick label=LABIMAGE& echo assign letter=V) > C:\lab\image.txt & diskpart.exe /s C:\lab\image.txt"
@@ -276,8 +284,9 @@ async fn usb_drives(windows: &Windows, lab: &Lab<'_>, folder: &Path) {
     windows.run(&format!(r"del {e}:\old.txt"));
     windows.works(&read(e));
     windows.works(r"echo text> C:\lab\new.txt");
-    let f = windows.plug_in(&disk).await;
     windows.fails(&write(f));
+    windows.works(&read(f));
+    assert_eq!(windows.start(&by_number), "0");
 
     println!("Nothing on USB drives, except one");
     rule["refuse"] = json!("everything");
@@ -285,6 +294,8 @@ async fn usb_drives(windows: &Windows, lab: &Lab<'_>, folder: &Path) {
     let id = save(rule, Some(&id)).await;
     windows.fails(&read(e));
     windows.fails(&read('V'));
+    windows.fails(&read(f));
+    assert_eq!(windows.start(&by_number), "5");
     println!("  {}", windows.start(&format!(r"{e}:\sample.exe")));
     windows.works(r"type C:\lab\new.txt");
     windows.works(&format!(
@@ -370,6 +381,7 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
         files.join("allowlist-agent.exe"),
         files.join("allowlist.sys"),
         files.join("sample.exe"),
+        files.join("fenced.exe"),
         server.folder.path().join("ca.pem"),
     ]);
 
@@ -388,6 +400,8 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
     assert_eq!(windows.state("allowlist"), "RUNNING");
     assert_eq!(windows.start(r"C:\lab\sample.exe"), RAN);
     lab.sees("sample.exe").await;
+    windows.works(r"C:\lab\fenced.exe read C:\lab\sample.exe");
+    lab.sees("fenced.exe").await;
 
     println!("Blocking and tamper protection together");
     // What this test itself is about to use has to be seen first.
