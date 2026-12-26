@@ -10,8 +10,9 @@ use axum::{
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::Utc;
-use proto::{policy::Mode, sign::PublicKey, wire::*};
+use proto::{fence::Identity, policy::Mode, sign::PublicKey, wire::*};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, types::Json as Db};
 
 use crate::{
@@ -103,6 +104,7 @@ fn unknown_computer() -> Error {
 
 fn validate(request: &mut CheckinRequest) -> Result<()> {
     if request.events.len() > MAX_EVENTS
+        || request.fenced.len() > MAX_EVENTS
         || request.requests.len() > MAX_REQUESTS
         || request.open_requests.len() > MAX_OPEN_REQUESTS
     {
@@ -119,6 +121,25 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         }
         event.path = clean(&event.path, 1024);
         // The computer's clock may be wrong.
+        event.last_seen = event.last_seen.min(now);
+        event.first_seen = event.first_seen.min(event.last_seen);
+    }
+    for (index, event) in request.fenced.iter_mut().enumerate() {
+        if let Some(Identity {
+            file: Some(file), ..
+        }) = &event.started
+        {
+            file.validate()
+                .map_err(|error| bad(format!("fence event {index}: {error}")))?;
+        }
+        if !(1..=1_000_000).contains(&event.count) {
+            return Err(bad(format!("fence event {index}: count out of range")));
+        }
+        if let Some(started) = &mut event.started {
+            started.name = clean(&started.name, 255);
+        }
+        event.program = clean(&event.program, 1024);
+        event.target = clean(&event.target, 1024);
         event.last_seen = event.last_seen.min(now);
         event.first_seen = event.first_seen.min(event.last_seen);
     }
@@ -217,8 +238,10 @@ pub async fn checkin(
         ));
     };
     // If our last answer was lost, the agent sends the same batch again.
-    if !request.events.is_empty() && request.batch_seq > last_batch {
+    let empty = request.events.is_empty() && request.fenced.is_empty();
+    if !empty && request.batch_seq > last_batch {
         save_events(&mut tx, device, &group, &request.events).await?;
+        save_fenced(&mut tx, device, &group, &request.fenced).await?;
         sqlx::query("UPDATE devices SET batch_seq=$2 WHERE id=$1")
             .bind(device)
             .bind(request.batch_seq)
@@ -308,6 +331,59 @@ async fn save_events(
     .bind(&hashes)
     .bind(events.iter().map(|e| e.outcome.as_str()).collect::<Vec<_>>())
     .bind(&paths)
+    .bind(events.iter().map(|e| e.count).collect::<Vec<_>>())
+    .bind(events.iter().map(|e| e.first_seen).collect::<Vec<_>>())
+    .bind(events.iter().map(|e| e.last_seen).collect::<Vec<_>>())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Reports about a fence that this group does not have are dropped.
+async fn save_fenced(
+    db: &mut PgConnection,
+    device: &str,
+    group: &str,
+    events: &[FenceEvent],
+) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<Vec<u8>> = events
+        .iter()
+        .map(|e| {
+            let parts = (e.deed, e.outcome, &e.program, &e.target);
+            Ok(Sha256::digest(serde_json::to_vec(&parts)?).to_vec())
+        })
+        .collect::<Result<_>>()?;
+    let started = events
+        .iter()
+        .map(|e| e.started.as_ref().map(serde_json::to_value).transpose())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let texts = |pick: fn(&FenceEvent) -> &str| events.iter().map(pick).collect::<Vec<_>>();
+    sqlx::query(
+        "INSERT INTO fence_events
+           (fence_id, device_id, key, deed, outcome, program, target, started, count, first_seen, last_seen)
+         SELECT t.fence, $2, t.key, min(t.deed), min(t.outcome), min(t.program), min(t.target),
+           (array_agg(t.started))[1], sum(t.count)::bigint, min(t.first_seen), max(t.last_seen)
+         FROM unnest($3::text[], $4::bytea[], $5::text[], $6::text[], $7::text[], $8::text[],
+             $9::jsonb[], $10::bigint[], $11::timestamptz[], $12::timestamptz[])
+           AS t(fence, key, deed, outcome, program, target, started, count, first_seen, last_seen)
+         JOIN fences f ON f.id = t.fence AND f.group_id = $1
+         GROUP BY t.fence, t.key
+         ON CONFLICT (fence_id, device_id, key) DO UPDATE
+         SET count = fence_events.count + excluded.count,
+             last_seen = greatest(fence_events.last_seen, excluded.last_seen)",
+    )
+    .bind(group)
+    .bind(device)
+    .bind(texts(|e| &e.fence_id))
+    .bind(keys)
+    .bind(texts(|e| e.deed.as_str()))
+    .bind(texts(|e| e.outcome.as_str()))
+    .bind(texts(|e| &e.program))
+    .bind(texts(|e| &e.target))
+    .bind(started)
     .bind(events.iter().map(|e| e.count).collect::<Vec<_>>())
     .bind(events.iter().map(|e| e.first_seen).collect::<Vec<_>>())
     .bind(events.iter().map(|e| e.last_seen).collect::<Vec<_>>())

@@ -73,7 +73,9 @@ function ask(title, text, fields, confirm) {
       },
     },
     el("h1", {}, title), text && el("p", { className: "lead" }, text),
-    fields.map(([name, label, props = {}]) => el("label", {}, label, el("input", { name, required: true, ...props }))),
+    fields.map(([name, label, { options, ...props } = {}]) => el("label", {}, label,
+      options ? el("select", { name }, options.map(([value, text]) => el("option", { value, selected: value === props.value }, text)))
+        : el(props.rows ? "textarea" : "input", { name, required: true, ...props }))),
     el("div", { className: "actions" }, el("button", { className: "main" }, confirm), button("Cancel", () => dialog.close())));
     dialog.replaceChildren(form);
     dialog.onclose = () => resolve(answer);
@@ -128,9 +130,13 @@ async function requests() {
 const MODES = { learning: ["Learning", ""], audit: ["Audit", "warn"], enforce: ["Blocking", "bad"] };
 const modeTag = (mode) => MODES[mode] ? tag(...MODES[mode]) : "None yet";
 
-async function groups(id) {
+async function groups(id, fence) {
   const all = await api("groups");
   const group = all.find((g) => g.id === id);
+  if (group && fence) {
+    const found = (await api(`groups/${id}/fences`)).find((f) => f.id === fence);
+    if (found) return fencePage(group, found);
+  }
   if (group) return groupPage(group);
   return [
     el("div", { className: "bar" }, el("h1", {}, "Groups"), can("admin") && button("New group", async () => {
@@ -146,7 +152,7 @@ async function groups(id) {
 
 async function groupPage(group) {
   const base = `groups/${group.id}`;
-  const [unapproved, rules, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/versions`)]);
+  const [unapproved, rules, fences, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/versions`)]);
   const allow = (matches, note) => ({ action: "allow", note, ...matches });
   const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
   const setMode = (mode, text) => async () => {
@@ -195,11 +201,82 @@ async function groupPage(group) {
     table(["Rule", "Effect", "Added", ""], rules.map((r) => [describe(r.body), tag(r.body.action === "allow" ? "Allow" : "Deny", r.body.action === "allow" ? "good" : "bad"),
       [date(r.created_at), el("span", { className: "sub" }, `by ${r.created_by}`)],
       can("approver") && button("Remove", () => act(() => api(`rules/${r.id}/revoke`, {}), "Rule removed."))]), "No rules yet. Everything counts as unapproved."),
+    el("div", { className: "bar" }, el("h2", {}, "Fences"), can("approver") && button("New fence", () => editFence(base))),
+    table(["Fence", "Limits", "Effect", ""], fences.map((f) => [
+      [button(f.body.name, () => go("groups", `${group.id}/${f.id}`), "quiet"), el("span", { className: "sub" }, `${f.body.programs.map(programText).join(", ")}${f.body.children ? ", and what they start" : ""}`)],
+      Object.keys(LIMITS).filter((kind) => f.body[kind]).map((kind) => describeLimit(kind, f.body[kind])),
+      f.body.watch ? tag("Only watches", "warn") : group.mode === "enforce" ? tag("Refuses", "good") : tag("Watches until blocking is on", "warn"),
+      can("approver") && el("div", { className: "actions" }, button("Change", () => editFence(base, f)),
+        button("Remove", async () => {
+          if (await ask(`Remove the fence ${f.body.name}?`, "The programs inside it will be able to do anything that an approved program can.", [], "Remove")) act(() => api(`fences/${f.id}/revoke`, {}), "Fence removed.");
+        })),
+    ]), "No fences. Approved programs can do anything."),
     el("h2", {}, "Policy versions"),
     table(["Version", "Change", "Published", ""], versions.map((v, i) => [v.version, v.reason, [date(v.created_at), el("span", { className: "sub" }, `by ${v.created_by}`)],
       i > 0 && can("admin") && button("Go back to this", async () => {
         if (await ask(`Go back to version ${v.version}?`, "Its rules are published again as a new version. This never makes the group stricter.", [], "Go back")) act(() => api(`${base}/rollback`, { version: v.version }), "Rolled back.");
       })]), ""),
+  ];
+}
+
+// ---- fences ----
+
+const LIMITS = {
+  start: ["Programs it may start", "Recorded names such as cmd.exe, or SHA-256 hashes"],
+  read: ["Files it may read", "Such as C:\\Data or *.pdf"],
+  write: ["Files it may change", "Such as C:\\Users\\*\\Documents"],
+  registry: ["Registry keys it may change", "Such as HKCU\\Software\\Vendor"],
+  network: ["Addresses it may connect to", "Such as 10.0.0.0/8 or 10.1.2.3:443. Network shares count too"],
+};
+const DEEDS = { start: "Started", read: "Read", write: "Changed", registry: "Changed the registry key", network: "Connected to", control: "Asked for control over" };
+
+const lines = (text) => text.split("\n").map((line) => line.trim()).filter(Boolean);
+// A program with a signer has no short form, so it is shown as it is stored.
+const programText = (p) => Object.keys(p).length === 1 && (p.name || p.sha256) || JSON.stringify(p);
+const parseProgram = (line) => line.startsWith("{") ? JSON.parse(line)
+  : /^[0-9a-f]{64}$/i.test(line) ? { sha256: line.toLowerCase() } : { name: line };
+
+function describeLimit(kind, limit) {
+  const [how, items] = Object.entries(limit)[0];
+  const text = items.map((item) => kind === "start" ? programText(item) : item).join(", ");
+  return el("span", { className: "sub" }, `${LIMITS[kind][0]}: ${how === "only" ? (text ? `only ${text}` : "none") : `all but ${text}`}`);
+}
+
+async function editFence(base, old) {
+  const body = old?.body ?? { name: "", programs: [], watch: true, children: true };
+  const box = (name, text) => [name, text, { type: "checkbox", required: false, checked: body[name] }];
+  const answer = await ask(old ? "Change the fence" : "New fence",
+    "A fence limits what approved programs may do. Let it only watch at first, and see what it would refuse. One item per line; a star stands for anything.",
+    [["name", "Name", { maxLength: 100, value: body.name }],
+      ["programs", "Programs inside the fence, by recorded name (such as WINWORD.EXE) or SHA-256", { rows: 2, value: body.programs.map(programText).join("\n") }],
+      ...Object.entries(LIMITS).flatMap(([kind, [title, hint]]) => {
+        const [how, items] = Object.entries(body[kind] ?? { none: [] })[0];
+        return [[`${kind}-how`, title, { value: how, options: [["none", "No limit"], ["only", "Only these"], ["except", "All but these"]] }],
+          [kind, hint, { rows: 2, required: false, value: items.map((item) => kind === "start" ? programText(item) : item).join("\n") }]];
+      }),
+      box("children", "Also hold everything these programs start"),
+      box("watch", "Only watch, refuse nothing")], old ? "Save changes" : "Add fence");
+  if (!answer) return;
+  act(async () => {
+    const fence = { name: answer.name, programs: lines(answer.programs).map(parseProgram), children: answer.children === "on", watch: answer.watch === "on" };
+    for (const kind of Object.keys(LIMITS)) {
+      const how = answer[`${kind}-how`];
+      if (how !== "none") fence[kind] = { [how]: lines(answer[kind]).map((line) => kind === "start" ? parseProgram(line) : line) };
+    }
+    await api(`${base}/fences`, { fence, replaces: old?.id });
+  }, "Fence saved. Computers get it at their next check-in.");
+}
+
+async function fencePage(group, fence) {
+  const events = await api(`fences/${fence.id}/events`);
+  return [
+    button(group.name, () => go("groups", group.id), "quiet"),
+    el("h1", {}, fence.body.name),
+    el("p", { className: "lead" }, "What programs inside this fence did that it does not allow. Things that a later change allows are left out."),
+    table(["What", "By", "Result", "Computers", "Times", "Last"], events.map((e) => [
+      [`${DEEDS[e.deed] ?? e.deed} `, el("span", { className: "path" }, e.target), e.started?.name && el("span", { className: "sub" }, `Recorded name ${e.started.name}`)],
+      el("span", { className: "path" }, e.program), e.blocked ? tag("Refused", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen)]),
+    "Nothing so far."),
   ];
 }
 
@@ -261,7 +338,7 @@ function go(page, id) {
 let drawing = 0;
 async function show() {
   if (!me) return signIn();
-  const [name, id] = place();
+  const [name, id, part] = place();
   const page = pages[name] ? name : "requests";
   byId("top").hidden = false;
   byId("who").textContent = `${me.name} (${me.role})`;
@@ -269,7 +346,7 @@ async function show() {
     el("button", { type: "button", onclick: () => go(key), ...(key === page && { "aria-current": "page" }) }, title)));
   const turn = ++drawing;
   try {
-    const nodes = await pages[page].draw(id);
+    const nodes = await pages[page].draw(id, part);
     if (turn === drawing) byId("main").replaceChildren(...nodes.filter(Boolean));
   } catch (error) {
     notify(error.message, "bad");

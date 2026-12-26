@@ -22,6 +22,18 @@ CREATE TABLE IF NOT EXISTS rules (
 );
 CREATE INDEX IF NOT EXISTS rules_active ON rules (group_id) WHERE revoked_at IS NULL;
 
+-- Limits on what approved programs may do. A changed fence is a new row, so that
+-- an older policy version can bring the old one back.
+CREATE TABLE IF NOT EXISTS fences (
+  id         text PRIMARY KEY,
+  group_id   text NOT NULL REFERENCES groups(id),
+  body       jsonb NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS fences_active ON fences (group_id) WHERE revoked_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS policies (
   group_id   text NOT NULL REFERENCES groups(id),
   version    bigint NOT NULL,
@@ -88,6 +100,26 @@ CREATE TABLE IF NOT EXISTS observations (
   last_seen  timestamptz NOT NULL,
   PRIMARY KEY (group_id, file_id, device_id, outcome)
 );
+
+-- What fences refused or would have refused. Rows go after 30 days without a
+-- repeat, because programs keep touching new files.
+CREATE TABLE IF NOT EXISTS fence_events (
+  fence_id   text NOT NULL REFERENCES fences(id),
+  device_id  text NOT NULL REFERENCES devices(id),
+  -- A hash of the next four, which can be too long for an index.
+  key        bytea NOT NULL,
+  deed       text NOT NULL,
+  outcome    text NOT NULL,
+  program    text NOT NULL,
+  target     text NOT NULL,
+  -- For a program that was started, what fences go by.
+  started    jsonb,
+  count      bigint NOT NULL,
+  first_seen timestamptz NOT NULL,
+  last_seen  timestamptz NOT NULL,
+  PRIMARY KEY (fence_id, device_id, key)
+);
+CREATE INDEX IF NOT EXISTS fence_events_age ON fence_events (last_seen);
 
 CREATE TABLE IF NOT EXISTS access_requests (
   device_id  text NOT NULL REFERENCES devices(id),

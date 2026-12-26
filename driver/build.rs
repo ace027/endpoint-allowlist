@@ -1,6 +1,7 @@
-//! Generates Rust bindings for the file system filter manager.
+//! Generates Rust bindings for the file system filter manager and the network
+//! filter.
 //!
-//! Microsoft's `wdk-sys` crate does not cover `fltKernel.h`, so the bindings
+//! Microsoft's `wdk-sys` crate covers neither, so the bindings
 //! are generated here from the headers of the installed Windows Driver Kit.
 
 use std::{env, path::PathBuf};
@@ -13,17 +14,22 @@ const FUNCTIONS: &[&str] = &[
     "CmRegisterCallbackEx",
     "CmUnRegisterCallback",
     "ExAllocatePool2",
+    "ExAcquireSpinLock(Exclusive|Shared)",
     "ExFreePoolWithTag",
     "ExGetPreviousMode",
+    "ExReleaseSpinLock(Exclusive|Shared)",
     "FltAllocateContext",
+    "FltAllocateGenericWorkItem",
     "FltBuildDefaultSecurityDescriptor",
     "FltCancelFileOpen",
     "FltCloseClientPort",
     "FltCloseCommunicationPort",
     "FltCreateCommunicationPort",
+    "FltFreeGenericWorkItem",
     "FltFreeSecurityDescriptor",
     "FltGetDestinationFileNameInformation",
     "FltGetFileNameInformation",
+    "FltGetFileNameInformationUnsafe",
     "FltGetStreamContext",
     "FltGetVolumeFromFileObject",
     "FltGetVolumeInstanceFromName",
@@ -31,6 +37,7 @@ const FUNCTIONS: &[&str] = &[
     "FltIsDirectory",
     "FltObjectDereference",
     "FltQueryInformationFile",
+    "FltQueueGenericWorkItem",
     "FltRegisterFilter",
     "FltReleaseContext",
     "FltReleaseFileNameInformation",
@@ -38,12 +45,21 @@ const FUNCTIONS: &[&str] = &[
     "FltSetStreamContext",
     "FltStartFiltering",
     "FltUnregisterFilter",
-    "KeBugCheckEx",
+    "FwpmCalloutAdd0",
+    "FwpmEngine(Close|Open)0",
+    "FwpmFilterAdd0",
+    "FwpmSubLayerAdd0",
+    "FwpsCalloutRegister1",
+    "FwpsCalloutUnregisterById0",
+    "IoCreateDevice",
+    "IoDeleteDevice",
     "IoGetCurrentProcess",
+    "KeBugCheckEx",
     "MmDoesFileHaveUserWritableReferences",
     "ObRegisterCallbacks",
     "ObUnRegisterCallbacks",
     "PsGetCurrentProcessId",
+    "PsGetProcessCreateTimeQuadPart",
     "PsGetProcessId",
     "PsGetThreadProcessId",
     "PsSetCreateProcessNotifyRoutineEx",
@@ -57,6 +73,10 @@ const CONSTANTS: &[&str] = &[
     "FLT_PORT_ALL_ACCESS",
     "FLT_REGISTRATION_VERSION",
     "FLT_STREAM_CONTEXT",
+    "FWPM_SESSION_FLAG_DYNAMIC",
+    "FWPS_METADATA_FIELD_PROCESS_ID",
+    "FWPS_RIGHT_ACTION_WRITE",
+    "FWP_ACTION_(BLOCK|CALLOUT_UNKNOWN)",
     "IRP_PAGING_IO",
     "OBJ_(CASE_INSENSITIVE|KERNEL_HANDLE)",
     "PsProcessType",
@@ -71,6 +91,8 @@ const TYPES: &[&str] = &[
     "FLT_REGISTRATION",
     "FLT_RELATED_OBJECTS",
     "FLT_VOLUME_PROPERTIES",
+    "FWPS_BUILTIN_LAYERS",
+    "FWPS_FIELDS_ALE_AUTH_(CONNECT|RECV_ACCEPT)_V[46]",
     "OBJECT_ATTRIBUTES",
     "OB_CALLBACK_REGISTRATION",
     "OB_OPERATION_REGISTRATION",
@@ -86,11 +108,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.configure_binary_build()?;
     println!("cargo::rustc-link-lib=ntoskrnl");
     println!("cargo::rustc-link-lib=fltMgr");
+    println!("cargo::rustc-link-lib=fwpkclnt");
     // Windows lets only drivers built this way watch process handles.
     println!("cargo::rustc-link-arg=/INTEGRITYCHECK");
 
-    let mut builder = bindgen::Builder::wdk_default(&config)?
-        .header_contents("filter.h", "#include <ntifs.h>\n#include <fltKernel.h>\n");
+    let mut builder = bindgen::Builder::wdk_default(&config)?.header_contents(
+        "filter.h",
+        "#include <ntifs.h>\n#include <fltKernel.h>\n\
+             #define NDIS_SUPPORT_NDIS6 1\n\
+             #include <ndis.h>\n#include <fwpsk.h>\n#include <fwpmk.h>\n",
+    );
     for name in FUNCTIONS {
         builder = builder.allowlist_function(name);
     }

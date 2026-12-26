@@ -10,6 +10,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use proto::{
+    fence::{Deed, Fence, Identity},
     policy::{File, Mode, Rule, Signer},
     sign::Purpose,
 };
@@ -105,6 +106,9 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/me", get(me))
         .route("/groups", get(list_groups).post(create_group))
         .route("/groups/{id}/rules", get(list_rules).post(add_rules))
+        .route("/groups/{id}/fences", get(list_fences).post(save_fence))
+        .route("/fences/{id}/events", get(list_fence_events))
+        .route("/fences/{id}/revoke", post(revoke_fence))
         .route("/groups/{id}/versions", get(list_versions))
         .route("/groups/{id}/unapproved", get(list_unapproved))
         .route("/groups/{id}/mode", post(set_mode))
@@ -219,6 +223,7 @@ async fn list_groups(State(app): Shared, _: Actor) -> Result<Json<Value>> {
         app,
         "SELECT g.id, g.name, g.lab, g.mode, g.protect, g.current_version,
            (SELECT count(*) FROM rules r WHERE r.group_id = g.id AND r.revoked_at IS NULL) AS rules,
+           (SELECT count(*) FROM fences f WHERE f.group_id = g.id AND f.revoked_at IS NULL) AS fences,
            count(d.id) AS devices,
            count(d.id) FILTER (WHERE d.applied_version = g.current_version) AS up_to_date,
            count(d.id) FILTER (WHERE d.last_seen IS NULL OR d.last_seen < now() - interval '1 day') AS silent
@@ -238,6 +243,66 @@ async fn list_rules(
          WHERE group_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC, id LIMIT 500",
         group
     )
+}
+
+async fn list_fences(
+    State(app): Shared,
+    _: Actor,
+    Path(group): Path<String>,
+) -> Result<Json<Value>> {
+    list!(
+        app,
+        "SELECT id, body, created_by, created_at FROM fences
+         WHERE group_id = $1 AND revoked_at IS NULL ORDER BY body->>'name', id",
+        group
+    )
+}
+
+#[derive(Serialize, FromRow)]
+struct Refused {
+    deed: String,
+    program: String,
+    target: String,
+    started: Option<Db<Identity>>,
+    /// Whether any computer really refused it.
+    blocked: bool,
+    devices: i64,
+    count: i64,
+    last_seen: DateTime<Utc>,
+}
+
+/// What a fence refused, or would have, as far as it still would.
+async fn list_fence_events(
+    State(app): Shared,
+    _: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Refused>>> {
+    let row: Option<(Db<Fence>,)> = sqlx::query_as("SELECT body FROM fences WHERE id=$1")
+        .bind(&id)
+        .fetch_optional(&app.store.db)
+        .await?;
+    let (fence,) = row.ok_or_else(|| missing("no such fence"))?;
+    let mut refused: Vec<Refused> = sqlx::query_as(
+        "SELECT deed, program, target, (array_agg(started))[1] AS started,
+           bool_or(outcome = 'blocked') AS blocked, count(DISTINCT device_id) AS devices,
+           sum(count)::bigint AS count, max(last_seen) AS last_seen
+         FROM fence_events WHERE fence_id = $1
+         GROUP BY deed, program, target
+         ORDER BY devices DESC, count DESC, target LIMIT 2000",
+    )
+    .bind(&id)
+    .fetch_all(&app.store.db)
+    .await?;
+    refused.retain(|row| {
+        serde_json::from_value::<Deed>(row.deed.clone().into()).is_ok_and(|deed| {
+            !fence.permits(
+                deed,
+                &row.target,
+                row.started.as_ref().map(|started| &started.0),
+            )
+        })
+    });
+    Ok(Json(refused))
 }
 
 async fn list_versions(
@@ -487,6 +552,38 @@ async fn revoke_rule(
 ) -> Result<Json<Value>> {
     app.store
         .revoke_rule(actor.needs(Role::Approver)?, &rule)
+        .await?;
+    Ok(done())
+}
+
+#[derive(Deserialize)]
+struct NewFence {
+    fence: Fence,
+    /// The fence that this one takes the place of.
+    replaces: Option<String>,
+}
+
+async fn save_fence(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+    Json(input): Json<NewFence>,
+) -> Result<Json<Value>> {
+    let actor = actor.needs(Role::Approver)?;
+    let id = app
+        .store
+        .save_fence(actor, &group, input.fence, input.replaces.as_deref())
+        .await?;
+    Ok(Json(json!({"id": id})))
+}
+
+async fn revoke_fence(
+    State(app): Shared,
+    actor: Actor,
+    Path(fence): Path<String>,
+) -> Result<Json<Value>> {
+    app.store
+        .revoke_fence(actor.needs(Role::Approver)?, &fence)
         .await?;
     Ok(done())
 }

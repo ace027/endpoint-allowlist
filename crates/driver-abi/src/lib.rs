@@ -7,11 +7,11 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
-/// The port on which the agent changes the driver's mode. A command is carried
+/// The port on which the agent sends a [`Command`]. A command is carried
 /// by the act of connecting, because the filter manager copies the connection
 /// context into kernel memory first. The usual message path hands the driver a
 /// raw user-mode pointer, which needs structured exception handling to read
@@ -60,9 +60,26 @@ pub const ASK_SCRIPT: u32 = 2;
 /// A program is starting. The path is the program's, and its command line
 /// follows the request in a [`StartRequest`].
 pub const ASK_START: u32 = 3;
-/// Which script host is this process? Only asked about a process that started
-/// while no agent was connected.
-pub const ASK_HOST: u32 = 4;
+/// What is this process? Only asked about one that started while no agent was
+/// connected.
+pub const ASK_PROCESS: u32 = 4;
+/// A program inside a fence opens, renames or links a file. `section` holds the
+/// `OPEN_*` flags.
+pub const ASK_OPEN: u32 = 5;
+/// A program inside a fence changes the registry key that `path` names.
+pub const ASK_KEY: u32 = 6;
+/// A program inside a fence made a connection that its fences do not allow. The
+/// driver has already decided and waits for no reply. The address is in the
+/// first 16 bytes of `path`, and `section` holds the port.
+pub const REPORT_CONNECT: u32 = 7;
+/// A program inside a fence asked for control over the process `other`, which is
+/// outside. No reply either.
+pub const REPORT_CONTROL: u32 = 8;
+
+pub const OPEN_READ: u32 = 1;
+pub const OPEN_WRITE: u32 = 2;
+/// The file is on a network share.
+pub const OPEN_SHARE: u32 = 4;
 
 /// Programs that run scripts, which are bits so that a script type can name
 /// several of them.
@@ -132,6 +149,12 @@ pub struct VerdictRequest {
     /// The file's 64-bit index on its volume. The agent opens the file by path
     /// and must confirm it reached the same file.
     pub file_index: u64,
+    /// For [`ASK_START`], the process that really started the program. For
+    /// [`REPORT_CONTROL`], the process it is about.
+    pub other: u64,
+    /// For [`ASK_START`], the process that counts as the parent. The starter can
+    /// name any process it has control over.
+    pub parent: u64,
     pub path_units: u32,
     /// The page protection and section flags Windows was asked for, combined.
     /// For the log only.
@@ -156,30 +179,91 @@ pub struct VerdictReply {
     pub version: u32,
     pub verdict: u32,
     /// The `HOST_*` value of the program, or zero for any other program. Only
-    /// used for [`ASK_START`] and [`ASK_HOST`].
+    /// used for [`ASK_START`] and [`ASK_PROCESS`], like the next one.
     pub host: u32,
     /// Always zero. It fills the reply up to a multiple of eight bytes, because
     /// the agent sends it behind a header with that alignment, and the filter
     /// manager refuses a reply of any other length.
     pub reserved: u32,
+    /// The fences around the process, one bit for each.
+    pub fences: u64,
 }
 
-/// Passed as the connection context on both ports. On the verdict port only
-/// `version` counts, and the driver starts in [`MODE_MONITOR`].
+/// Fences are numbered from 0 up to this.
+pub const MAX_FENCES: usize = 64;
+/// The most [`Range`]s that a command can bring.
+pub const MAX_RANGES: usize = 1000;
+/// The most [`Process`] entries that a command can bring.
+pub const MAX_PROCESSES: usize = 1000;
+
+/// Sets the mode, the protection and the limits, and voids cached verdicts.
+pub const COMMAND_SETTINGS: u32 = 1;
+/// Replaces the limits on network connections. [`Range`]s follow. It fails while
+/// Windows' own network filter is not running yet.
+pub const COMMAND_NETWORK: u32 = 2;
+/// Says what the running processes are. [`Process`] entries follow.
+pub const COMMAND_PROCESSES: u32 = 3;
+
+/// The connection context on both ports. On the verdict port only `version`
+/// counts, and the driver starts in [`MODE_MONITOR`].
+///
+/// The fields with 64 bits have one for each fence.
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Hello {
+#[derive(Clone, Copy, Default)]
+pub struct Command {
     pub version: u32,
+    /// One of the `COMMAND_*` values.
+    pub kind: u32,
     pub mode: u32,
     /// 1 to stop administrators from switching the protection off, or 0.
     pub protect: u32,
+    /// Fences that refuse. The others only watch.
+    pub held: u64,
+    /// Fences that limit which files may be read.
+    pub reads: u64,
+    pub writes: u64,
+    pub registry: u64,
+    /// Fences that limit the network, which includes files on shares.
+    pub network: u64,
+    /// Fences for which the ranges say what is refused. For the others they say
+    /// what is allowed.
+    pub network_except: u64,
+    /// How many entries follow.
+    pub count: u32,
+    pub reserved: u32,
 }
 
-const _: () = assert!(size_of::<VerdictRequest>() == 40 + MAX_PATH_UNITS * 2);
+/// Addresses that a fence is about. Each is one number in two halves, the high
+/// one first, and an IPv4 address takes its mapped IPv6 form.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Range {
+    pub first: [u64; 2],
+    pub last: [u64; 2],
+    pub fence: u32,
+    pub first_port: u16,
+    pub last_port: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Process {
+    pub process_id: u64,
+    pub fences: u64,
+    pub host: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(size_of::<VerdictRequest>() == 56 + MAX_PATH_UNITS * 2);
 const _: () =
     assert!(size_of::<StartRequest>() == size_of::<VerdictRequest>() + MAX_COMMAND_UNITS * 2);
-const _: () = assert!(size_of::<VerdictReply>() == 16);
-const _: () = assert!(size_of::<Hello>() == 12);
+const _: () = assert!(size_of::<VerdictReply>() == 24);
+const _: () = assert!(size_of::<Command>() == 72);
+const _: () = assert!(size_of::<Range>() == 40);
+const _: () = assert!(size_of::<Process>() == 24);
+// Windows gives the length of a connection context 16 bits.
+const _: () = assert!(size_of::<Command>() + MAX_RANGES * size_of::<Range>() < 60_000);
+const _: () = assert!(size_of::<Command>() + MAX_PROCESSES * size_of::<Process>() < 60_000);
 
 #[cfg(test)]
 mod tests {

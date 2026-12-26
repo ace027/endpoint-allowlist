@@ -8,7 +8,7 @@ computer, by design, and it is not ready to be installed on one.**
 
 | Part | Folder | What it does |
 | --- | --- | --- |
-| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs. |
+| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences. |
 | Agent | `crates/agent` | Answers the driver from the signed policy, reports what ran, carries access requests. |
 | Server | `crates/server` | Stores rules, signs policies, takes check-ins, serves the admin screen. Needs PostgreSQL. |
 | Shared | `crates/proto`, `crates/driver-abi` | Policy rules, signatures, and the messages between the parts. |
@@ -56,6 +56,42 @@ by the name inside the program.
 and approved programs that can run other code, such as `msbuild`, `regsvr32`,
 `rundll32` and `installutil`. Leave those without an allow rule, or add a deny
 rule. An approved script can also fetch and run other code.
+
+## Fences
+
+An approved program can still do harm, for example when Word opens a bad document.
+A fence limits what chosen programs, and everything that they start, may do:
+
+| Limit | Items |
+| --- | --- |
+| Programs it may start | recorded names such as `cmd.exe`, or hashes |
+| Files it may read, files it may change | paths such as `C:\Users\*\Documents` or `*.pdf` |
+| Registry keys it may change | keys such as `HKCU\Software\Vendor` |
+| Addresses it may connect to or accept from | `10.0.0.0/8`, `10.1.2.3:443`; also for network shares |
+
+Each limit is "only these" or "all but these". A star stands for anything, and a
+folder covers everything below it. A program inside a fence also cannot take
+control of a program outside it, unless it started that one itself.
+
+A new fence only watches, and its page lists what it would have refused. A fence
+refuses things only when watching is off and its group is in enforce mode.
+A limit on what may be read must also allow Windows' own folders, and the
+programs that it should be able to start.
+
+**What a fence does not stop:**
+
+- Asking a Windows service, such as Task Scheduler, WMI, BITS or name lookup, to
+  do something for the program. A proxy on the same computer works the same way.
+- Files, connections and handles that were already open when the fence began, and
+  hard links that existed before.
+- Creating a registry key without a value in it.
+- Administrators who read or write the raw disk.
+- Network use before Windows' own filtering service has started.
+- After the agent restarts, programs whose starter has already ended may no
+  longer count as started by it.
+
+A computer reports at most 5,000 of these events an hour, and the server keeps
+them for 30 days.
 
 ## Try it without a driver
 

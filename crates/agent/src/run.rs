@@ -33,6 +33,8 @@ pub struct Shared {
     driver: Mutex<Driver>,
     #[cfg(windows)]
     pub known: crate::windows::known::Known,
+    #[cfg(windows)]
+    pub fences: crate::windows::fences::Table,
     /// When an unlock code runs out. Kept in memory only, so a restart always
     /// ends it.
     unlocked: Mutex<Option<Instant>>,
@@ -222,6 +224,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
         driver: Mutex::default(),
         #[cfg(windows)]
         known: crate::windows::known::Known::load(dir),
+        #[cfg(windows)]
+        fences: Default::default(),
         unlocked: Mutex::default(),
     });
     let watcher = shared.clone();

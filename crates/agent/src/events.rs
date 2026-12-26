@@ -5,14 +5,16 @@ use std::{
     fs,
     io::ErrorKind,
     path::Path,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
 use chrono::Utc;
 use proto::{
+    fence::Deed,
     policy::File,
     random_hex,
-    wire::{Event, MAX_BODY, MAX_EVENTS, Outcome},
+    wire::{Event, FenceEvent, MAX_BODY, MAX_EVENTS, Outcome},
 };
 use serde::{Deserialize, Serialize};
 
@@ -22,12 +24,25 @@ use crate::state::{Agent, read_json, write_json};
 const MAX_PENDING: usize = 20_000;
 const MAX_SPOOL_FILES: usize = 2_000;
 const EVENTS_PER_FILE: usize = 100;
+/// How many events from fences one computer may save in an hour. A program can
+/// touch any number of new files.
+const FENCED_PER_HOUR: usize = 5_000;
 
 /// Events with the same file and outcome become one, with a count.
 #[derive(Default)]
 pub struct Pending {
     events: HashMap<(String, Outcome), Event>,
+    fenced: HashMap<(String, Deed, Outcome, String, String), FenceEvent>,
+    /// The start of the current hour and how many events it has had.
+    hour: Option<(Instant, usize)>,
     pub dropped: u64,
+}
+
+/// What one spool file holds.
+#[derive(Default, Serialize, Deserialize)]
+struct Spooled {
+    events: Vec<Event>,
+    fenced: Vec<FenceEvent>,
 }
 
 impl Pending {
@@ -60,12 +75,52 @@ impl Pending {
         });
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
+    pub fn add_fenced(&mut self, event: FenceEvent) {
+        let key = (
+            event.fence_id.clone(),
+            event.deed,
+            event.outcome,
+            event.program.clone(),
+            event.target.clone(),
+        );
+        match self.fenced.entry(key) {
+            Entry::Occupied(mut known) => {
+                let known = known.get_mut();
+                known.count = (known.count + event.count).min(1_000_000);
+                known.first_seen = known.first_seen.min(event.first_seen);
+                known.last_seen = known.last_seen.max(event.last_seen);
+            }
+            Entry::Vacant(slot) => drop(slot.insert(event)),
+        }
     }
 
-    fn drain(&mut self) -> Vec<Event> {
-        self.events.drain().map(|(_, event)| event).collect()
+    /// Adds an event from a fence unless this hour has had too many.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    pub fn see_fenced(&mut self, event: FenceEvent) {
+        let hour = self.hour.get_or_insert((Instant::now(), 0));
+        if hour.0.elapsed() > Duration::from_secs(3600) {
+            *hour = (Instant::now(), 0);
+        }
+        if hour.1 >= FENCED_PER_HOUR {
+            self.dropped += 1;
+            return;
+        }
+        let before = self.fenced.len();
+        self.add_fenced(event);
+        if let Some(hour) = &mut self.hour {
+            hour.1 += self.fenced.len() - before;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.fenced.is_empty()
+    }
+
+    fn drain(&mut self) -> (Vec<Event>, Vec<FenceEvent>) {
+        (
+            self.events.drain().map(|(_, event)| event).collect(),
+            self.fenced.drain().map(|(_, event)| event).collect(),
+        )
     }
 }
 
@@ -80,13 +135,22 @@ pub fn spool(dir: &Path, pending: &mut Pending) -> Result<()> {
     if fs::read_dir(&folder)?.count() >= MAX_SPOOL_FILES {
         bail!("too many unsent events; waiting for the server");
     }
-    for chunk in pending.drain().chunks(EVENTS_PER_FILE) {
+    let (events, fenced) = pending.drain();
+    let events = events.chunks(EVENTS_PER_FILE).map(|chunk| Spooled {
+        events: chunk.to_vec(),
+        ..Spooled::default()
+    });
+    let fenced = fenced.chunks(EVENTS_PER_FILE).map(|chunk| Spooled {
+        fenced: chunk.to_vec(),
+        ..Spooled::default()
+    });
+    for part in events.chain(fenced) {
         let name = format!(
             "{:020}-{}.json",
             Utc::now().timestamp_micros(),
             random_hex(4)
         );
-        write_json(&folder.join(name), &chunk)?;
+        write_json(&folder.join(name), &part)?;
     }
     Ok(())
 }
@@ -97,6 +161,7 @@ pub fn spool(dir: &Path, pending: &mut Pending) -> Result<()> {
 pub struct Batch {
     pub seq: i64,
     pub events: Vec<Event>,
+    pub fenced: Vec<FenceEvent>,
     /// The spool files these events came from.
     sources: Vec<String>,
     /// More events are waiting for the next check-in.
@@ -153,20 +218,24 @@ impl Batch {
         for name in names {
             let path = folder.join(&name);
             size += fs::metadata(&path)?.len() as usize;
-            if merged.events.len() + EVENTS_PER_FILE > MAX_EVENTS || size > MAX_BODY / 2 {
+            let most = merged.events.len().max(merged.fenced.len());
+            if most + EVENTS_PER_FILE > MAX_EVENTS || size > MAX_BODY / 2 {
                 batch.more = true;
                 break;
             }
             // A file that cannot be read is dropped with the rest.
-            if let Ok(Some(events)) = read_json::<Vec<Event>>(&path) {
-                events
+            if let Ok(Some(part)) = read_json::<Spooled>(&path) {
+                part.events
                     .into_iter()
                     .filter(|event| event.file.validate().is_ok())
                     .for_each(|event| merged.add(event));
+                part.fenced
+                    .into_iter()
+                    .for_each(|event| merged.add_fenced(event));
             }
             batch.sources.push(name);
         }
-        batch.events = merged.drain();
+        (batch.events, batch.fenced) = merged.drain();
         Ok(batch)
     }
 
