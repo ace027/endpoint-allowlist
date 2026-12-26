@@ -26,7 +26,7 @@ use driver_abi::{
     OPEN_READ, OPEN_SHARE, OPEN_WRITE, Process as Entry, Range,
 };
 use proto::{
-    fence::{self, Deed, Fence, Identity, MAX_FENCES},
+    fence::{Deed, Fence, Identity, MAX_FENCES},
     policy::{File, Mode},
     wire::{FenceEvent, Outcome},
 };
@@ -46,8 +46,8 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    driver::{Driver, Question, file_index, global},
-    storage,
+    driver::{About, Driver, Question, file_index, global},
+    network, storage,
 };
 use crate::{
     commands,
@@ -166,8 +166,22 @@ impl Process {
         numbered.filter(|(_, fence)| around(fence)).collect()
     }
 
-    pub fn bits(&self, judge: &Judge) -> u64 {
+    fn bits(&self, judge: &Judge) -> u64 {
         mask(self.fences(judge).into_iter())
+    }
+
+    /// What the driver keeps about it.
+    pub fn about(&self, judge: &Judge) -> About {
+        let own = OnceCell::new();
+        About {
+            host: self.host(),
+            fences: self.bits(judge),
+            exempt: network::exempt(network::rules(judge), |program| {
+                program.matches(&self.images[0].name, || {
+                    own.get_or_init(|| self.images[0].known()).as_deref()
+                })
+            }),
+        }
     }
 }
 
@@ -197,12 +211,14 @@ fn is_held(judge: &Judge, fence: &Fence) -> bool {
     judge.mode == Mode::Enforce && !fence.watch
 }
 
-/// Whether fences go by more than names, which means reading each program.
+/// Whether fences or network rules go by more than names, which means reading each
+/// program.
 fn needs_files(judge: &Judge) -> bool {
-    fences(judge)
+    let fenced = fences(judge)
         .iter()
         .flat_map(|fence| &fence.programs)
-        .any(|program| program.sha256.is_some() || program.signer.is_some())
+        .any(|program| program.sha256.is_some() || program.signer.is_some());
+    fenced || network::needs_files(network::rules(judge))
 }
 
 /// What the driver has to know about the fences.
@@ -306,11 +322,15 @@ impl Table {
         let processes = lock(&self.processes);
         let entries: Vec<Entry> = processes
             .iter()
-            .map(|(id, process)| Entry {
-                process_id: *id,
-                fences: process.bits(judge),
-                host: process.host(),
-                reserved: 0,
+            .map(|(id, process)| {
+                let about = process.about(judge);
+                Entry {
+                    process_id: *id,
+                    fences: about.fences,
+                    exempt: about.exempt,
+                    host: about.host,
+                    reserved: 0,
+                }
             })
             .collect();
         entries
@@ -495,12 +515,7 @@ impl Table {
     /// The driver has already refused this, if it was to be refused.
     pub fn connected(&self, shared: &Shared, judge: &Judge, question: &Question) {
         let request = &question.request;
-        let mut bytes = [0; 16];
-        for (pair, unit) in bytes.as_chunks_mut().0.iter_mut().zip(request.path) {
-            *pair = unit.to_ne_bytes();
-        }
-        let address = fence::address(u128::from_ne_bytes(bytes));
-        let port = request.section as u16;
+        let (address, port) = question.address();
         let Some(process) = self.get(request.process_id) else {
             return;
         };

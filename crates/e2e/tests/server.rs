@@ -4,9 +4,10 @@ use chrono::Utc;
 use e2e::Server;
 use proto::{
     fence::{Deed, Identity},
+    network::Direction,
     policy::{File, Signer},
     storage::Access,
-    wire::{CheckinRequest, Drive, Event, FenceEvent, Outcome, StorageEvent},
+    wire::{CheckinRequest, Drive, Event, FenceEvent, NetworkEvent, Outcome, StorageEvent},
 };
 use reqwest::StatusCode;
 use serde_json::json;
@@ -444,5 +445,89 @@ async fn storage_rules_change_and_forget_what_they_now_allow() {
     assert_eq!(rules.as_array().unwrap().len(), 1);
     assert_eq!(rules[0]["id"], id);
     admin.post(&format!("storage/{id}/revoke"), json!({})).await;
+    assert_eq!(admin.get(&path).await, json!([]));
+}
+
+#[tokio::test]
+async fn network_rules_change_and_forget_what_they_now_allow() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Office", false).await;
+    let computer = server
+        .raw_computer(&admin.token(&group, 1).await, false)
+        .await;
+    let path = format!("groups/{group}/network");
+    let mut rule = json!({"name": "Closed", "direction": "in", "targets": ["*:3389", "*:445"]});
+    for (field, bad) in [
+        ("direction", json!("up")),
+        ("targets", json!(["server.example.com"])),
+        ("except", json!([{}])),
+        // More than the driver has room for.
+        ("targets", json!(vec!["10.0.0.1"; 1001])),
+        (
+            "except",
+            json!(vec![json!({"program": {"name": "a.exe"}}); 65]),
+        ),
+    ] {
+        let mut broken = rule.clone();
+        broken[field] = bad;
+        let (status, _) = admin.try_post(&path, json!({ "rule": broken })).await;
+        assert!(status.is_client_error(), "{field}: {status}");
+    }
+    let id = admin.post(&path, json!({ "rule": rule })).await["id"].clone();
+    let id = id.as_str().unwrap();
+
+    let seen = |address: &str, port: u16| NetworkEvent {
+        rule_id: id.into(),
+        direction: Direction::In,
+        outcome: Outcome::WouldBlock,
+        program: r"C:\Windows\System32\svchost.exe".into(),
+        identity: Identity::default(),
+        address: address.parse().unwrap(),
+        port,
+        count: 2,
+        first_seen: Utc::now(),
+        last_seen: Utc::now(),
+    };
+    let mut unknown = seen("10.0.0.1", 445);
+    unknown.rule_id = "network_of_someone_else".into();
+    let request = CheckinRequest {
+        batch_seq: 1,
+        connected: vec![
+            seen("10.0.0.1", 3389),
+            seen("2001:db8::1", 3389),
+            seen("10.0.0.1", 445),
+            unknown,
+        ],
+        ..Default::default()
+    };
+    // Sent twice, as after a lost answer.
+    let (status, answer) = computer.check_in(1, &request).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(computer.check_in(2, &request).await.0, 200);
+    let events = admin.get(&format!("network/{id}/events")).await;
+    let events = events.as_array().unwrap();
+    assert_eq!(events.len(), 3, "{events:#?}");
+    assert!(events.iter().all(|event| event["count"] == 2));
+
+    rule["except"] = json!([{"target": "10.0.0.0/8:3389"}, {"target": "2001:db8::/32"}]);
+    let answer = admin
+        .post(&path, json!({"rule": rule, "replaces": id}))
+        .await;
+    let changed = answer["id"].as_str().unwrap();
+    let events = admin.get(&format!("network/{changed}/events")).await;
+    assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+    assert_eq!(events[0]["port"], 445);
+
+    // An older policy version brings the old rule back.
+    let versions = admin.get(&format!("groups/{group}/versions")).await;
+    let version = json!({"version": versions[1]["version"]});
+    admin
+        .post(&format!("groups/{group}/rollback"), version)
+        .await;
+    let rules = admin.get(&path).await;
+    assert_eq!(rules.as_array().unwrap().len(), 1);
+    assert_eq!(rules[0]["id"], id);
+    admin.post(&format!("network/{id}/revoke"), json!({})).await;
     assert_eq!(admin.get(&path).await, json!([]));
 }

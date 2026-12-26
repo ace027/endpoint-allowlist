@@ -4,9 +4,10 @@ use chrono::Utc;
 use e2e::{Admin, RawComputer, Server};
 use proto::{
     fence::{Deed, Identity},
+    network::Direction,
     policy::{File, Signer},
     storage::Access,
-    wire::{AccessRequest, CheckinRequest, Event, FenceEvent, Outcome, StorageEvent},
+    wire::{AccessRequest, CheckinRequest, Event, FenceEvent, NetworkEvent, Outcome, StorageEvent},
 };
 use serde_json::{Value, json};
 
@@ -17,6 +18,7 @@ struct Client<'a> {
     rule: String,
     fence: String,
     storage: String,
+    network: String,
     request: String,
     computer: RawComputer<'a>,
 }
@@ -56,13 +58,21 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
         .post(&format!("{base}/storage"), json!({ "rule": storage }))
         .await;
     let storage = text(storage, "id");
+    let network = json!({"name": name, "direction": "out"});
+    let network = staff
+        .post(&format!("{base}/network"), json!({ "rule": network }))
+        .await;
+    let network = text(network, "id");
     let computer = server
         .raw_computer(&staff.token(&group, 1).await, false)
         .await;
     let request = format!("request-{}", name.to_lowercase());
     let now = Utc::now();
     let (status, answer) = computer
-        .check_in(1, &activity(name, &fence, &storage, &request, now))
+        .check_in(
+            1,
+            &activity(name, [&fence, &storage, &network], &request, now),
+        )
         .await;
     assert_eq!(status, 200, "{answer}");
     Client {
@@ -71,6 +81,7 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
         rule,
         fence,
         storage,
+        network,
         request,
         computer,
     }
@@ -78,8 +89,7 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
 
 fn activity(
     name: &str,
-    fence: &str,
-    storage: &str,
+    [fence, storage, network]: [&str; 3],
     request: &str,
     now: chrono::DateTime<Utc>,
 ) -> CheckinRequest {
@@ -115,6 +125,18 @@ fn activity(
             sid: "S-1-5-21-1".into(),
             target: format!(r"\\server\{name}\a.txt"),
             drive: None,
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+        }],
+        connected: vec![NetworkEvent {
+            rule_id: network.into(),
+            direction: Direction::Out,
+            outcome: Outcome::WouldBlock,
+            program: format!("{name}.exe"),
+            identity: Identity::default(),
+            address: [10, 0, 0, 1].into(),
+            port: 443,
             count: 1,
             first_seen: now,
             last_seen: now,
@@ -171,6 +193,7 @@ async fn no_route_reaches_another_client() {
         "rules" => json!({"rules": [{"action": "deny", "kind": "name", "name": "x.exe"}]}),
         "fences" => json!({ "fence": fence }),
         "storage" => json!({ "rule": storage }),
+        "network" => json!({"rule": {"name": "x", "direction": "in"}}),
         "mode" => json!({"mode": "audit"}),
         "protect" => json!({"protect": false}),
         "rollback" => json!({"version": 1}),
@@ -193,6 +216,7 @@ async fn no_route_reaches_another_client() {
             "rules" => &whose.rule,
             "fences" => &whose.fence,
             "storage" => &whose.storage,
+            "network" => &whose.network,
             "devices" => &whose.computer.id,
             "people" => "ann",
             _ => "",
@@ -244,13 +268,21 @@ async fn no_route_reaches_another_client() {
     assert_eq!(before, after, "nothing at North changed");
 
     // What was refused above works on her own client.
-    for list in ["rules", "fences", "storage", "versions", "unapproved"] {
+    for list in [
+        "rules",
+        "fences",
+        "storage",
+        "network",
+        "versions",
+        "unapproved",
+    ] {
         let list = sue.get(&format!("groups/{}/{list}", south.group)).await;
         assert!(!list.as_array().unwrap().is_empty());
     }
     for path in [
         format!("fences/{}/events", south.fence),
         format!("storage/{}/events", south.storage),
+        format!("network/{}/events", south.network),
         "devices".into(),
         "requests".into(),
         "groups".into(),
@@ -286,11 +318,10 @@ async fn a_computer_cannot_mislead_another_client() {
         assert_eq!(seen[0]["signers"][0]["publisher"], name);
         assert_eq!(seen[0]["devices"], 1);
     }
-    // Reports about another client's fence and storage rule are dropped.
+    // Reports about another client's fence and other limits are dropped.
     let mut report = activity(
         "South",
-        &north.fence,
-        &north.storage,
+        [&north.fence, &north.storage, &north.network],
         "request-2",
         Utc::now(),
     );
@@ -299,6 +330,7 @@ async fn a_computer_cannot_mislead_another_client() {
     for path in [
         format!("fences/{}/events", north.fence),
         format!("storage/{}/events", north.storage),
+        format!("network/{}/events", north.network),
     ] {
         let events = staff.get(&path).await;
         assert_eq!(events.as_array().unwrap().len(), 1);

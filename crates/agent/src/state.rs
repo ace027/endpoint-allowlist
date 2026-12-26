@@ -43,6 +43,10 @@ pub struct State {
     /// version ends the recovery.
     #[serde(default)]
     pub recovered_at: i64,
+    /// The network rules under which this computer last reached the server, as
+    /// `network::mark` names them.
+    #[serde(default)]
+    pub proven_network: String,
 
     /// Status of each access request, by ID.
     #[serde(default)]

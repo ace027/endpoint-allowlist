@@ -37,6 +37,8 @@ pub struct Shared {
     pub fences: crate::windows::fences::Table,
     #[cfg(windows)]
     pub storage: crate::windows::storage::Storage,
+    #[cfg(windows)]
+    pub network: crate::windows::network::Network,
     /// When an unlock code runs out. Kept in memory only, so a restart always
     /// ends it.
     unlocked: Mutex<Option<Instant>>,
@@ -136,6 +138,12 @@ impl Shared {
             ),
             None => String::new(),
         };
+        #[cfg(windows)]
+        let error = if self.network.trial().failed {
+            format!("network rules only watch, because they cut this computer off. {error}")
+        } else {
+            error
+        };
         let driver = *lock(&self.driver);
         let (state, protection) = if cfg!(windows) {
             (
@@ -159,6 +167,10 @@ impl Shared {
             driver: state.into(),
             protection: protection.into(),
             error,
+            #[cfg(windows)]
+            network: self.network.trial().in_force().to_owned(),
+            #[cfg(not(windows))]
+            network: String::new(),
         }
     }
 
@@ -230,6 +242,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
         fences: Default::default(),
         #[cfg(windows)]
         storage: Default::default(),
+        #[cfg(windows)]
+        network: Default::default(),
         unlocked: Mutex::default(),
     });
     let watcher = shared.clone();
@@ -246,6 +260,23 @@ pub fn run(dir: &Path) -> Result<()> {
     keep_checking_in(&*start(dir, false)?)
 }
 
+/// Ends early if new network rules still have to show that they leave a way to the
+/// server, which has to happen before they stop refusing.
+#[cfg_attr(not(windows), expect(unused_variables))]
+fn wait(shared: &Shared, how_long: Duration) {
+    const STEP: Duration = Duration::from_secs(5);
+    #[cfg(windows)]
+    const SOON: Duration = Duration::from_secs(30);
+    let started = Instant::now();
+    while let Some(left) = how_long.checked_sub(started.elapsed()) {
+        thread::sleep(left.min(STEP));
+        #[cfg(windows)]
+        if started.elapsed() > SOON && shared.network.trial().needs_proof() {
+            return;
+        }
+    }
+}
+
 pub fn keep_checking_in(shared: &Shared) -> ! {
     // Waits are spread out at random, so that many computers starting together
     // do not all call at the same moment.
@@ -258,6 +289,8 @@ pub fn keep_checking_in(shared: &Shared) -> ! {
             Ok(wait) => {
                 failures = 0;
                 lock(&shared.unreadable).clear();
+                #[cfg(windows)]
+                shared.network.trial().reached(&report.network);
                 wait
             }
             Err(error) => {
@@ -266,6 +299,6 @@ pub fn keep_checking_in(shared: &Shared) -> ! {
                 Duration::from_secs((5 << failures.min(8)).min(900))
             }
         };
-        thread::sleep(next.mul_f64(random.gen_range(0.8..1.2)));
+        wait(shared, next.mul_f64(random.gen_range(0.8..1.2)));
     }
 }
