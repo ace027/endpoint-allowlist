@@ -8,7 +8,7 @@ computer, by design, and it is not ready to be installed on one.**
 
 | Part | Folder | What it does |
 | --- | --- | --- |
-| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences. |
+| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences and to the storage rules. |
 | Agent | `crates/agent` | Answers the driver from the signed policy, reports what ran, carries access requests. |
 | Server | `crates/server` | Stores rules, signs policies, takes check-ins, serves the admin screen. Needs PostgreSQL. |
 | Shared | `crates/proto`, `crates/driver-abi` | Policy rules, signatures, and the messages between the parts. |
@@ -120,6 +120,41 @@ programs that it should be able to start.
 A computer reports at most 5,000 of these events an hour, and the server keeps
 them for 30 days.
 
+## USB drives and network shares
+
+A storage rule refuses the use of files on drives that people plug in, or on
+network shares:
+
+- It refuses either changes only, or reading as well.
+- It can be about certain drives (by serial number), shares, users or groups.
+  Without any, it is about all of them.
+- Exceptions name a drive or share, a person, a program, or any mix of these.
+
+An act is refused if any one rule refuses it. A new rule only watches, like a
+new fence. Its page lists what it would have refused, with the drive's serial
+number, and a button there allows that drive.
+
+USB drives of any kind, memory cards, and discs in a real disc drive count as
+plugged in. So does a disk image that lies on one of them. The drive that Windows
+runs from never does.
+
+**What a storage rule does not stop:**
+
+- Phones and cameras that show up without a drive letter, and network drives that
+  use no file sharing, such as a cloud program's own folder.
+- Drives in a case with a Thunderbolt or eSATA plug, which look built in.
+- Seeing which files there are. Only their contents are guarded.
+- Files that were already open when the rule began.
+- Other computers that use a USB drive through a share on this one, and Windows'
+  own drivers.
+- Administrators who read or write the raw disk.
+- A drive with a forged serial number. Cheap drives can also share a number.
+- A listed share under another name for the same server, such as its address. To
+  be safe, refuse all shares and list the good ones as exceptions.
+
+A rule against all shares also covers the shares that Windows itself uses in a
+domain, such as `SYSVOL` for group policy. Add exceptions for those.
+
 ## Try it without a driver
 
 This works on Linux with PostgreSQL installed. `exec` stands in for the driver.
@@ -196,7 +231,8 @@ about: they change which certificates it trusts and make it block programs.
 
 The `Restart` workflow starts Microsoft's evaluation copy of Windows Server 2022
 in a virtual machine (`scripts/vm`), installs everything there, and restarts it
-while it blocks, cuts its power, and removes everything from Safe Mode.
+while it blocks, cuts its power, plugs in virtual USB drives, and removes
+everything from Safe Mode.
 
 ## If a policy blocks too much
 

@@ -34,6 +34,17 @@ CREATE TABLE IF NOT EXISTS fences (
 );
 CREATE INDEX IF NOT EXISTS fences_active ON fences (group_id) WHERE revoked_at IS NULL;
 
+-- Limits on USB drives and network shares, kept like fences.
+CREATE TABLE IF NOT EXISTS storage_rules (
+  id         text PRIMARY KEY,
+  group_id   text NOT NULL REFERENCES groups(id),
+  body       jsonb NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS storage_rules_active ON storage_rules (group_id) WHERE revoked_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS policies (
   group_id   text NOT NULL REFERENCES groups(id),
   version    bigint NOT NULL,
@@ -122,6 +133,28 @@ CREATE TABLE IF NOT EXISTS fence_events (
   PRIMARY KEY (fence_id, device_id, key)
 );
 CREATE INDEX IF NOT EXISTS fence_events_age ON fence_events (last_seen);
+
+-- The same for storage rules.
+CREATE TABLE IF NOT EXISTS storage_events (
+  rule_id    text NOT NULL REFERENCES storage_rules(id),
+  device_id  text NOT NULL REFERENCES devices(id),
+  -- A hash of what makes two events the same.
+  key        bytea NOT NULL,
+  access     text NOT NULL,
+  outcome    text NOT NULL,
+  program    text NOT NULL,
+  -- What rules know the program by.
+  identity   jsonb NOT NULL,
+  person     text NOT NULL,
+  sid        text NOT NULL,
+  target     text NOT NULL,
+  drive      jsonb,
+  count      bigint NOT NULL,
+  first_seen timestamptz NOT NULL,
+  last_seen  timestamptz NOT NULL,
+  PRIMARY KEY (rule_id, device_id, key)
+);
+CREATE INDEX IF NOT EXISTS storage_events_age ON storage_events (last_seen);
 
 CREATE TABLE IF NOT EXISTS access_requests (
   device_id  text NOT NULL REFERENCES devices(id),

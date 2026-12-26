@@ -14,7 +14,8 @@ use proto::{
     fence::Deed,
     policy::File,
     random_hex,
-    wire::{Event, FenceEvent, MAX_BODY, MAX_EVENTS, Outcome},
+    storage::Access,
+    wire::{Event, FenceEvent, MAX_BODY, MAX_EVENTS, Outcome, StorageEvent},
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,15 +25,16 @@ use crate::state::{Agent, read_json, write_json};
 const MAX_PENDING: usize = 20_000;
 const MAX_SPOOL_FILES: usize = 2_000;
 const EVENTS_PER_FILE: usize = 100;
-/// How many events from fences one computer may save in an hour. A program can
-/// touch any number of new files.
-const FENCED_PER_HOUR: usize = 5_000;
+/// How many events from fences and storage rules one computer may save in an
+/// hour. A program can touch any number of new files.
+const LIMITED_PER_HOUR: usize = 5_000;
 
 /// Events with the same file and outcome become one, with a count.
 #[derive(Default)]
 pub struct Pending {
     events: HashMap<(String, Outcome), Event>,
     fenced: HashMap<(String, Deed, Outcome, String, String), FenceEvent>,
+    stored: HashMap<(String, Access, Outcome, String, String, String), StorageEvent>,
     /// The start of the current hour and how many events it has had.
     hour: Option<(Instant, usize)>,
     pub dropped: u64,
@@ -43,6 +45,8 @@ pub struct Pending {
 struct Spooled {
     events: Vec<Event>,
     fenced: Vec<FenceEvent>,
+    #[serde(default)]
+    stored: Vec<StorageEvent>,
 }
 
 impl Pending {
@@ -94,32 +98,64 @@ impl Pending {
         }
     }
 
+    pub fn add_stored(&mut self, event: StorageEvent) {
+        let key = (
+            event.rule_id.clone(),
+            event.access,
+            event.outcome,
+            event.program.clone(),
+            event.sid.clone(),
+            event.target.clone(),
+        );
+        match self.stored.entry(key) {
+            Entry::Occupied(mut known) => {
+                let known = known.get_mut();
+                known.count = (known.count + event.count).min(1_000_000);
+                known.first_seen = known.first_seen.min(event.first_seen);
+                known.last_seen = known.last_seen.max(event.last_seen);
+            }
+            Entry::Vacant(slot) => drop(slot.insert(event)),
+        }
+    }
+
     /// Adds an event from a fence unless this hour has had too many.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub fn see_fenced(&mut self, event: FenceEvent) {
+        self.see_limited(|pending| pending.add_fenced(event));
+    }
+
+    #[cfg_attr(not(windows), expect(dead_code))]
+    pub fn see_stored(&mut self, event: StorageEvent) {
+        self.see_limited(|pending| pending.add_stored(event));
+    }
+
+    #[cfg_attr(not(windows), expect(dead_code))]
+    fn see_limited(&mut self, add: impl FnOnce(&mut Self)) {
         let hour = self.hour.get_or_insert((Instant::now(), 0));
         if hour.0.elapsed() > Duration::from_secs(3600) {
             *hour = (Instant::now(), 0);
         }
-        if hour.1 >= FENCED_PER_HOUR {
+        if hour.1 >= LIMITED_PER_HOUR {
             self.dropped += 1;
             return;
         }
-        let before = self.fenced.len();
-        self.add_fenced(event);
+        let before = self.fenced.len() + self.stored.len();
+        add(self);
+        let new = self.fenced.len() + self.stored.len() - before;
         if let Some(hour) = &mut self.hour {
-            hour.1 += self.fenced.len() - before;
+            hour.1 += new;
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty() && self.fenced.is_empty()
+        self.events.is_empty() && self.fenced.is_empty() && self.stored.is_empty()
     }
 
-    fn drain(&mut self) -> (Vec<Event>, Vec<FenceEvent>) {
+    fn drain(&mut self) -> (Vec<Event>, Vec<FenceEvent>, Vec<StorageEvent>) {
         (
             self.events.drain().map(|(_, event)| event).collect(),
             self.fenced.drain().map(|(_, event)| event).collect(),
+            self.stored.drain().map(|(_, event)| event).collect(),
         )
     }
 }
@@ -135,7 +171,7 @@ pub fn spool(dir: &Path, pending: &mut Pending) -> Result<()> {
     if fs::read_dir(&folder)?.count() >= MAX_SPOOL_FILES {
         bail!("too many unsent events; waiting for the server");
     }
-    let (events, fenced) = pending.drain();
+    let (events, fenced, stored) = pending.drain();
     let events = events.chunks(EVENTS_PER_FILE).map(|chunk| Spooled {
         events: chunk.to_vec(),
         ..Spooled::default()
@@ -144,7 +180,11 @@ pub fn spool(dir: &Path, pending: &mut Pending) -> Result<()> {
         fenced: chunk.to_vec(),
         ..Spooled::default()
     });
-    for part in events.chain(fenced) {
+    let stored = stored.chunks(EVENTS_PER_FILE).map(|chunk| Spooled {
+        stored: chunk.to_vec(),
+        ..Spooled::default()
+    });
+    for part in events.chain(fenced).chain(stored) {
         let name = format!(
             "{:020}-{}.json",
             Utc::now().timestamp_micros(),
@@ -162,6 +202,8 @@ pub struct Batch {
     pub seq: i64,
     pub events: Vec<Event>,
     pub fenced: Vec<FenceEvent>,
+    #[serde(default)]
+    pub stored: Vec<StorageEvent>,
     /// The spool files these events came from.
     sources: Vec<String>,
     /// More events are waiting for the next check-in.
@@ -218,7 +260,12 @@ impl Batch {
         for name in names {
             let path = folder.join(&name);
             size += fs::metadata(&path)?.len() as usize;
-            let most = merged.events.len().max(merged.fenced.len());
+            let most = [
+                merged.events.len(),
+                merged.fenced.len(),
+                merged.stored.len(),
+            ];
+            let most = most.into_iter().max().unwrap_or_default();
             if most + EVENTS_PER_FILE > MAX_EVENTS || size > MAX_BODY / 2 {
                 batch.more = true;
                 break;
@@ -232,10 +279,13 @@ impl Batch {
                 part.fenced
                     .into_iter()
                     .for_each(|event| merged.add_fenced(event));
+                part.stored
+                    .into_iter()
+                    .for_each(|event| merged.add_stored(event));
             }
             batch.sources.push(name);
         }
-        (batch.events, batch.fenced) = merged.drain();
+        (batch.events, batch.fenced, batch.stored) = merged.drain();
         Ok(batch)
     }
 

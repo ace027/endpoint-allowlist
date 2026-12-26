@@ -30,9 +30,9 @@ jobs:
           Push-Location driver; cargo build --release --locked; Pop-Location; if ($LASTEXITCODE) { exit 1 }
           $env:RUSTFLAGS = '-C target-feature=+crt-static'
           cargo build --locked -p agent; if ($LASTEXITCODE) { exit 1 }
-          cargo build --locked -p e2e --bin sample; if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked -p e2e --bin sample --bin fenced; if ($LASTEXITCODE) { exit 1 }
           ./scripts/sign-test-driver.ps1 files
-          Copy-Item target/debug/allowlist-agent.exe, target/debug/sample.exe files
+          Copy-Item target/debug/allowlist-agent.exe, target/debug/sample.exe, target/debug/fenced.exe files
       - uses: actions/upload-artifact@v6
         with: { name: windows-files, path: files, retention-days: 1 }
 
@@ -55,7 +55,7 @@ jobs:
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ntfs-3g netpbm netcat-openbsd aria2 > /dev/null
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ntfs-3g dosfstools fdisk netpbm netcat-openbsd aria2 > /dev/null
           df -h /
       - name: Build the test and start Windows
         run: |

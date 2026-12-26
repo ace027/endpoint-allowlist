@@ -1,4 +1,4 @@
-//! A program for the fence test to put inside a fence. It tries one thing and
+//! A program for the tests of fences and storage rules. It tries one thing and
 //! exits with 0 if that worked or 5 if Windows refused it.
 
 #[cfg(not(windows))]
@@ -43,6 +43,10 @@ mod windows {
 
     use windows_sys::Win32::{
         Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE},
+        Security::{
+            ImpersonateLoggedOnUser, LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT,
+            LogonUserW,
+        },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_SHARE_READ,
             FileIdType, GetFileInformationByHandle, OpenFileById,
@@ -112,6 +116,32 @@ mod windows {
                 }
             }
             ["write", path] => fs::write(path, "changed")?,
+            // For what cannot be read to its end, such as a pipe.
+            ["open", path] => drop(fs::OpenOptions::new().read(true).write(true).open(path)?),
+            ["list", path] => fs::read_dir(path).map(drop)?,
+            ["folder", path] => fs::create_dir(path)?,
+            // Does the rest as another user, but stays the same process.
+            ["as", user, password, ref rest @ ..] => {
+                // SAFETY: the texts end in zero, and the token is owned.
+                unsafe {
+                    let mut token = null_mut();
+                    let done = LogonUserW(
+                        wide(user).as_ptr(),
+                        wide(".").as_ptr(),
+                        wide(password).as_ptr(),
+                        LOGON32_LOGON_INTERACTIVE,
+                        LOGON32_PROVIDER_DEFAULT,
+                        &mut token,
+                    );
+                    if done == 0 {
+                        // Not to be taken for a refusal.
+                        return Err(Error::other(Error::last_os_error().to_string()));
+                    }
+                    let token = OwnedHandle::from_raw_handle(token);
+                    check(ImpersonateLoggedOnUser(token.as_raw_handle()) != 0)?;
+                }
+                return attempt(rest);
+            }
             ["delete", path] => fs::remove_file(path)?,
             ["move", from, to] => fs::rename(from, to)?,
             ["link", from, to] => fs::hard_link(from, to)?,

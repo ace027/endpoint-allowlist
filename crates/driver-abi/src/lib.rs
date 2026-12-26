@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -63,8 +63,9 @@ pub const ASK_START: u32 = 3;
 /// What is this process? Only asked about one that started while no agent was
 /// connected.
 pub const ASK_PROCESS: u32 = 4;
-/// A program inside a fence opens, renames or links a file. `section` holds the
-/// `OPEN_*` flags.
+/// A program opens, renames or links a file that a fence or a storage rule may be
+/// about. `section` holds the `OPEN_*` flags and `other` the thread. If there is
+/// no telling which file it is, `path` is just the drive's name.
 pub const ASK_OPEN: u32 = 5;
 /// A program inside a fence changes the registry key that `path` names.
 pub const ASK_KEY: u32 = 6;
@@ -75,11 +76,28 @@ pub const REPORT_CONNECT: u32 = 7;
 /// A program inside a fence asked for control over the process `other`, which is
 /// outside. No reply either.
 pub const REPORT_CONTROL: u32 = 8;
+/// Can the drive that `path` names be unplugged? The answer is one of the
+/// `DRIVE_*` values, in `host`.
+pub const ASK_DRIVE: u32 = 9;
+
+/// Not known, so ask again next time.
+pub const DRIVE_UNKNOWN: u32 = 0;
+/// Built in. No storage rule is about it.
+pub const DRIVE_FIXED: u32 = 1;
+pub const DRIVE_PLUGGED_IN: u32 = 2;
 
 pub const OPEN_READ: u32 = 1;
 pub const OPEN_WRITE: u32 = 2;
 /// The file is on a network share.
 pub const OPEN_SHARE: u32 = 4;
+/// These are for storage rules, and also say in a [`Command`] what there are
+/// rules about.
+pub const OPEN_DRIVE_READ: u32 = 8;
+pub const OPEN_DRIVE_WRITE: u32 = 16;
+pub const OPEN_SHARE_READ: u32 = 32;
+pub const OPEN_SHARE_WRITE: u32 = 64;
+pub const OPEN_STORAGE: u32 =
+    OPEN_DRIVE_READ | OPEN_DRIVE_WRITE | OPEN_SHARE_READ | OPEN_SHARE_WRITE;
 
 /// Programs that run scripts, which are bits so that a script type can name
 /// several of them.
@@ -150,7 +168,7 @@ pub struct VerdictRequest {
     /// and must confirm it reached the same file.
     pub file_index: u64,
     /// For [`ASK_START`], the process that really started the program. For
-    /// [`REPORT_CONTROL`], the process it is about.
+    /// [`REPORT_CONTROL`], the process it is about. For [`ASK_OPEN`], the thread.
     pub other: u64,
     /// For [`ASK_START`], the process that counts as the parent. The starter can
     /// name any process it has control over.
@@ -178,8 +196,9 @@ pub struct StartRequest {
 pub struct VerdictReply {
     pub version: u32,
     pub verdict: u32,
-    /// The `HOST_*` value of the program, or zero for any other program. Only
-    /// used for [`ASK_START`] and [`ASK_PROCESS`], like the next one.
+    /// The `HOST_*` value of the program, or zero for any other program. Used for
+    /// [`ASK_START`] and [`ASK_PROCESS`], like the next one, and for
+    /// [`ASK_DRIVE`].
     pub host: u32,
     /// Always zero. It fills the reply up to a multiple of eight bytes, because
     /// the agent sends it behind a header with that alignment, and the filter
@@ -230,7 +249,8 @@ pub struct Command {
     pub network_except: u64,
     /// How many entries follow.
     pub count: u32,
-    pub reserved: u32,
+    /// What there are storage rules about, as `OPEN_*` flags.
+    pub storage: u32,
 }
 
 /// Addresses that a fence is about. Each is one number in two halves, the high

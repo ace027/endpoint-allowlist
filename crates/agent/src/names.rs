@@ -39,6 +39,27 @@ pub fn is_whole_disk(path: &str) -> bool {
         .is_some_and(|rest| !rest.contains('\\') && !rest.eq_ignore_ascii_case("Mup"))
 }
 
+/// The drive that a kernel path leads to, which is its first two parts.
+pub fn drive(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix(r"\Device\")?;
+    let end = rest.find('\\').unwrap_or(rest.len());
+    Some(&path[..path.len() - rest.len() + end])
+}
+
+/// Whether a name that [`file`] has made of a share is not a file at all, but a
+/// way for programs to talk to another computer. Windows keeps these names for
+/// that use.
+pub fn is_pipe(name: &str) -> bool {
+    let share = name
+        .strip_prefix(r"\\")
+        .and_then(|name| name.split('\\').nth(1));
+    share.is_none_or(|share| {
+        ["", "ipc$", "pipe", "mailslot"]
+            .iter()
+            .any(|other| share.eq_ignore_ascii_case(other))
+    })
+}
+
 /// The server and port of a name that [`file`] has made of a share.
 pub fn server(name: &str) -> Option<(&str, u16)> {
     let server = name.strip_prefix(r"\\")?.split('\\').next()?;
@@ -115,6 +136,29 @@ mod tests {
         }
         assert!(is_whole_disk(&file(r"\Device\HarddiskVolume1", &drives)));
         assert!(!is_whole_disk(&file(r"\Device\HarddiskVolume1\", &drives)));
+    }
+
+    #[test]
+    fn drives_and_pipes() {
+        for (path, expected) in [
+            (
+                r"\Device\HarddiskVolume7\a\b",
+                Some(r"\Device\HarddiskVolume7"),
+            ),
+            (r"\Device\CdRom0", Some(r"\Device\CdRom0")),
+            (r"C:\a", None),
+        ] {
+            assert_eq!(drive(path), expected, "{path}");
+        }
+        for (name, expected) in [
+            (r"\\server\PIPE\srvsvc", true),
+            (r"\\server\IPC$", true),
+            (r"\\server", true),
+            (r"\\server\pipes\a", false),
+            (r"\\server\share\pipe", false),
+        ] {
+            assert_eq!(is_pipe(name), expected, "{name}");
+        }
     }
 
     #[test]

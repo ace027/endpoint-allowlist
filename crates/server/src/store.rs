@@ -13,8 +13,9 @@ use proto::{
     policy::{Action, Bundle, File, Match, Mode, Rule, SCHEMA},
     random_hex,
     sign::{Envelope, PrivateKey, Purpose},
+    storage::StorageRule,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions, types::Json};
@@ -59,6 +60,69 @@ pub fn hash_secret(secret: &str) -> Vec<u8> {
 pub enum Scope {
     Hash,
     Publisher,
+}
+
+/// What a group can have besides rules. Fences and storage rules are kept in the
+/// same way, each in tables of their own.
+pub trait Limit: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
+    const TABLE: &str;
+    /// Where the things it refused are, and the column there that names it.
+    const EVENTS: (&str, &str);
+    /// Starts its ids and its entries in the audit log.
+    const KIND: &str;
+    /// What people call it.
+    const WORD: &str;
+
+    /// Checks it and gives it its id.
+    fn prepare(&mut self, id: &str) -> anyhow::Result<()>;
+    fn name(&self) -> &str;
+}
+
+impl Limit for Fence {
+    const TABLE: &str = "fences";
+    const EVENTS: (&str, &str) = ("fence_events", "fence_id");
+    const KIND: &str = "fence";
+    const WORD: &str = "fence";
+
+    fn prepare(&mut self, id: &str) -> anyhow::Result<()> {
+        self.id = id.into();
+        self.validate()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Limit for StorageRule {
+    const TABLE: &str = "storage_rules";
+    const EVENTS: (&str, &str) = ("storage_events", "rule_id");
+    const KIND: &str = "storage";
+    const WORD: &str = "storage rule";
+
+    fn prepare(&mut self, id: &str) -> anyhow::Result<()> {
+        self.id = id.into();
+        self.validate()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Leaves the group with exactly these.
+async fn restore<L: Limit>(db: &mut PgConnection, group: &str, ids: Vec<&String>) -> Result<()> {
+    sqlx::query(&format!(
+        "UPDATE {} SET revoked_at =
+           CASE WHEN id = ANY($2) THEN NULL ELSE coalesce(revoked_at, now()) END
+         WHERE group_id=$1",
+        L::TABLE
+    ))
+    .bind(group)
+    .bind(ids)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 struct Group {
@@ -198,6 +262,12 @@ impl Store {
         .bind(group)
         .fetch_all(&mut *db)
         .await?;
+        let storage: Vec<(Json<StorageRule>,)> = sqlx::query_as(
+            "SELECT body FROM storage_rules WHERE group_id=$1 AND revoked_at IS NULL ORDER BY id",
+        )
+        .bind(group)
+        .fetch_all(&mut *db)
+        .await?;
         let bundle = Bundle {
             schema: SCHEMA,
             group_id: group.into(),
@@ -207,6 +277,7 @@ impl Store {
             issued_at: Utc::now(),
             rules: rules.into_iter().map(|(rule,)| rule.0).collect(),
             fences: fences.into_iter().map(|(fence,)| fence.0).collect(),
+            storage: storage.into_iter().map(|(rule,)| rule.0).collect(),
         };
         let envelope = self.key.sign_policy(serde_json::to_vec(&bundle)?)?;
         // Read it back the way an agent will, so a policy that agents would
@@ -231,7 +302,7 @@ impl Store {
             actor,
             "policy.publish",
             group,
-            json!({"version": version, "mode": mode, "protect": protect, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "reason": reason}),
+            json!({"version": version, "mode": mode, "protect": protect, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "storage": bundle.storage.len(), "reason": reason}),
         )
         .await?;
         Ok(())
@@ -362,50 +433,61 @@ impl Store {
         Ok(())
     }
 
-    /// Adds a fence, in place of an older one if `replaces` names it.
-    pub async fn save_fence(
+    /// Adds a fence or storage rule, in place of an older one if `replaces` names
+    /// it.
+    pub async fn save_limit<L: Limit>(
         &self,
         actor: &str,
         group: &str,
-        mut fence: Fence,
+        mut limit: L,
         replaces: Option<&str>,
     ) -> Result<String> {
-        fence.validate().map_err(|error| bad(error.to_string()))?;
-        fence.id = new_id("fence");
+        let id = new_id(L::KIND);
+        limit.prepare(&id).map_err(|error| bad(error.to_string()))?;
         let mut tx = self.db.begin().await?;
         lock_group(&mut tx, group).await?;
-        sqlx::query("INSERT INTO fences (id, group_id, body, created_by) VALUES ($1,$2,$3,$4)")
-            .bind(&fence.id)
-            .bind(group)
-            .bind(Json(&fence))
-            .bind(actor)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(&format!(
+            "INSERT INTO {} (id, group_id, body, created_by) VALUES ($1,$2,$3,$4)",
+            L::TABLE
+        ))
+        .bind(&id)
+        .bind(group)
+        .bind(Json(&limit))
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
         if let Some(old) = replaces {
-            let removed = sqlx::query(
-                "UPDATE fences SET revoked_at=now()
+            let removed = sqlx::query(&format!(
+                "UPDATE {} SET revoked_at=now()
                  WHERE id=$1 AND group_id=$2 AND revoked_at IS NULL",
-            )
+                L::TABLE
+            ))
             .bind(old)
             .bind(group)
             .execute(&mut *tx)
             .await?;
             if removed.rows_affected() == 0 {
-                return Err(bad("that fence was changed or removed in the meantime"));
+                return Err(bad(format!(
+                    "that {} was changed or removed in the meantime",
+                    L::WORD
+                )));
             }
             // What was seen still tells whether the new limits fit.
-            sqlx::query("UPDATE fence_events SET fence_id=$2 WHERE fence_id=$1")
-                .bind(old)
-                .bind(&fence.id)
-                .execute(&mut *tx)
-                .await?;
+            let (events, column) = L::EVENTS;
+            sqlx::query(&format!(
+                "UPDATE {events} SET {column}=$2 WHERE {column}=$1"
+            ))
+            .bind(old)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
         }
         audit::record(
             &mut tx,
             actor,
-            "fence.save",
-            &fence.id,
-            json!({"group": group, "fence": fence, "replaces": replaces}),
+            &format!("{}.save", L::KIND),
+            &id,
+            json!({"group": group, (L::KIND): limit, "replaces": replaces}),
         )
         .await?;
         let done = if replaces.is_some() {
@@ -413,47 +495,55 @@ impl Store {
         } else {
             "added"
         };
-        let reason = format!("fence {} {done}", fence.name);
+        let reason = format!("{} {} {done}", L::WORD, limit.name());
         self.publish(&mut tx, actor, group, &reason).await?;
         tx.commit().await?;
-        Ok(fence.id)
+        Ok(id)
     }
 
-    pub async fn revoke_fence(&self, actor: &str, fence: &str) -> Result<()> {
+    pub async fn revoke_limit<L: Limit>(&self, actor: &str, id: &str) -> Result<()> {
         let mut tx = self.db.begin().await?;
-        let row: Option<(String, Json<Fence>)> =
-            sqlx::query_as("SELECT group_id, body FROM fences WHERE id=$1")
-                .bind(fence)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let (group, body) = row.ok_or_else(|| missing("no such fence"))?;
+        let row: Option<(String, Json<L>)> = sqlx::query_as(&format!(
+            "SELECT group_id, body FROM {} WHERE id=$1",
+            L::TABLE
+        ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (group, body) = row.ok_or_else(|| missing(format!("no such {}", L::WORD)))?;
         lock_group(&mut tx, &group).await?;
-        let removed =
-            sqlx::query("UPDATE fences SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL")
-                .bind(fence)
-                .execute(&mut *tx)
-                .await?;
+        let removed = sqlx::query(&format!(
+            "UPDATE {} SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL",
+            L::TABLE
+        ))
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         if removed.rows_affected() == 0 {
-            return Err(bad("that fence is already removed"));
+            return Err(bad(format!("that {} is already removed", L::WORD)));
         }
         audit::record(
             &mut tx,
             actor,
-            "fence.revoke",
-            fence,
+            &format!("{}.revoke", L::KIND),
+            id,
             json!({ "group": group }),
         )
         .await?;
-        let reason = format!("fence {} removed", body.name);
+        let reason = format!("{} {} removed", L::WORD, body.name());
         self.publish(&mut tx, actor, &group, &reason).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    pub async fn forget_old_fence_events(&self) -> Result<()> {
-        sqlx::query("DELETE FROM fence_events WHERE last_seen < now() - interval '30 days'")
+    pub async fn forget_old_events(&self) -> Result<()> {
+        for (events, _) in [Fence::EVENTS, StorageRule::EVENTS] {
+            sqlx::query(&format!(
+                "DELETE FROM {events} WHERE last_seen < now() - interval '30 days'"
+            ))
             .execute(&self.db)
             .await?;
+        }
         Ok(())
     }
 
@@ -481,15 +571,17 @@ impl Store {
         .bind(&ids)
         .execute(&mut *tx)
         .await?;
-        let fences: Vec<String> = old.fences.iter().map(|fence| fence.id.clone()).collect();
-        sqlx::query(
-            "UPDATE fences SET revoked_at =
-               CASE WHEN id = ANY($2) THEN NULL ELSE coalesce(revoked_at, now()) END
-             WHERE group_id=$1",
+        restore::<Fence>(
+            &mut tx,
+            group,
+            old.fences.iter().map(|fence| &fence.id).collect(),
         )
-        .bind(group)
-        .bind(&fences)
-        .execute(&mut *tx)
+        .await?;
+        restore::<StorageRule>(
+            &mut tx,
+            group,
+            old.storage.iter().map(|rule| &rule.id).collect(),
+        )
         .await?;
         let mode = now.mode.min(old.mode);
         sqlx::query("UPDATE groups SET mode=$2 WHERE id=$1")

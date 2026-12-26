@@ -1,10 +1,12 @@
-//! What the driver remembers about an open file.
+//! What the driver remembers about an open file and about a drive.
 
 use core::{
     mem::{forget, size_of, zeroed},
     ptr::{NonNull, null_mut},
     sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
 };
+
+use driver_abi::DRIVE_UNKNOWN;
 
 use crate::{FILTER, ffi::*};
 
@@ -47,15 +49,20 @@ impl Use {
 /// A counted reference to a file's state.
 pub struct Stream(NonNull<State>);
 
-pub fn registration() -> [FLT_CONTEXT_REGISTRATION; 2] {
+pub fn registration() -> [FLT_CONTEXT_REGISTRATION; 3] {
     // SAFETY: every field of this C struct accepts zero.
-    let (mut stream, mut end): (FLT_CONTEXT_REGISTRATION, FLT_CONTEXT_REGISTRATION) =
-        unsafe { (zeroed(), zeroed()) };
-    stream.ContextType = FLT_STREAM_CONTEXT as u16;
-    stream.Size = size_of::<State>() as u64;
-    stream.PoolTag = TAG;
-    end.ContextType = FLT_CONTEXT_END as u16;
-    [stream, end]
+    let mut all: [FLT_CONTEXT_REGISTRATION; 3] = unsafe { zeroed() };
+    let kinds = [
+        (FLT_STREAM_CONTEXT, size_of::<State>()),
+        (FLT_INSTANCE_CONTEXT, size_of::<AtomicU32>()),
+        (FLT_CONTEXT_END, 0),
+    ];
+    for (one, (kind, size)) in all.iter_mut().zip(kinds) {
+        one.ContextType = kind as u16;
+        one.Size = size as u64;
+        one.PoolTag = TAG;
+    }
+    all
 }
 
 impl Stream {
@@ -161,6 +168,78 @@ impl Stream {
 }
 
 impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: gives up the one reference this value holds.
+        unsafe { FltReleaseContext(self.0.as_ptr().cast()) };
+    }
+}
+
+/// A counted reference to what is known about the drive that this filter is
+/// attached to. It goes when the drive is unplugged.
+pub struct Drive(NonNull<AtomicU32>);
+
+impl Drive {
+    fn get(instance: PFLT_INSTANCE) -> Option<Self> {
+        let mut context = null_mut();
+        // SAFETY: the filter manager supplied the instance.
+        let status = unsafe { FltGetInstanceContext(instance, &mut context) };
+        if status < 0 {
+            return None;
+        }
+        NonNull::new(context.cast()).map(Self)
+    }
+
+    pub fn get_or_create(instance: PFLT_INSTANCE) -> Option<Self> {
+        if let Some(found) = Self::get(instance) {
+            return Some(found);
+        }
+        let mut context = null_mut();
+        // SAFETY: the type and size match the registration.
+        let status = unsafe {
+            FltAllocateContext(
+                FILTER.load(SeqCst),
+                FLT_INSTANCE_CONTEXT as u16,
+                size_of::<AtomicU32>() as u64,
+                _POOL_TYPE::NonPagedPoolNx,
+                &mut context,
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        let kind = NonNull::new(context.cast::<AtomicU32>())?;
+        // SAFETY: freshly allocated, large enough, and not yet shared.
+        unsafe { kind.write(AtomicU32::new(DRIVE_UNKNOWN)) };
+        let created = Self(kind);
+        let mut existing = null_mut();
+        // SAFETY: `created` holds its own reference throughout.
+        let status = unsafe {
+            FltSetInstanceContext(
+                instance,
+                _FLT_SET_CONTEXT_OPERATION::FLT_SET_CONTEXT_KEEP_IF_EXISTS,
+                context,
+                &mut existing,
+            )
+        };
+        if status >= 0 {
+            return Some(created);
+        }
+        NonNull::new(existing.cast()).map(Self)
+    }
+
+    /// One of the `DRIVE_*` values.
+    pub fn kind(&self) -> u32 {
+        // SAFETY: this reference keeps the number alive.
+        unsafe { self.0.as_ref() }.load(SeqCst)
+    }
+
+    pub fn remember(&self, kind: u32) {
+        // SAFETY: as above.
+        unsafe { self.0.as_ref() }.store(kind, SeqCst);
+    }
+}
+
+impl Drop for Drive {
     fn drop(&mut self) {
         // SAFETY: gives up the one reference this value holds.
         unsafe { FltReleaseContext(self.0.as_ptr().cast()) };

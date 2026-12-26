@@ -1,4 +1,5 @@
-//! Restarts a real Windows with the driver and the agent installed.
+//! Restarts a real Windows with the driver and the agent installed, and plugs USB
+//! drives into it.
 //!
 //! Windows runs in a throwaway virtual machine that `scripts/vm/make.sh` made in
 //! the folder that `ALLOWLIST_VM` names. `ALLOWLIST_WINDOWS_FILES` names a folder
@@ -7,14 +8,15 @@
 
 use std::{
     fs::OpenOptions,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
     time::Duration,
 };
 
 use e2e::{Lab, Server, until};
+use serde_json::{Value, json};
 
 const BOOT: Duration = Duration::from_secs(400);
 const AGENT: &str = r"C:\lab\allowlist-agent.exe";
@@ -125,13 +127,67 @@ impl Windows {
 
     /// Like pressing the reset button.
     fn reset(&self) {
+        self.tell_machine("system_reset");
+    }
+
+    /// Gives a command to the virtual machine itself.
+    fn tell_machine(&self, command: &str) -> String {
         let mut monitor = UnixStream::connect(self.folder.join("monitor")).unwrap();
         monitor
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        monitor.write_all(b"system_reset\n").unwrap();
+        monitor
+            .write_all(format!("{command}\n").as_bytes())
+            .unwrap();
         // The monitor drops commands from a client that leaves too early.
-        drop(monitor.read_to_end(&mut vec![]));
+        let mut answer = vec![];
+        drop(monitor.read_to_end(&mut answer));
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    /// Plugs in a USB drive and returns the letter that Windows gives it.
+    async fn plug_in(&self, stick: &Stick) -> char {
+        let Stick { name, image, .. } = stick;
+        let image = image.to_str().unwrap();
+        let removable = if stick.removable { "on" } else { "off" };
+        println!(
+            "  {}{}",
+            self.tell_machine(&format!(
+                "drive_add 0 if=none,id={name},format=raw,file={image}"
+            )),
+            self.tell_machine(&format!(
+                "device_add usb-storage,id=usb-{name},drive={name},serial={name},removable={removable}"
+            ))
+        );
+        let mut letter = None;
+        let mut tries = 0;
+        until(&format!("{name} has a letter"), BOOT, async || {
+            // Not PowerShell: the agent refuses commands that nobody approved.
+            let shown = text(&self.run("for %l in (D E F G H I J) do @vol %l:"));
+            letter = shown.lines().find_map(|line| {
+                let (letter, label) = line
+                    .trim()
+                    .strip_prefix("Volume in drive ")?
+                    .split_once(" is ")?;
+                (label == *name).then(|| letter.chars().next())?
+            });
+            tries += 1;
+            if tries == 30 {
+                let list = r"(echo list disk& echo list volume)> C:\lab\list.txt& diskpart.exe /s C:\lab\list.txt";
+                println!("{}", text(&self.run(list)));
+            }
+            letter.is_some()
+        })
+        .await;
+        letter.unwrap()
+    }
+
+    async fn pull_out(&self, stick: &Stick, letter: char) {
+        self.tell_machine(&format!("device_del usb-{}", stick.name));
+        until(&format!("{} is gone", stick.name), BOOT, async || {
+            !self.run(&format!("dir {letter}:\\")).status.success()
+        })
+        .await;
     }
 
     fn agent_log(&self) -> String {
@@ -144,6 +200,151 @@ impl Windows {
         let state = line.and_then(|line| line.split_whitespace().last());
         state.unwrap_or(shown.trim()).into()
     }
+}
+
+/// A USB drive that the virtual machine can have. Its name is also its serial
+/// number and its label.
+struct Stick {
+    name: &'static str,
+    image: PathBuf,
+    /// Sticks call themselves removable, and USB hard disks do not.
+    removable: bool,
+}
+
+impl Stick {
+    fn make(folder: &Path, name: &'static str, removable: bool) -> Self {
+        let image = folder.join(format!("{name}.img"));
+        // Sticks often come without a partition table. Windows expects one on a
+        // hard disk.
+        let start = 2048 * 512;
+        let file = std::fs::File::create(&image).unwrap();
+        file.set_len(100 << 20).unwrap();
+        let mut format = Command::new(if removable { "mkfs.vfat" } else { "mkfs.ntfs" });
+        if removable {
+            format.args(["-n", name]).arg(&image);
+            made(&mut format);
+        } else {
+            let volume = folder.join(format!("{name}.volume"));
+            let file = std::fs::File::create(&volume).unwrap();
+            file.set_len((100 << 20) - start).unwrap();
+            format.args([
+                "-Q", "-F", "-p", "2048", "-H", "255", "-S", "63", "-L", name,
+            ]);
+            made(format.arg(&volume));
+            let list = folder.join(format!("{name}.table"));
+            std::fs::write(&list, "label: dos\nstart=2048, type=7\n").unwrap();
+            made(
+                Command::new("sfdisk")
+                    .arg(&image)
+                    .stdin(std::fs::File::open(&list).unwrap()),
+            );
+            let mut disk = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&image)
+                .unwrap();
+            disk.seek(SeekFrom::Start(start)).unwrap();
+            std::io::copy(&mut std::fs::File::open(&volume).unwrap(), &mut disk).unwrap();
+        }
+        Self {
+            name,
+            image,
+            removable,
+        }
+    }
+}
+
+fn made(command: &mut Command) {
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+}
+
+/// Rules about USB drives, while the driver is blocking.
+async fn usb_drives(windows: &Windows, lab: &Lab<'_>, folder: &Path) {
+    let save = async |rule: Value, replaces: Option<&str>| {
+        let path = format!("groups/{}/storage", lab.group);
+        let body = json!({"rule": rule, "replaces": replaces});
+        let answer = lab.admin.post(&path, body).await;
+        lab.settled("blocking").await;
+        answer["id"].as_str().unwrap().to_owned()
+    };
+    let write = |letter: char| format!(r"echo changed> {letter}:\new.txt");
+    let read = |letter: char| format!(r"type {letter}:\old.txt");
+    let ours = Stick::make(folder, "LABOURS", true);
+    let theirs = Stick::make(folder, "LABTHEIRS", true);
+    let disk = Stick::make(folder, "LABDISK", false);
+
+    println!("USB drives without a rule");
+    let e = windows.plug_in(&ours).await;
+    windows.works(&format!(r"echo text> {e}:\old.txt"));
+    windows.works(&format!(r"copy C:\lab\sample.exe {e}:\"));
+    assert_eq!(windows.start(&format!(r"{e}:\sample.exe")), RAN);
+    let f = windows.plug_in(&disk).await;
+    windows.works(&format!(r"echo text> {f}:\old.txt"));
+    let by_number = format!(r"C:\lab\fenced.exe read-by-number {f}:\old.txt");
+    assert_eq!(windows.start(&by_number), "0");
+    // A disk image on the stick, which Windows shows as one more drive.
+    windows.works(&format!(
+        r"(echo create vdisk file={e}:\image.vhd maximum=20& echo attach vdisk& echo create partition primary& echo format fs=ntfs quick label=LABIMAGE& echo assign letter=V) > C:\lab\image.txt & diskpart.exe /s C:\lab\image.txt"
+    ));
+    windows.works(r"echo text> V:\old.txt");
+
+    println!("Only watching");
+    let mut rule = json!({"name": "USB", "on": "drives", "refuse": "changes", "watch": true});
+    let id = save(rule.clone(), None).await;
+    windows.works(&write(e));
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let seen = lab.admin.get(&format!("storage/{id}/events")).await;
+    println!("  {seen:#}");
+    let new = seen.as_array().unwrap().iter().find(|event| {
+        let target = event["target"].as_str().unwrap();
+        target == format!(r"{e}:\new.txt") && event["blocked"] == false
+    });
+    let new = new.expect("the write was not reported");
+    assert_eq!(new["drive"]["serial"], "LABOURS");
+    assert_eq!(new["access"], "write");
+
+    println!("No changes on USB drives");
+    rule["watch"] = json!(false);
+    let id = save(rule.clone(), Some(&id)).await;
+    for letter in [e, 'V'] {
+        windows.fails(&write(letter));
+        windows.works(&read(letter));
+        windows.fails(&format!(r"mkdir {letter}:\folder"));
+        windows.works(&format!(r"dir {letter}:\"));
+    }
+    // This one does not say whether it worked.
+    windows.run(&format!(r"del {e}:\old.txt"));
+    windows.works(&read(e));
+    windows.works(r"echo text> C:\lab\new.txt");
+    windows.fails(&write(f));
+    windows.works(&read(f));
+    assert_eq!(windows.start(&by_number), "0");
+
+    println!("Nothing on USB drives, except one");
+    rule["refuse"] = json!("everything");
+    rule["except"] = json!([{"place": "labtheirs"}]);
+    let id = save(rule, Some(&id)).await;
+    windows.fails(&read(e));
+    windows.fails(&read('V'));
+    windows.fails(&read(f));
+    assert_eq!(windows.start(&by_number), "5");
+    println!("  {}", windows.start(&format!(r"{e}:\sample.exe")));
+    windows.works(r"type C:\lab\new.txt");
+    windows.works(&format!(
+        r"(echo select vdisk file={e}:\image.vhd& echo detach vdisk) > C:\lab\image.txt & diskpart.exe /s C:\lab\image.txt & exit 0"
+    ));
+    // The other stick gets the letter, and maybe also the kernel's name.
+    windows.pull_out(&ours, e).await;
+    let other = windows.plug_in(&theirs).await;
+    println!("  {e} was the first stick, {other} is the second one");
+    windows.works(&write(other));
+    windows.pull_out(&theirs, other).await;
+    lab.admin
+        .post(&format!("storage/{id}/revoke"), json!({}))
+        .await;
+    lab.settled("blocking").await;
+    windows.works(&write(f));
+    windows.pull_out(&disk, f).await;
 }
 
 fn text(output: &Output) -> String {
@@ -212,6 +413,7 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
         files.join("allowlist-agent.exe"),
         files.join("allowlist.sys"),
         files.join("sample.exe"),
+        files.join("fenced.exe"),
         server.folder.path().join("ca.pem"),
     ]);
 
@@ -230,6 +432,8 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
     assert_eq!(windows.state("allowlist"), "RUNNING");
     assert_eq!(windows.start(r"C:\lab\sample.exe"), RAN);
     lab.sees("sample.exe").await;
+    windows.works(r"C:\lab\fenced.exe read C:\lab\sample.exe");
+    lab.sees("fenced.exe").await;
 
     println!("Blocking and tamper protection together");
     // What this test itself is about to use has to be seen first.
@@ -274,6 +478,8 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
     for file in lab.unapproved().await {
         println!("  {}", file["path"]);
     }
+
+    usb_drives(&windows, &lab, server.folder.path()).await;
 
     println!("Safe Mode");
     windows.works("bcdedit.exe /set {default} safeboot network");

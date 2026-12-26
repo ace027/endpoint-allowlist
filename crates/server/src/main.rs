@@ -115,8 +115,8 @@ async fn main() -> Result<()> {
             let cleaner = app.clone();
             tokio::spawn(async move {
                 loop {
-                    if let Err(error) = cleaner.store.forget_old_fence_events().await {
-                        tracing::warn!(?error, "old fence events were not removed");
+                    if let Err(error) = cleaner.store.forget_old_events().await {
+                        tracing::warn!(?error, "old events were not removed");
                     }
                     tokio::time::sleep(Duration::from_secs(3600)).await;
                 }

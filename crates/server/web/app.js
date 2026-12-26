@@ -130,12 +130,13 @@ async function requests() {
 const MODES = { learning: ["Learning", ""], audit: ["Audit", "warn"], enforce: ["Blocking", "bad"] };
 const modeTag = (mode) => MODES[mode] ? tag(...MODES[mode]) : "None yet";
 
-async function groups(id, fence) {
+async function groups(id, limit) {
   const all = await api("groups");
   const group = all.find((g) => g.id === id);
-  if (group && fence) {
-    const found = (await api(`groups/${id}/fences`)).find((f) => f.id === fence);
-    if (found) return fencePage(group, found);
+  if (group && limit) {
+    const [kind, page] = limit.startsWith("storage_") ? ["storage", storagePage] : ["fences", fencePage];
+    const found = (await api(`groups/${id}/${kind}`)).find((l) => l.id === limit);
+    if (found) return page(group, found);
   }
   if (group) return groupPage(group);
   return [
@@ -152,7 +153,7 @@ async function groups(id, fence) {
 
 async function groupPage(group) {
   const base = `groups/${group.id}`;
-  const [unapproved, rules, fences, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/versions`)]);
+  const [unapproved, rules, fences, storage, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/versions`)]);
   const open = unapproved.filter((f) => !f.denied);
   const allow = (matches, note) => ({ action: "allow", note, ...matches });
   const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
@@ -208,12 +209,20 @@ async function groupPage(group) {
     table(["Fence", "Limits", "Effect", ""], fences.map((f) => [
       [button(f.body.name, () => go("groups", `${group.id}/${f.id}`), "quiet"), el("span", { className: "sub" }, `${f.body.programs.map(programText).join(", ")}${f.body.children ? ", and what they start" : ""}`)],
       Object.keys(LIMITS).filter((kind) => f.body[kind]).map((kind) => describeLimit(kind, f.body[kind])),
-      f.body.watch ? tag("Only watches", "warn") : group.mode === "enforce" ? tag("Refuses", "good") : tag("Watches until blocking is on", "warn"),
+      effectTag(f.body, group),
       can("approver") && el("div", { className: "actions" }, button("Change", () => editFence(base, f)),
         button("Remove", async () => {
           if (await ask(`Remove the fence ${f.body.name}?`, "The programs inside it will be able to do anything that an approved program can.", [], "Remove")) act(() => api(`fences/${f.id}/revoke`, {}), "Fence removed.");
         })),
     ]), "No fences. Approved programs can do anything."),
+    el("div", { className: "bar" }, el("h2", {}, "USB drives and network shares"), can("approver") && button("New storage rule", () => editStorage(base))),
+    table(["Rule", "What it refuses", "Effect", ""], storage.map((r) => [
+      button(r.body.name, () => go("groups", `${group.id}/${r.id}`), "quiet"), describeStorage(r.body), effectTag(r.body, group),
+      can("approver") && el("div", { className: "actions" }, button("Change", () => editStorage(base, r)),
+        button("Remove", async () => {
+          if (await ask(`Remove the storage rule ${r.body.name}?`, "What it refuses will be possible again, unless another rule refuses it too.", [], "Remove")) act(() => api(`storage/${r.id}/revoke`, {}), "Storage rule removed.");
+        })),
+    ]), "No storage rules. Programs can use every USB drive and network share."),
     el("h2", {}, "Policy versions"),
     table(["Version", "Change", "Published", ""], versions.map((v, i) => [v.version, v.reason, [date(v.created_at), el("span", { className: "sub" }, `by ${v.created_by}`)],
       i > 0 && can("admin") && button("Go back to this", async () => {
@@ -244,6 +253,9 @@ async function addWindowsRules(base, rules) {
   const chosen = answer && groups.filter((_, at) => answer[at]).flat();
   if (chosen?.length) act(() => api(`${base}/rules`, { rules: chosen }), "Rules added. Computers get them at their next check-in.");
 }
+
+const effectTag = (limit, group) => limit.watch ? tag("Only watches", "warn")
+  : group.mode === "enforce" ? tag("Refuses", "good") : tag("Watches until blocking is on", "warn");
 
 // ---- fences ----
 
@@ -302,6 +314,79 @@ async function fencePage(group, fence) {
     table(["What", "By", "Result", "Computers", "Times", "Last"], events.map((e) => [
       [`${DEEDS[e.deed] ?? e.deed} `, el("span", { className: "path" }, e.target), e.started?.name && el("span", { className: "sub" }, `Recorded name ${e.started.name}`)],
       el("span", { className: "path" }, e.program), e.blocked ? tag("Refused", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen)]),
+    "Nothing so far."),
+  ];
+}
+
+// ---- storage rules ----
+
+const PLACES = { drives: "USB drives", shares: "network shares" };
+const REFUSES = { changes: "Changing files", everything: "Reading and changing files" };
+const PARTS = { drives: "drive", shares: "share" };
+
+// One exception as a line of text, such as "drive 4C53 + person CORP\\Backup".
+const exceptionText = (on, e) => [e.place && `${PARTS[on]} ${e.place}`, e.person && `person ${e.person}`,
+  e.program && `program ${programText(e.program)}`].filter(Boolean).join(" + ");
+
+function parseException(on, line) {
+  const exception = {};
+  for (const part of line.split(" + ")) {
+    const [, word, value] = part.trim().match(/^(\S+)\s+(.+)$/) ?? [];
+    const key = { [PARTS[on]]: "place", person: "person", program: "program" }[word?.toLowerCase()];
+    if (!key || key in exception) throw new Error(`"${line}" is not an exception. Start each part with ${PARTS[on]}, person or program, and put " + " between parts.`);
+    exception[key] = key === "program" ? parseProgram(value) : value;
+  }
+  return exception;
+}
+
+function describeStorage(rule) {
+  const sub = (text) => el("span", { className: "sub" }, text);
+  return [`${REFUSES[rule.refuse]} on ${rule.places.length ? `these ${PLACES[rule.on]}` : `all ${PLACES[rule.on]}`}`,
+    rule.places.length > 0 && sub(rule.places.join(", ")),
+    rule.people.length > 0 && sub(`Only for ${rule.people.join(", ")}`),
+    rule.except.length > 0 && sub(`Except ${rule.except.map((e) => exceptionText(rule.on, e)).join("; ")}`)];
+}
+
+async function editStorage(base, old) {
+  const body = old?.body ?? { name: "", on: "drives", refuse: "changes", places: [], people: [], except: [], watch: true };
+  const answer = await ask(old ? "Change the storage rule" : "New storage rule",
+    "A storage rule refuses the use of files on USB drives or network shares. Let it only watch at first, and see what it would refuse. One item per line.",
+    [["name", "Name", { maxLength: 100, value: body.name }],
+      ["on", "It is about", { value: body.on, options: [["drives", "USB drives, memory cards and discs"], ["shares", "Network shares"]] }],
+      ["refuse", "It refuses", { value: body.refuse, options: Object.entries(REFUSES) }],
+      ["places", "Only these drives, by serial number, or these shares, such as \\\\server\\share. Empty means all", { rows: 2, required: false, value: body.places.join("\n") }],
+      ["people", "Only these users and groups, such as CORP\\Interns. Empty means everyone", { rows: 2, required: false, value: body.people.join("\n") }],
+      ["except", "Exceptions, such as: drive 4C530001 + person CORP\\Backup + program robocopy.exe. All parts of a line must match. For shares, write share \\\\server\\share", { rows: 3, required: false, value: body.except.map((e) => exceptionText(body.on, e)).join("\n") }],
+      ["watch", "Only watch, refuse nothing", { type: "checkbox", required: false, checked: body.watch }]], old ? "Save changes" : "Add rule");
+  if (!answer) return;
+  act(async () => {
+    const rule = { name: answer.name, on: answer.on, refuse: answer.refuse, places: lines(answer.places), people: lines(answer.people),
+      except: lines(answer.except).map((line) => parseException(answer.on, line)), watch: answer.watch === "on" };
+    await api(`${base}/storage`, { rule, replaces: old?.id });
+  }, "Storage rule saved. Computers get it at their next check-in.");
+}
+
+// Adds an exception for one drive to the rule.
+async function allowDrive(group, rule, drive) {
+  if (!await ask("Allow this drive?", `The rule ${rule.body.name} will leave alone every drive with the serial number ${drive.serial}. Cheap drives can share a number, and a number can be copied.`, [], "Allow drive")) return;
+  act(async () => {
+    const { id } = await api(`groups/${group.id}/storage`, { rule: { ...rule.body, except: [...rule.body.except, { place: drive.serial }] }, replaces: rule.id });
+    history.replaceState(null, "", `#groups/${group.id}/${id}`);
+  }, "Drive allowed. Computers get it at their next check-in.");
+}
+
+async function storagePage(group, rule) {
+  const events = await api(`storage/${rule.id}/events`);
+  return [
+    button(group.name, () => go("groups", group.id), "quiet"),
+    el("h1", {}, rule.body.name),
+    el("p", { className: "lead" }, "What this rule refused, or would have refused. Things that a later change allows are left out, unless they depend on who is in a group."),
+    table(["What", "By", "Result", "Computers", "Times", "Last", ""], events.map((e) => [
+      [`${DEEDS[e.access]} `, el("span", { className: "path" }, e.target),
+        e.drive && el("span", { className: "sub" }, `${e.drive.name || "Unnamed drive"}, ${e.drive.serial ? `serial number ${e.drive.serial}` : "no serial number"}`)],
+      [e.person || "Unknown user", el("span", { className: "sub" }, e.program)],
+      e.blocked ? tag("Refused", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen),
+      can("approver") && e.drive?.serial && button("Allow drive", () => allowDrive(group, rule, e.drive))]),
     "Nothing so far."),
   ];
 }

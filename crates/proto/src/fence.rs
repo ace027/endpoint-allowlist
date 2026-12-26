@@ -143,7 +143,7 @@ pub(crate) fn plain_name(name: &str) -> String {
 }
 
 impl Program {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.name.is_some() || self.sha256.is_some() || self.signer.is_some(),
             "a program needs a name, a hash or a signer"
@@ -186,7 +186,7 @@ impl Program {
 ///
 /// Nothing lies below a pattern such as `*.pdf`, or a folder with that ending
 /// could hold anything.
-fn covers(pattern: &str, name: &str) -> bool {
+pub(crate) fn covers(pattern: &str, name: &str) -> bool {
     let is_folder = !pattern.rsplit('\\').next().unwrap_or(pattern).contains('*');
     let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
     let name: Vec<char> = name.to_lowercase().chars().collect();
@@ -218,7 +218,7 @@ fn covers(pattern: &str, name: &str) -> bool {
 
 /// The other names under which the same file can be reached. Another data stream
 /// in a file counts as that file.
-fn file_names(path: &str) -> Vec<String> {
+pub(crate) fn file_names(path: &str) -> Vec<String> {
     let start = path.find(':').map_or(0, |colon| match colon {
         1 => 2,
         _ => colon,
