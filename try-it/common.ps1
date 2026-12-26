@@ -12,11 +12,13 @@ function Test-Administrator {
     $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-# Starts a program and stops the script if that goes wrong.
+# Starts a program and stops the script if that goes wrong. It has no named
+# parameters, or PowerShell would take the program's own ones for them.
 function Invoke-Program {
-    param([string]$Program, [Parameter(ValueFromRemainingArguments)][string[]]$Rest)
-    & $Program @Rest
-    if ($LASTEXITCODE) { throw "$Program ended with $LASTEXITCODE" }
+    $program = $args[0]
+    $rest = @($args | Select-Object -Skip 1)
+    & $program @rest
+    if ($LASTEXITCODE) { throw "$program ended with $LASTEXITCODE" }
 }
 
 function Connect-Server([string]$Token) {
