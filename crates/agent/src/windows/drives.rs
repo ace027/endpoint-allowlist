@@ -250,7 +250,7 @@ mod images {
                     Err(error) => println!("{error:#}"),
                 }
                 for access in [0, GENERIC_READ] {
-                    for flags in [1u32, 2, 3, 8, 9] {
+                    for flags in [1i32, 0, 3] {
                         raw(&path, access, flags);
                     }
                 }
@@ -259,7 +259,7 @@ mod images {
         }
     }
 
-    fn raw(path: &str, access: u32, flags: u32) {
+    fn raw(path: &str, access: u32, flags: i32) {
         let Ok(volume) = open(path, access) else { return println!("cannot open") };
         let mut buffer = vec![0u64; 4096];
         let mut used = 0;
