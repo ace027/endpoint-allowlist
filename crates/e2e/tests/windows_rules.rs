@@ -40,7 +40,7 @@ fn run(program: &str, arguments: &str) -> Option<i32> {
         Err(error) => panic!("{program}: {error}"),
     };
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(20) {
+    while started.elapsed() < PATIENCE {
         if let Some(status) = child.try_wait().unwrap() {
             return Some(status.code().unwrap());
         }
@@ -108,7 +108,11 @@ async fn windows_works_and_its_risky_tools_do_not() {
     let running = agent.start();
     lab.settled("watching").await;
     // What is typed into PowerShell needs a rule of its own.
-    run(SHELL, POWERSHELL);
+    for (program, arguments) in &ordinary {
+        let started = Instant::now();
+        let code = run(program, arguments);
+        println!("  {program}: {code:?} after {:.1?}", started.elapsed());
+    }
     lab.sees(POWERSHELL).await;
     lab.learn_postgres().await;
     let extra: Vec<Value> = lab
@@ -127,8 +131,9 @@ async fn windows_works_and_its_risky_tools_do_not() {
     lab.settled("blocking").await;
     let mut wrong = vec![];
     for (program, arguments) in &ordinary {
+        let started = Instant::now();
         let code = run(program, arguments);
-        println!("  {program} {arguments}: {code:?}");
+        println!("  {program}: {code:?} after {:.1?}", started.elapsed());
         if code != Some(0) {
             wrong.push(format!("{program} {arguments}: {code:?}"));
         }

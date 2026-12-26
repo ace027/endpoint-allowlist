@@ -232,11 +232,16 @@ async function addWindowsRules(base, rules) {
     missing = (await api("rules/windows")).filter((rule) => !rules.some((known) => same(rule, known.body)));
   } catch (error) { return notify(error.message, "bad"); }
   if (!missing.length) return notify("This group has all the Windows rules.", "good");
-  const label = (rule) => [rule.action === "allow" ? `Allow ${rule.signer.publisher}` : `Refuse ${rule.name}`, el("span", { className: "sub" }, rule.note)];
+  // One box for each reason. The rules can be removed one by one later.
+  const groups = Object.values(Object.groupBy(missing, (rule) => rule.action + rule.note));
+  const label = (group) => {
+    const names = [...new Set(group.map((rule) => rule.kind === "name" ? rule.name : `files signed by ${rule.signer.publisher}`))];
+    return el("span", {}, `${group[0].action === "allow" ? "Allow" : "Refuse"} ${names.join(", ")}`, el("span", { className: "sub" }, group[0].note));
+  };
   const answer = await ask("Add Windows rules",
-    "These allow Windows itself and refuse tools in it that can run other code. Leave out what your people need.",
-    missing.map((rule, at) => [String(at), el("span", {}, label(rule)), { type: "checkbox", required: false, checked: true }]), "Add rules");
-  const chosen = answer && missing.filter((_, at) => answer[at]);
+    "These allow Windows itself and refuse tools that can run other code. Leave out what your people need.",
+    groups.map((group, at) => [String(at), label(group), { type: "checkbox", required: false, checked: true }]), "Add rules");
+  const chosen = answer && groups.filter((_, at) => answer[at]).flat();
   if (chosen?.length) act(() => api(`${base}/rules`, { rules: chosen }), "Rules added. Computers get them at their next check-in.");
 }
 

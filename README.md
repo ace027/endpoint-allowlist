@@ -53,9 +53,36 @@ by the name inside the program.
 - Command lines are sent to the server. They can hold passwords.
 
 **Not covered:** other languages (Python, Node, Java and so on), Office macros,
-and approved programs that can run other code, such as `msbuild`, `regsvr32`,
-`rundll32` and `installutil`. Leave those without an allow rule, or add a deny
-rule. An approved script can also fetch and run other code.
+and approved programs that can run other code. The rules for Windows below refuse
+the best known of those. An approved script can also fetch and run other code.
+
+## Rules for Windows
+
+"Add Windows rules" on a group's page offers ready-made rules
+(`crates/server/src/windows_rules.json`). They do two things:
+
+- **Allow Windows, Windows Defender and the shared Visual C++ libraries** by
+  their signers. Most of Windows is signed in Windows' own catalogs, so the agent
+  looks there as well as in the file. That keeps Microsoft's other programs, such
+  as Office, out of these rules.
+- **Refuse tools that can run other people's code**, such as `msbuild`, `mshta`
+  and `wmic`. Most are on [Microsoft's recommended block list][blocklist]. These
+  rules go by the name recorded in the file, so a renamed copy is refused too. A
+  signed file cannot change that name without losing its signature.
+
+A deny rule always wins. To let people use one of these tools, remove its rule.
+
+**What these rules leave to you:**
+
+- Drivers from other makers, Store apps, Microsoft Edge, and a few libraries for
+  Windows Defender's AI features. Learning mode lists them.
+- `regsvr32` and `rundll32` stay allowed, because Windows needs them. The
+  libraries that they load are checked, but `regsvr32` can also run a script from
+  the internet. A fence without network access stops that.
+- .NET keeps ready-compiled copies of its libraries on each computer, unsigned and
+  different everywhere. They are refused, and .NET then uses the signed originals.
+
+[blocklist]: https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/applications-that-can-bypass-appcontrol
 
 ## Fences
 
