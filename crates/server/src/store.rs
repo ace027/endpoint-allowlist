@@ -554,6 +554,18 @@ impl Store {
                 note: format!("approved request for {path}"),
             };
             lock_group(&mut tx, &group).await?;
+            let denied: Vec<(Json<Rule>,)> = sqlx::query_as(
+                "SELECT body FROM rules
+                 WHERE group_id=$1 AND revoked_at IS NULL AND body->>'action' = 'deny'",
+            )
+            .bind(&group)
+            .fetch_all(&mut *tx)
+            .await?;
+            if denied.iter().any(|(rule,)| rule.covers(&file)) {
+                return Err(bad(
+                    "a deny rule covers this file, so remove that rule first or deny the request",
+                ));
+            }
             rule_id = Some(insert_rule(&mut tx, actor, &group, rule).await?);
         }
         let status = if approve.is_some() {

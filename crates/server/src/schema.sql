@@ -86,6 +86,8 @@ CREATE TABLE IF NOT EXISTS files (
   path       text NOT NULL,
   first_seen timestamptz NOT NULL DEFAULT now()
 );
+-- What its maker recorded in it. Deny rules can go by this.
+ALTER TABLE files ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT '';
 
 -- One row per computer, file and outcome, with a count. It grows with the number
 -- of different files, not with how often they run.

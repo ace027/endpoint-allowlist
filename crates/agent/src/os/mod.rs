@@ -10,12 +10,13 @@ use anyhow::{Context, Result};
 use proto::policy::File;
 use sha2::{Digest, Sha256};
 
+use crate::version;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    Permissions, can_search_catalogs, enable_privilege, original_name, protect_folder, signers,
-    wide,
+    Permissions, can_search_catalogs, enable_privilege, protect_folder, signers, wide,
 };
 
 #[cfg(not(windows))]
@@ -58,6 +59,7 @@ pub fn inspect(path: &Path) -> Result<File> {
     let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     Ok(File {
         sha256: hash(&mut file)?,
+        name: version::original_name(&mut file).unwrap_or_default(),
         signers: signers(&mut file, path, true),
     })
 }

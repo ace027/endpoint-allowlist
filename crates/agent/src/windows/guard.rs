@@ -28,6 +28,7 @@ use crate::{
     judge::Judge,
     os,
     run::{Driver as Told, Shared, lock, log},
+    version,
 };
 
 /// Checking one file can start others, for example when the certificate service
@@ -325,7 +326,11 @@ fn check(shared: &Shared, mut file: std::fs::File, path: &Path, script: bool) ->
     }
     Ok(Checked {
         of_windows: !complete && belongs_to_windows(&file),
-        file: File { sha256, signers },
+        file: File {
+            sha256,
+            name: version::original_name(&mut file).unwrap_or_default(),
+            signers,
+        },
         complete,
         harmless,
     })

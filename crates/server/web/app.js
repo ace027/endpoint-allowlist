@@ -153,14 +153,17 @@ async function groups(id, fence) {
 async function groupPage(group) {
   const base = `groups/${group.id}`;
   const [unapproved, rules, fences, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/versions`)]);
+  const open = unapproved.filter((f) => !f.denied);
   const allow = (matches, note) => ({ action: "allow", note, ...matches });
   const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
   const setMode = (mode, text) => async () => {
     if (await ask(`Switch to ${MODES[mode][0].toLowerCase()}?`, text, [], "Switch")) act(() => api(`${base}/mode`, { mode }), "Mode changed.");
   };
-  const describe = (rule) => rule.kind === "hash"
+  const describe = (rule) => rule.kind === "name"
+    ? [`Any program recorded as ${rule.name}`, rule.note && el("span", { className: "sub" }, rule.note)]
+    : rule.kind === "hash"
     ? [el("span", { className: "path" }, rule.note || "One file"), el("span", { className: "sub" }, `SHA-256 ${rule.sha256}`)]
-    : [`Anything signed by ${rule.signer.publisher}`, el("span", { className: "sub" }, `Issuer ${rule.signer.issuer_tbs}`)];
+    : [`Anything signed by ${rule.signer.publisher}`, rule.note && el("span", { className: "sub" }, rule.note), el("span", { className: "sub" }, `Issuer ${rule.signer.issuer_tbs}`)];
   return [
     button("All groups", () => go("groups"), "quiet"),
     el("div", { className: "bar" }, el("h1", {}, group.name), modeTag(group.mode), group.lab && tag("Lab"), group.protect && tag("Tamper protection", "good"), `Policy version ${group.current_version}`),
@@ -183,21 +186,21 @@ async function groupPage(group) {
         } catch (error) { notify(error.message, "bad"); }
       })),
     el("h2", {}, "Programs without a rule"),
-    can("approver") && unapproved.length > 1 && el("div", { className: "bar" }, button(`Approve all ${unapproved.length} files`, async () => {
+    can("approver") && open.length > 1 && el("div", { className: "bar" }, button(`Approve all ${open.length} files`, async () => {
       if (!await ask("Approve everything in this list?", "Do this only for a baseline you trust. Each file gets its own rule.", [], "Approve all")) return;
       act(async () => {
-        await api(`${base}/rules`, { rules: unapproved.map(hashRule) });
+        await api(`${base}/rules`, { rules: open.map(hashRule) });
       }, "Baseline approved.");
     })),
     table(["Program", "Computers", "Times run", "Last run", ""], unapproved.slice(0, 200).map((f) => [
       [el("span", { className: "path" }, f.path), el("span", { className: "sub" }, publisher(f.signers) ? `Signed by ${publisher(f.signers)}` : "Not signed"), el("span", { className: "sub" }, `SHA-256 ${f.sha256}`)],
       f.devices, f.runs, date(f.last_seen),
-      can("approver") && el("div", { className: "actions" },
+      f.denied ? tag("Refused by a rule", "bad") : can("approver") && el("div", { className: "actions" },
         button("Approve file", () => act(() => api(`${base}/rules`, { rules: [hashRule(f)] }), "File approved.")),
         publisher(f.signers) && button("Approve publisher", () => act(() => api(`${base}/rules`, { rules: [allow({ kind: "publisher", signer: f.signers[0] }, "")] }), "Publisher approved."))),
     ]), "Every program seen in this group has a rule."),
     unapproved.length > 200 && el("p", { className: "lead" }, `Showing the 200 most common of ${unapproved.length}.`),
-    el("h2", {}, "Rules"),
+    el("div", { className: "bar" }, el("h2", {}, "Rules"), can("approver") && button("Add Windows rules", () => addWindowsRules(base, rules))),
     table(["Rule", "Effect", "Added", ""], rules.map((r) => [describe(r.body), tag(r.body.action === "allow" ? "Allow" : "Deny", r.body.action === "allow" ? "good" : "bad"),
       [date(r.created_at), el("span", { className: "sub" }, `by ${r.created_by}`)],
       can("approver") && button("Remove", () => act(() => api(`rules/${r.id}/revoke`, {}), "Rule removed."))]), "No rules yet. Everything counts as unapproved."),
@@ -217,6 +220,24 @@ async function groupPage(group) {
         if (await ask(`Go back to version ${v.version}?`, "Its rules are published again as a new version. This never makes the group stricter.", [], "Go back")) act(() => api(`${base}/rollback`, { version: v.version }), "Rolled back.");
       })]), ""),
   ];
+}
+
+// Offers the ready-made rules that the group does not have yet.
+async function addWindowsRules(base, rules) {
+  const same = (a, b) => a.action === b.action && a.kind === b.kind && (a.kind === "name" ? a.name.toLowerCase() === b.name.toLowerCase()
+    : a.kind === "hash" ? a.sha256 === b.sha256
+      : a.signer.publisher === b.signer.publisher && a.signer.issuer_tbs === b.signer.issuer_tbs);
+  let missing;
+  try {
+    missing = (await api("rules/windows")).filter((rule) => !rules.some((known) => same(rule, known.body)));
+  } catch (error) { return notify(error.message, "bad"); }
+  if (!missing.length) return notify("This group has all the Windows rules.", "good");
+  const label = (rule) => [rule.action === "allow" ? `Allow ${rule.signer.publisher}` : `Refuse ${rule.name}`, el("span", { className: "sub" }, rule.note)];
+  const answer = await ask("Add Windows rules",
+    "These allow Windows itself and refuse tools in it that can run other code. Leave out what your people need.",
+    missing.map((rule, at) => [String(at), el("span", {}, label(rule)), { type: "checkbox", required: false, checked: true }]), "Add rules");
+  const chosen = answer && missing.filter((_, at) => answer[at]);
+  if (chosen?.length) act(() => api(`${base}/rules`, { rules: chosen }), "Rules added. Computers get them at their next check-in.");
 }
 
 // ---- fences ----

@@ -6,6 +6,7 @@ mod admin_api;
 pub mod audit;
 mod device_api;
 mod error;
+pub mod rule_sets;
 pub mod store;
 
 use std::{sync::Arc, time::Duration};
