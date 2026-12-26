@@ -16,7 +16,7 @@ jobs:
   # test-signing on, so a driver signed with a certificate made here can load.
   driver:
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 40
     defaults: { run: { shell: pwsh } }
     steps:
       - uses: actions/checkout@v7
@@ -41,7 +41,10 @@ jobs:
         run: ./scripts/load-test-driver.ps1
       - name: Test
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        run: cargo test --workspace --locked --test driver -- --ignored --nocapture
+        # The driver test comes last, because it ends by unloading the driver.
+        run: |
+          cargo test --workspace --locked --test scripts -- --ignored --nocapture; $scripts = $LASTEXITCODE
+          cargo test --workspace --locked --test driver -- --ignored --nocapture; if ($scripts -or $LASTEXITCODE) { exit 1 }
       # Driver Verifier makes Windows check the driver's memory, locks and calls,
       # and stops the machine at the first mistake.
       - name: Test again under Driver Verifier
@@ -50,9 +53,10 @@ jobs:
           verifier.exe /volatile /flags 0x9BB /adddriver allowlist.sys
           verifier.exe /query
           fltmc.exe load allowlist; if ($LASTEXITCODE) { exit 1 }
+          cargo test --workspace --locked --test scripts -- --ignored --nocapture; $scripts = $LASTEXITCODE
           cargo test --workspace --locked --test driver -- --ignored --nocapture; $tests = $LASTEXITCODE
           verifier.exe /query
-          exit $tests
+          if ($scripts -or $tests) { exit 1 }
       # The last test installs the driver itself, so the hand-made service goes.
       - name: Test the installer and tamper protection
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }

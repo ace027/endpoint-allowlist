@@ -2,6 +2,8 @@
 //! the policy does not allow, carries access requests, and on Windows answers
 //! the kernel driver.
 
+#[cfg_attr(not(windows), expect(dead_code))]
+mod commands;
 mod events;
 mod judge;
 mod os;

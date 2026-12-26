@@ -8,7 +8,7 @@ computer, by design, and it is not ready to be installed on one.**
 
 | Part | Folder | What it does |
 | --- | --- | --- |
-| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program or library before Windows loads it. |
+| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs. |
 | Agent | `crates/agent` | Answers the driver from the signed policy, reports what ran, carries access requests. |
 | Server | `crates/server` | Stores rules, signs policies, takes check-ins, serves the admin screen. Needs PostgreSQL. |
 | Shared | `crates/proto`, `crates/driver-abi` | Policy rules, signatures, and the messages between the parts. |
@@ -18,13 +18,44 @@ computer, by design, and it is not ready to be installed on one.**
 
 A group of computers is in one of three modes.
 
-- **Learning** records programs that no rule covers. Nothing is blocked.
+- **Learning** records programs and scripts that no rule covers. Nothing is blocked.
 - **Audit** records what would have been blocked. Nothing is blocked.
 - **Enforce** blocks everything without an allow rule.
 
 Enforce needs four things to agree: the database only accepts it for a lab group,
 only computers enrolled with `--lab` can join one, the agent ignores it
 elsewhere, and the driver refuses it unless Windows is in test-signing mode.
+
+## Scripts
+
+A script needs approval too, by hash or by its signer. The driver has it checked
+when one of these opens it:
+
+| Program | Scripts |
+| --- | --- |
+| Command prompt | `.bat` `.cmd` |
+| PowerShell 5 and 7, and its editor | `.ps1` `.psm1` `.psd1` `.ps1xml` `.cdxml` `.pssc` `.psrc` |
+| Windows Script Host | `.vbs` `.vbe` `.js` `.jse` `.wsf` `.wsh` `.wsc` `.sct` |
+| HTML applications (`mshta`) | the same, and `.hta` `.htm` `.html` |
+
+Copying or renaming one of these programs does not help, because the agent goes
+by the name inside the program.
+
+- **PowerShell without a script** needs approval as well: `-Command`,
+  `-EncodedCommand`, and an open prompt. Each command line is judged as a whole,
+  so one that changes every time cannot be approved. Put the code in a script and
+  use `-File`.
+- **Windows Script Host and HTML applications** are refused when the command line
+  names anything but one of the files above, such as a web address.
+- Commands typed into the command prompt are not checked. The programs that they
+  start are.
+- These programs also cannot copy or show an unapproved script. Others can.
+- Command lines are sent to the server. They can hold passwords.
+
+**Not covered:** other languages (Python, Node, Java and so on), Office macros,
+and approved programs that can run other code, such as `msbuild`, `regsvr32`,
+`rundll32` and `installutil`. Leave those without an allow rule, or add a deny
+rule. An approved script can also fetch and run other code.
 
 ## Try it without a driver
 

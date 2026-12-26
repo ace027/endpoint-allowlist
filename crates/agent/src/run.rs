@@ -29,7 +29,7 @@ pub struct Shared {
     judge: RwLock<Arc<Judge>>,
     pub events: Mutex<Pending>,
     /// Files the driver asked about that could not be read.
-    pub unreadable: Mutex<Vec<String>>,
+    unreadable: Mutex<Vec<String>>,
     driver: Mutex<Driver>,
     #[cfg(windows)]
     pub known: crate::windows::known::Known,
@@ -113,11 +113,21 @@ impl Shared {
         self.installed && judge.protect && !self.is_unlocked()
     }
 
+    #[cfg(windows)]
+    pub fn cannot_check(&self, what: String) {
+        const MAX: usize = 1000;
+        let mut unreadable = lock(&self.unreadable);
+        if unreadable.len() < MAX {
+            log(format!("cannot check {what}"));
+            unreadable.push(what);
+        }
+    }
+
     pub fn report(&self) -> Report {
         let unreadable = lock(&self.unreadable);
         let error = match unreadable.first() {
             Some(first) => format!(
-                "{} files could not be checked, such as {first}",
+                "{} files or commands could not be checked, such as {first}",
                 unreadable.len()
             ),
             None => String::new(),

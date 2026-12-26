@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -47,12 +47,87 @@ pub const FLAG_FILE_INDEX: u32 = 8;
 /// the agent included, may see different contents. Never allowed.
 pub const FLAG_TRANSACTED: u32 = 16;
 
-/// Asked before a file is mapped as executable code.
+/// The file was reached through a symbolic link with a script's name, and what
+/// the link leads to is not known yet. Never allowed.
+pub const FLAG_LINK: u32 = 32;
+/// The command line is missing or did not fit.
+pub const FLAG_NO_COMMAND: u32 = 64;
+
+/// A file is about to be mapped as executable code.
+pub const ASK_CODE: u32 = 1;
+/// A script host opened a script.
+pub const ASK_SCRIPT: u32 = 2;
+/// A program is starting. The path is the program's, and its command line
+/// follows the request in a [`StartRequest`].
+pub const ASK_START: u32 = 3;
+/// Which script host is this process? Only asked about a process that started
+/// while no agent was connected.
+pub const ASK_HOST: u32 = 4;
+
+/// Programs that run scripts, which are bits so that a script type can name
+/// several of them.
+pub const HOST_COMMAND_PROMPT: u32 = 1;
+pub const HOST_POWERSHELL: u32 = 2;
+pub const HOST_SCRIPT_HOST: u32 = 4;
+pub const HOST_HTML_APPLICATION: u32 = 8;
+
+const HTML: u32 = HOST_HTML_APPLICATION;
+const SCRIPT: u32 = HOST_SCRIPT_HOST | HOST_HTML_APPLICATION;
+
+/// The endings of the files that each host runs, in lower case.
+const SCRIPTS: [(&str, u32); 20] = [
+    ("bat", HOST_COMMAND_PROMPT),
+    ("cmd", HOST_COMMAND_PROMPT),
+    ("ps1", HOST_POWERSHELL),
+    ("psm1", HOST_POWERSHELL),
+    ("psd1", HOST_POWERSHELL),
+    // Both can hold PowerShell code.
+    ("ps1xml", HOST_POWERSHELL),
+    ("cdxml", HOST_POWERSHELL),
+    ("pssc", HOST_POWERSHELL),
+    ("psrc", HOST_POWERSHELL),
+    ("vbs", SCRIPT),
+    ("vbe", SCRIPT),
+    ("js", SCRIPT),
+    ("jse", SCRIPT),
+    ("wsf", SCRIPT),
+    ("wsh", SCRIPT),
+    ("wsc", SCRIPT),
+    ("sct", SCRIPT),
+    ("hta", HTML),
+    ("htm", HTML),
+    ("html", HTML),
+];
+
+/// The hosts that would run a file with this name. A name can hold a second one
+/// after a colon, for an extra data stream, and either one counts.
+pub fn hosts_of(name: &[u16]) -> u32 {
+    const DOT: u16 = b'.' as u16;
+    let is = |ending: &[u16], text: &str| {
+        ending.len() == text.len()
+            && ending.iter().zip(text.bytes()).all(|(unit, byte)| {
+                u8::try_from(*unit).is_ok_and(|u| u.eq_ignore_ascii_case(&byte))
+            })
+    };
+    let file = name.rsplit(|unit| *unit == u16::from(b'\\')).next();
+    file.unwrap_or(name)
+        .split(|unit| *unit == u16::from(b':'))
+        .filter(|part| part.contains(&DOT))
+        .filter_map(|part| part.rsplit(|unit| *unit == DOT).next())
+        .flat_map(|ending| SCRIPTS.iter().filter(move |(text, _)| is(ending, text)))
+        .fold(0, |hosts, (_, more)| hosts | more)
+}
+
+/// One question. [`ASK_START`] adds a command line after it.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VerdictRequest {
     pub version: u32,
     pub flags: u32,
+    /// One of the `ASK_*` values.
+    pub ask: u32,
+    /// Zero, except for [`ASK_START`].
+    pub command_units: u32,
     pub process_id: u64,
     /// The file's 64-bit index on its volume. The agent opens the file by path
     /// and must confirm it reached the same file.
@@ -64,11 +139,29 @@ pub struct VerdictRequest {
     pub path: [u16; MAX_PATH_UNITS],
 }
 
+/// Room for the longest command line that Windows allows.
+pub const MAX_COMMAND_UNITS: usize = 32_768;
+
+/// [`ASK_START`] comes in this longer form.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StartRequest {
+    pub request: VerdictRequest,
+    pub command: [u16; MAX_COMMAND_UNITS],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VerdictReply {
     pub version: u32,
     pub verdict: u32,
+    /// The `HOST_*` value of the program, or zero for any other program. Only
+    /// used for [`ASK_START`] and [`ASK_HOST`].
+    pub host: u32,
+    /// Always zero. It fills the reply up to a multiple of eight bytes, because
+    /// the agent sends it behind a header with that alignment, and the filter
+    /// manager refuses a reply of any other length.
+    pub reserved: u32,
 }
 
 /// Passed as the connection context on both ports. On the verdict port only
@@ -82,6 +175,34 @@ pub struct Hello {
     pub protect: u32,
 }
 
-const _: () = assert!(size_of::<VerdictRequest>() == 32 + MAX_PATH_UNITS * 2);
-const _: () = assert!(size_of::<VerdictReply>() == 8);
+const _: () = assert!(size_of::<VerdictRequest>() == 40 + MAX_PATH_UNITS * 2);
+const _: () =
+    assert!(size_of::<StartRequest>() == size_of::<VerdictRequest>() + MAX_COMMAND_UNITS * 2);
+const _: () = assert!(size_of::<VerdictReply>() == 16);
 const _: () = assert!(size_of::<Hello>() == 12);
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+
+    #[test]
+    fn script_names() {
+        let hosts = |name: &str| hosts_of(&name.encode_utf16().collect::<Vec<_>>());
+        for (name, expected) in [
+            (r"\a\Setup.BAT", HOST_COMMAND_PROMPT),
+            (r"\a\b.txt.ps1", HOST_POWERSHELL),
+            (r"\a\b.txt:c.ps1", HOST_POWERSHELL),
+            (r"\a\b.ps1:zone", HOST_POWERSHELL),
+            (r"\a\b.ps1::$DATA", HOST_POWERSHELL),
+            (r"\a\b.vbs", HOST_SCRIPT_HOST | HOST_HTML_APPLICATION),
+            (r"\a.bat\b.txt", 0),
+            (r"\a\bat", 0),
+            (r"\a\b.ps1x", 0),
+            ("", 0),
+        ] {
+            assert_eq!(hosts(name), expected, "{name}");
+        }
+    }
+}

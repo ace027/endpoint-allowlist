@@ -17,13 +17,31 @@ struct State {
     generation: AtomicU32,
     /// Set once the file has been mapped writable.
     never_remember: AtomicU32,
-    /// The epoch and generation for which the file was allowed, or zero. Epochs
-    /// start at one, so zero never matches.
-    allowed: AtomicU64,
+    /// The epoch and generation for which the file was allowed, or zero, for each
+    /// [`Use`]. Epochs start at one, so zero never matches.
+    allowed: [AtomicU64; 2],
 }
 
 fn pack(epoch: u32, generation: u32) -> u64 {
     (u64::from(epoch) << 32) | u64::from(generation)
+}
+
+/// What a file is about to be used for. The answers can differ: a signature on a
+/// program says nothing about a script hidden in the same file.
+#[derive(Clone, Copy)]
+pub enum Use {
+    /// Holds the protection and flags of the section, for the log only.
+    Code(u32),
+    Script,
+}
+
+impl Use {
+    fn index(self) -> usize {
+        match self {
+            Self::Code(_) => 0,
+            Self::Script => 1,
+        }
+    }
 }
 
 /// A counted reference to a file's state.
@@ -76,7 +94,7 @@ impl Stream {
             state.write(State {
                 generation: AtomicU32::new(0),
                 never_remember: AtomicU32::new(0),
-                allowed: AtomicU64::new(0),
+                allowed: [const { AtomicU64::new(0) }; 2],
             });
         }
         let created = Self(state);
@@ -131,13 +149,13 @@ impl Stream {
         self.changed();
     }
 
-    pub fn is_allowed(&self, epoch: u32) -> bool {
-        self.state().allowed.load(SeqCst) == pack(epoch, self.generation())
+    pub fn is_allowed(&self, using: Use, epoch: u32) -> bool {
+        self.state().allowed[using.index()].load(SeqCst) == pack(epoch, self.generation())
     }
 
-    pub fn remember_allowed(&self, epoch: u32, generation: u32) {
+    pub fn remember_allowed(&self, using: Use, epoch: u32, generation: u32) {
         if self.state().never_remember.load(SeqCst) == 0 {
-            self.state().allowed.store(pack(epoch, generation), SeqCst);
+            self.state().allowed[using.index()].store(pack(epoch, generation), SeqCst);
         }
     }
 }

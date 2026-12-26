@@ -40,7 +40,8 @@ const HRESULT_IO_PENDING: i32 = (0x8007_0000 | ERROR_IO_PENDING) as i32;
 #[repr(C)]
 struct Incoming {
     header: FILTER_MESSAGE_HEADER,
-    request: VerdictRequest,
+    /// The command line stays empty for most questions.
+    start: StartRequest,
 }
 
 #[repr(C)]
@@ -57,6 +58,8 @@ pub struct Driver(OwnedHandle);
 pub struct Question {
     id: u64,
     pub request: VerdictRequest,
+    /// The command line of a program that is starting, if there is one.
+    pub command: Option<Vec<u16>>,
 }
 
 fn connect(port: &str, mode: u32, protect: bool) -> Result<OwnedHandle> {
@@ -125,9 +128,13 @@ impl Driver {
                 ensure!(status >= 0, "{}", std::io::Error::from_raw_os_error(status));
             }
             let message = message.assume_init();
+            let request = message.start.request;
+            let length = (request.command_units as usize).min(MAX_COMMAND_UNITS);
+            let known = request.ask == ASK_START && request.flags & FLAG_NO_COMMAND == 0;
             Ok(Question {
                 id: message.header.MessageId,
-                request: message.request,
+                request,
+                command: known.then(|| message.start.command[..length].to_vec()),
             })
         }
     }
@@ -139,7 +146,7 @@ impl Driver {
     }
 
     /// The driver may have given up waiting, so a failure here is not an error.
-    pub fn answer(&self, question: &Question, allow: bool) {
+    pub fn answer(&self, question: &Question, allow: bool, host: u32) {
         let message = Outgoing {
             header: FILTER_REPLY_HEADER {
                 Status: 0,
@@ -148,6 +155,8 @@ impl Driver {
             reply: VerdictReply {
                 version: ABI_VERSION,
                 verdict: if allow { VERDICT_ALLOW } else { VERDICT_DENY },
+                host,
+                reserved: 0,
             },
         };
         // SAFETY: the message is as long as stated.
@@ -175,6 +184,9 @@ impl Question {
     pub fn open(&self, path: &Path) -> Result<File> {
         if self.request.flags & FLAG_TRANSACTED != 0 {
             bail!("opened inside a transaction");
+        }
+        if self.request.flags & FLAG_LINK != 0 {
+            bail!("a link with a script's name");
         }
         let mut name = OsString::from(r"\\?\GLOBALROOT");
         name.push(path);

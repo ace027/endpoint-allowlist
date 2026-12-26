@@ -3,11 +3,12 @@
 //! It is a file system minifilter. Windows maps every program and library
 //! through a section object, and tells filters before it creates one. For an
 //! executable section the driver asks the agent for a verdict and, in enforce
-//! mode only, refuses the mapping when the agent says no.
+//! mode only, refuses the mapping when the agent says no. Scripts that a script
+//! host opens, and programs that start with a command line, go the same way.
 //!
 //! The driver holds no policy and parses no input. It has five jobs: spot
-//! executable mappings, ask, remember an "allow" until the file changes, refuse
-//! a denied mapping, and get out of the way when the agent is gone.
+//! code and scripts, ask, remember an "allow" until the file changes, refuse
+//! what is denied, and get out of the way when the agent is gone.
 //!
 //! Safety limits built in:
 //! * It never blocks unless the agent has explicitly switched it to enforce.
@@ -21,6 +22,7 @@ mod context;
 mod ffi;
 mod ports;
 mod protect;
+mod scripts;
 
 use core::{
     ffi::c_void,
@@ -31,7 +33,7 @@ use core::{
 
 use driver_abi::{MODE_ENFORCE, MODE_OFF};
 
-use context::Stream;
+use context::{Stream, Use};
 use ffi::*;
 use ports::Answer;
 
@@ -62,7 +64,7 @@ pub unsafe extern "system" fn DriverEntry(
 ) -> NTSTATUS {
     // Callbacks are copied by the filter manager, so these may live on the stack.
     let operations = [
-        operation(MJ_CREATE, protect::before_open, Some(protect::after_open)),
+        operation(MJ_CREATE, before_open, Some(after_open)),
         operation(MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION, before_section, None),
         operation(MJ_WRITE, before_change, Some(after_change)),
         operation(MJ_PREPARE_MDL_WRITE, before_change, Some(after_change)),
@@ -105,6 +107,9 @@ pub unsafe extern "system" fn DriverEntry(
         status = unsafe { ports::open(filter) };
     }
     if status >= 0 {
+        status = scripts::start();
+    }
+    if status >= 0 {
         // SAFETY: as above.
         status = unsafe { FltStartFiltering(filter) };
     }
@@ -112,6 +117,7 @@ pub unsafe extern "system" fn DriverEntry(
         // SAFETY: undoes the registration above; nothing else uses it yet.
         unsafe {
             ports::close();
+            scripts::stop();
             protect::stop();
             FltUnregisterFilter(filter);
         }
@@ -129,6 +135,7 @@ unsafe extern "C" fn unload(flags: FLT_FILTER_UNLOAD_FLAGS) -> NTSTATUS {
     // unregistering waits for the callbacks still running.
     unsafe {
         ports::close();
+        scripts::stop();
         protect::stop();
         FltUnregisterFilter(FILTER.load(SeqCst));
     }
@@ -218,33 +225,92 @@ unsafe extern "C" fn before_section(
     let answer = decide(
         data,
         objects,
-        section.PageProtection | section.AllocationAttributes,
+        Use::Code(section.PageProtection | section.AllocationAttributes),
     );
     // The mode is read again here, so a switch away from enforce while a
     // program was waiting takes effect at once.
     if answer == Answer::Deny && MODE.load(SeqCst) == MODE_ENFORCE {
-        // SAFETY: a completed operation reports its result here.
-        unsafe {
-            (*data).IoStatus.__bindgen_anon_1.Status = STATUS_ACCESS_DENIED;
-            (*data).IoStatus.Information = 0;
-        }
-        return _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_COMPLETE;
+        return protect::refuse(data);
     }
     PASS
 }
 
+/// Why an opened file gets a second look, passed on in the completion context.
+const LOOK_FOR_PROTECTED: usize = 1;
+const LOOK_FOR_SCRIPT: usize = 2;
+
+/// Runs before Windows opens or creates a file.
+unsafe extern "C" fn before_open(
+    data: PFLT_CALLBACK_DATA,
+    objects: PCFLT_RELATED_OBJECTS,
+    completion: *mut PVOID,
+) -> FLT_PREOP_CALLBACK_STATUS {
+    let mut looks = match protect::check_open(data) {
+        protect::Open::Refuse => return protect::refuse(data),
+        protect::Open::LookAgain => LOOK_FOR_PROTECTED,
+        protect::Open::Pass => 0,
+    };
+    // SAFETY: the filter manager passes valid pointers for this operation.
+    unsafe {
+        if scripts::may_be_script(data, &*objects) {
+            looks |= LOOK_FOR_SCRIPT;
+        }
+        if looks == 0 {
+            return _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+        *completion = looks as PVOID;
+    }
+    _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_WITH_CALLBACK
+}
+
+/// Opens finish in the thread that asked for them, at a level where waiting is
+/// allowed.
+unsafe extern "C" fn after_open(
+    data: PFLT_CALLBACK_DATA,
+    objects: PCFLT_RELATED_OBJECTS,
+    completion: PVOID,
+    flags: FLT_POST_OPERATION_FLAGS,
+) -> FLT_POSTOP_CALLBACK_STATUS {
+    const DONE: FLT_POSTOP_CALLBACK_STATUS =
+        _FLT_POSTOP_CALLBACK_STATUS::FLT_POSTOP_FINISHED_PROCESSING;
+    const DRAINING: u32 = 1;
+    let looks = completion as usize;
+    if flags & DRAINING != 0 {
+        return DONE;
+    }
+    // SAFETY: the filter manager passes valid pointers for this operation, and
+    // the file object is the one that was just opened.
+    unsafe {
+        let refused = looks & LOOK_FOR_PROTECTED != 0 && protect::is_protected(data)
+            || looks & LOOK_FOR_SCRIPT != 0 && scripts::is_refused(data, &*objects);
+        if !refused {
+            return DONE;
+        }
+        if (*data).IoStatus.__bindgen_anon_1.Status == STATUS_REPARSE {
+            // Nothing is open yet. The description of the link belongs to this
+            // status and has to go with it.
+            ExFreePoolWithTag((*data).TagData.cast(), 0);
+            (*data).TagData = null_mut();
+        } else {
+            FltCancelFileOpen((*objects).Instance, (*objects).FileObject);
+        }
+    }
+    protect::refuse(data);
+    DONE
+}
+
 /// Uses a remembered "allow" when it still holds, and asks the agent if not.
-fn decide(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS, kind: u32) -> Answer {
+fn decide(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS, using: Use) -> Answer {
     let network = is_network(objects);
     let stream = Stream::get_or_create(objects);
     let mut answer = Answer::Deny;
     for _ in 0..MAX_ASKS {
         let epoch = EPOCH.load(SeqCst);
         let generation = stream.as_ref().map(|s| s.generation());
-        if !network && stream.as_ref().is_some_and(|s| s.is_allowed(epoch)) {
+        if !network && stream.as_ref().is_some_and(|s| s.is_allowed(using, epoch)) {
             return Answer::Allow;
         }
-        answer = ports::ask(data, objects, network, kind);
+        answer = ports::ask(data, objects, network, using);
         let Some(stream) = &stream else { break };
         if Some(stream.generation()) != generation {
             // Written while the agent was reading it. A file that never settles
@@ -255,7 +321,7 @@ fn decide(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS, kind: u32) ->
             continue;
         }
         if answer == Answer::Allow && !network && !has_writable_mapping(objects) {
-            stream.remember_allowed(epoch, generation.unwrap_or_default());
+            stream.remember_allowed(using, epoch, generation.unwrap_or_default());
         }
         break;
     }

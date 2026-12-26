@@ -1,6 +1,8 @@
 //! Answers the driver's questions.
 
 use std::{
+    io::{Read, Seek},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -11,6 +13,7 @@ use std::{
 };
 
 use anyhow::Result;
+use driver_abi::{ASK_HOST, ASK_SCRIPT, ASK_START, hosts_of};
 use proto::policy::{File, Mode};
 
 use super::{
@@ -18,6 +21,7 @@ use super::{
     known::belongs_to_windows,
 };
 use crate::{
+    commands::{self, Command},
     judge::Judge,
     os,
     run::{Driver as Told, Shared, lock, log},
@@ -26,7 +30,6 @@ use crate::{
 /// Checking one file can start others, for example when the certificate service
 /// loads a library, so there must always be a spare thread.
 const THREADS: usize = 16;
-const MAX_UNREADABLE: usize = 1000;
 
 fn wants_blocking(judge: &Judge) -> bool {
     judge.mode == Mode::Enforce
@@ -136,12 +139,80 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
 }
 
 fn answer(shared: &Shared, driver: &Driver, question: &Question) {
+    match question.request.ask {
+        ASK_HOST => {
+            // It started before this agent was there to stop it.
+            let host = question.path().map_or(0, |path| host(&path));
+            driver.answer(question, true, host);
+        }
+        ASK_START => answer_start(shared, driver, question),
+        _ => answer_file(shared, driver, question),
+    }
+}
+
+fn host(program: &Path) -> u32 {
+    os::original_name(&global(program)).map_or(0, |name| commands::host(&name))
+}
+
+/// The program itself is checked when Windows maps it. This is about code in the
+/// command line of a script host.
+fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
+    let judge = shared.judge();
+    let found = question
+        .path()
+        .ok_or_else(|| anyhow::anyhow!("no usable path"))
+        .and_then(|path| {
+            question.open(&path)?;
+            let host = host(&path);
+            // Nobody swapped the file while its name was being read.
+            question.open(&path)?;
+            Ok((host, path))
+        });
+    let (host, path) = match found {
+        Ok(found) => found,
+        Err(error) => {
+            driver.answer(question, !wants_blocking(&judge), 0);
+            let shown = question.path().unwrap_or_default();
+            shared.cannot_check(format!("the start of {} ({error:#})", shown.display()));
+            return;
+        }
+    };
+    let read = match &question.command {
+        Some(line) => commands::read(host, line),
+        None if host == 0 => Command::ScriptsOnly,
+        None => Command::Unknown("no command line"),
+    };
+    match read {
+        Command::ScriptsOnly => driver.answer(question, true, host),
+        Command::Code(file, shown) => {
+            let (run, outcome) = judge.outcome(&judge.decide(&file));
+            driver.answer(question, run, host);
+            if !run {
+                log(format!("blocked {shown}"));
+            }
+            if let Some(outcome) = outcome {
+                lock(&shared.events).see(file, shown, outcome);
+            }
+        }
+        Command::Unknown(why) => {
+            driver.answer(question, !wants_blocking(&judge), host);
+            let line = question.command.as_deref().unwrap_or_default();
+            let line = String::from_utf16_lossy(&line[..line.len().min(500)]);
+            shared.cannot_check(format!("{}: {why}: {line}", path.display()));
+        }
+    }
+}
+
+fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
     let judge = shared.judge();
     let path = question.path();
     let checked = path
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no usable path"))
-        .and_then(|path| check(shared, question.open(path)?, path));
+        .and_then(|path| {
+            let script = question.request.ask == ASK_SCRIPT;
+            check(shared, question.open(path)?, path, script)
+        });
     let shown = path.as_deref().map_or_else(
         || "a file without a path".into(),
         |path| path.to_string_lossy(),
@@ -151,7 +222,11 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
             file,
             complete,
             of_windows,
+            harmless,
         }) => {
+            if harmless {
+                return driver.answer(question, true, 0);
+            }
             let decision = judge.decide(&file);
             let (mut run, mut outcome) = judge.outcome(&decision);
             if !complete && !decision.allowed && decision.rule_id.is_none() {
@@ -165,8 +240,10 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
                     log(format!("allowed {shown}, a part of Windows, unchecked"));
                 }
             }
-            driver.answer(question, run);
-            if !run {
+            driver.answer(question, run, 0);
+            if !run && question.request.ask == ASK_SCRIPT {
+                log(format!("blocked {shown}, opened as a script"));
+            } else if !run {
                 log(format!(
                     "blocked {shown} (section {:#x})",
                     question.request.section
@@ -178,11 +255,8 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
         }
         Err(error) => {
             // What cannot be checked cannot be allowed.
-            driver.answer(question, !wants_blocking(&judge));
-            let mut unreadable = lock(&shared.unreadable);
-            if unreadable.len() < MAX_UNREADABLE {
-                unreadable.push(format!("{shown} ({error:#})"));
-            }
+            driver.answer(question, !wants_blocking(&judge), 0);
+            shared.cannot_check(format!("{shown} ({error:#})"));
         }
     }
 }
@@ -194,15 +268,29 @@ struct Checked {
     complete: bool,
     /// Whether an incomplete answer is about a part of Windows itself.
     of_windows: bool,
+    /// The test script that PowerShell writes for itself.
+    harmless: bool,
 }
 
-fn check(shared: &Shared, mut file: std::fs::File, path: &Path) -> Result<Checked> {
+fn check(shared: &Shared, mut file: std::fs::File, path: &Path, script: bool) -> Result<Checked> {
+    const PROBE: u64 = 200;
     let sha256 = os::hash(&mut file)?;
-    let (signers, complete) = shared.known.signers(&sha256, &mut file, &global(path));
+    let (mut signers, complete) = shared.known.signers(&sha256, &mut file, &global(path));
+    let mut harmless = false;
+    if script {
+        let mut start = vec![];
+        file.rewind()?;
+        (&file).take(PROBE + 1).read_to_end(&mut start)?;
+        if !commands::looks_like_text(&start) {
+            signers.clear();
+        }
+        harmless = start.len() as u64 <= PROBE && commands::is_powershell_probe(&start);
+    }
     Ok(Checked {
         of_windows: !complete && belongs_to_windows(&file),
         file: File { sha256, signers },
         complete,
+        harmless,
     })
 }
 
@@ -215,7 +303,10 @@ fn check_again(shared: &Shared, paths: &[PathBuf]) {
     for path in paths {
         let checked = std::fs::File::open(global(path))
             .map_err(Into::into)
-            .and_then(|file| check(shared, file, path));
+            .and_then(|file| {
+                let name: Vec<u16> = path.as_os_str().encode_wide().collect();
+                check(shared, file, path, hosts_of(&name) != 0)
+            });
         // A file that is gone by now has nothing left to report.
         let Ok(checked) = checked else { continue };
         let judge = shared.judge();

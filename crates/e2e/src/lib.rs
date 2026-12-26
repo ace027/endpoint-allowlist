@@ -6,7 +6,7 @@
 use std::{
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, Command, Output},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -316,6 +316,15 @@ impl Lab<'_> {
         .await;
     }
 
+    /// PostgreSQL starts itself again for every connection, also later on when a
+    /// test blocks, so that has to be learned too.
+    pub async fn learn_postgres(&self) {
+        self.admin.server.connect_again().await;
+        self.sees("postgres.exe").await;
+        // Its libraries can come in the next report.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+
     pub async fn add(&self, rules: Vec<Value>) {
         for rules in rules.chunks(1000) {
             let path = format!("groups/{}/rules", self.group);
@@ -390,6 +399,13 @@ impl Agent {
         text
     }
 
+    /// Starts the long-running agent, which answers the driver.
+    pub fn start(&self) -> Running {
+        let mut command = Command::new(agent_program());
+        command.arg("--dir").arg(self.folder.path()).arg("run");
+        Running(command.spawn().expect("start the agent"))
+    }
+
     /// Starts a program through the lab gate and returns its exit code.
     pub async fn exec(&self, program: &Path) -> i32 {
         let output = self.run(&["exec", program.to_str().unwrap()]).await;
@@ -400,6 +416,17 @@ impl Agent {
         let raw = std::fs::read(self.folder.path().join("state.json")).unwrap();
         let state: Value = serde_json::from_slice(&raw).unwrap();
         state["device_id"].as_str().unwrap().into()
+    }
+}
+
+/// A running agent. It is killed when a test fails, since one that is left behind
+/// goes on blocking the programs that clean up.
+pub struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.kill().expect("kill the agent");
+        self.0.wait().expect("wait for the agent");
     }
 }
 

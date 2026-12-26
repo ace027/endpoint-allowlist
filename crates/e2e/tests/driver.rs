@@ -8,7 +8,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -42,12 +42,6 @@ fn append(path: &Path, text: &str) {
 }
 
 const PATIENCE: Duration = Duration::from_secs(40);
-
-fn spawn_agent(agent: &Agent) -> Child {
-    let mut command = Command::new(e2e::agent_program());
-    command.arg("--dir").arg(agent.folder.path()).arg("run");
-    command.spawn().unwrap()
-}
 
 fn time_starts(what: &str, program: &Path) {
     let started = Instant::now();
@@ -89,7 +83,7 @@ async fn the_driver_learns_blocks_and_lets_go() {
     time_starts("without the agent", &approved);
 
     println!("Learning");
-    let mut running = spawn_agent(&agent);
+    let running = agent.start();
     lab.settled("watching").await;
     time_starts("watched", &approved);
     assert_eq!(
@@ -108,10 +102,7 @@ async fn the_driver_learns_blocks_and_lets_go() {
             .output()
             .unwrap();
     }
-    // PostgreSQL starts itself again for every connection, also later on when
-    // this test blocks, so that has to be learned too.
-    server.connect_again().await;
-    lab.sees("postgres.exe").await;
+    lab.learn_postgres().await;
     lab.sees("approved.exe").await;
     lab.sees("good-library.dll").await;
 
@@ -218,15 +209,14 @@ async fn the_driver_learns_blocks_and_lets_go() {
     assert_eq!(start(&game, &[]), None);
 
     println!("The agent is killed");
-    running.kill().unwrap();
-    running.wait().unwrap();
+    drop(running);
     until("blocking stops", PATIENCE, async || {
         start(&game, &[]) == RAN
     })
     .await;
 
     println!("The agent comes back");
-    let mut running = spawn_agent(&agent);
+    let running = agent.start();
     until("blocking starts", PATIENCE, async || {
         start(&game, &[]).is_none()
     })
@@ -243,8 +233,7 @@ async fn the_driver_learns_blocks_and_lets_go() {
         String::from_utf8_lossy(&unload.stdout)
     );
     assert_eq!(start(&game, &[]), RAN);
-    running.kill().unwrap();
-    running.wait().unwrap();
+    drop(running);
 
     let problems = &admin.get("devices").await[0]["last_error"];
     println!("Last problem reported: {problems}");

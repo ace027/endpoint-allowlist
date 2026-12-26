@@ -80,7 +80,7 @@ fn image() -> &'static [u16] {
 
 /// # Safety
 /// `text` must describe a live buffer that outlives the result.
-unsafe fn units<'a>(text: &UNICODE_STRING) -> &'a [u16] {
+pub unsafe fn units<'a>(text: &UNICODE_STRING) -> &'a [u16] {
     if text.Buffer.is_null() {
         return &[];
     }
@@ -88,12 +88,17 @@ unsafe fn units<'a>(text: &UNICODE_STRING) -> &'a [u16] {
     unsafe { slice::from_raw_parts(text.Buffer, text.Length as usize / 2) }
 }
 
-/// Runs `use_name` with the current process's program file.
 fn with_current_image<T>(use_name: impl FnOnce(&[u16]) -> T) -> Option<T> {
+    // SAFETY: the current process stays while this thread is in it.
+    with_image(unsafe { IoGetCurrentProcess() }, use_name)
+}
+
+/// Runs `use_name` with the process's program file.
+pub fn with_image<T>(process: PEPROCESS, use_name: impl FnOnce(&[u16]) -> T) -> Option<T> {
     let mut name: PUNICODE_STRING = null_mut();
     // SAFETY: the name is allocated by the call and freed below.
     unsafe {
-        let status = SeLocateProcessImageName(IoGetCurrentProcess().cast(), &mut name);
+        let status = SeLocateProcessImageName(process.cast(), &mut name);
         if status < 0 || name.is_null() {
             return None;
         }
@@ -196,14 +201,15 @@ pub fn refuse(data: PFLT_CALLBACK_DATA) -> FLT_PREOP_CALLBACK_STATUS {
     _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_COMPLETE
 }
 
+pub enum Open {
+    Pass,
+    Refuse,
+    /// The path is only known once the file is open.
+    LookAgain,
+}
+
 /// Refuses to open a protected file for anything but reading.
-pub unsafe extern "C" fn before_open(
-    data: PFLT_CALLBACK_DATA,
-    _objects: PCFLT_RELATED_OBJECTS,
-    _completion: *mut PVOID,
-) -> FLT_PREOP_CALLBACK_STATUS {
-    const PASS: FLT_PREOP_CALLBACK_STATUS =
-        _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
+pub fn check_open(data: PFLT_CALLBACK_DATA) -> Open {
     // Writing data or attributes, deleting, changing permissions or the owner,
     // and the requests that could stand for any of those.
     const CHANGES: u32 = 0x0002
@@ -220,7 +226,7 @@ pub unsafe extern "C" fn before_open(
     const FILE_OPEN_BY_FILE_ID: u32 = 0x2000;
 
     if !is_outsider(data) {
-        return PASS;
+        return Open::Pass;
     }
     // SAFETY: this union member belongs to this operation, and its security
     // context is always present.
@@ -232,41 +238,30 @@ pub unsafe extern "C" fn before_open(
     let changes =
         access & CHANGES != 0 || disposition != FILE_OPEN || options & FILE_DELETE_ON_CLOSE != 0;
     if !changes {
-        return PASS;
+        return Open::Pass;
     }
     if options & FILE_OPEN_BY_FILE_ID != 0 {
-        // The path is only known once the file is open. Anything that would
-        // already have changed it by then is refused for every file.
+        // Anything that would already have changed the file by the time its path
+        // is known is refused for every file.
         if disposition != FILE_OPEN || options & FILE_DELETE_ON_CLOSE != 0 {
-            return refuse(data);
+            return Open::Refuse;
         }
-        return _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_WITH_CALLBACK;
+        return Open::LookAgain;
     }
     if names_protected_file(data) {
-        refuse(data)
+        Open::Refuse
     } else {
-        PASS
+        Open::Pass
     }
 }
 
 /// The second look at a file opened by its number.
-pub unsafe extern "C" fn after_open(
-    data: PFLT_CALLBACK_DATA,
-    objects: PCFLT_RELATED_OBJECTS,
-    _completion: PVOID,
-    flags: FLT_POST_OPERATION_FLAGS,
-) -> FLT_POSTOP_CALLBACK_STATUS {
-    const DRAINING: u32 = 1;
-    // SAFETY: opens finish at a level where all of this is allowed, and the
-    // file object is the one that was just opened.
-    unsafe {
-        let status = (*data).IoStatus.__bindgen_anon_1.Status;
-        if flags & DRAINING == 0 && status >= 0 && names_protected_file(data) {
-            FltCancelFileOpen((*objects).Instance, (*objects).FileObject);
-            refuse(data);
-        }
-    }
-    _FLT_POSTOP_CALLBACK_STATUS::FLT_POSTOP_FINISHED_PROCESSING
+///
+/// # Safety
+/// `data` must be a create operation that has finished.
+pub unsafe fn is_protected(data: PFLT_CALLBACK_DATA) -> bool {
+    // SAFETY: the caller vouches for the operation.
+    unsafe { (*data).IoStatus.__bindgen_anon_1.Status >= 0 && names_protected_file(data) }
 }
 
 /// Whether this would give a protected file another name, or put another file

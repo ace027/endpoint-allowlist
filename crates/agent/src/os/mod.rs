@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    Permissions, can_search_catalogs, enable_privilege, protect_folder, signers, wide,
+    Permissions, can_search_catalogs, enable_privilege, original_name, protect_folder, signers,
+    wide,
 };
 
 #[cfg(not(windows))]

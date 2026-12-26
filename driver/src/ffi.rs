@@ -14,6 +14,7 @@
 include!(concat!(env!("OUT_DIR"), "/filter.rs"));
 
 pub const STATUS_SUCCESS: NTSTATUS = 0;
+pub const STATUS_REPARSE: NTSTATUS = 0x104;
 pub const STATUS_TIMEOUT: NTSTATUS = 0x102;
 pub const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005_u32 as i32;
 pub const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000D_u32 as i32;
