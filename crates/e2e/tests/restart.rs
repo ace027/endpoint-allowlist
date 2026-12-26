@@ -91,16 +91,25 @@ impl Windows {
         let output = self.run(
             "powershell.exe -NoProfile -Command \"(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString('o')\"",
         );
+        if !output.status.success() {
+            println!("  no answer, {}: {}", output.status, text(&output).trim());
+        }
         output.status.success().then(|| text(&output).trim().into())
     }
 
     /// Restarts Windows with `how` and waits until it can be reached again.
     async fn restart(&self, how: impl FnOnce()) {
-        let before = self.started().expect("Windows is running");
+        // Windows may be too busy to answer right after it started.
+        let mut before = None;
+        until("Windows answers", Duration::from_secs(60), async || {
+            before = self.started();
+            before.is_some()
+        })
+        .await;
         how();
         let mut now = None;
         until("Windows is back", BOOT, async || {
-            now = self.started().filter(|now| *now != before);
+            now = self.started().filter(|now| Some(now) != before.as_ref());
             now.is_some()
         })
         .await;
