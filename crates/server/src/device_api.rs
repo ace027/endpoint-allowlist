@@ -120,6 +120,7 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
             return Err(bad(format!("event {index}: count out of range")));
         }
         event.path = clean(&event.path, 1024);
+        event.file.name = clean(&event.file.name, 255);
         // The computer's clock may be wrong.
         event.last_seen = event.last_seen.min(now);
         event.first_seen = event.first_seen.min(event.last_seen);
@@ -147,6 +148,7 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         item.file
             .validate()
             .map_err(|error| bad(format!("request {index}: {error}")))?;
+        item.file.name = clean(&item.file.name, 255);
         if !(8..=64).contains(&item.id.len()) {
             return Err(bad(format!("request {index}: bad ID")));
         }
@@ -300,19 +302,22 @@ async fn save_events(
     events: &[Event],
 ) -> Result<()> {
     let hashes: Vec<&str> = events.iter().map(|e| e.file.sha256.as_str()).collect();
+    let names: Vec<&str> = events.iter().map(|e| e.file.name.as_str()).collect();
     let paths: Vec<&str> = events.iter().map(|e| e.path.as_str()).collect();
     let signers = events
         .iter()
         .map(|e| serde_json::to_value(&e.file.signers))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     sqlx::query(
-        "INSERT INTO files (sha256, signers, path)
-         SELECT DISTINCT ON (h) h, s, p FROM unnest($1::text[], $2::jsonb[], $3::text[]) AS t(h, s, p)
+        "INSERT INTO files (sha256, signers, path, name)
+         SELECT DISTINCT ON (h) h, s, p, n
+         FROM unnest($1::text[], $2::jsonb[], $3::text[], $4::text[]) AS t(h, s, p, n)
          ORDER BY h ON CONFLICT DO NOTHING",
     )
     .bind(&hashes)
     .bind(signers)
     .bind(&paths)
+    .bind(&names)
     .execute(&mut *db)
     .await?;
     sqlx::query(

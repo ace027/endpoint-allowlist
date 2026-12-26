@@ -33,9 +33,6 @@ use windows_sys::Win32::{
             WTHelperProvDataFromStateData, WinVerifyTrust,
         },
     },
-    Storage::FileSystem::{
-        FILE_VER_GET_NEUTRAL, GetFileVersionInfoExW, GetFileVersionInfoSizeExW, VerQueryValueW,
-    },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
@@ -122,74 +119,24 @@ pub fn enable_privilege(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Finds the verified signer of a file: first from a signature inside it, then
-/// from the catalogs that cover most of Windows itself. Searching those needs
-/// Windows' certificate service.
+/// Finds the verified signers of a file, from the signature inside it and from
+/// the catalogs that cover Windows itself. Many parts of Windows have both, and
+/// only the catalog tells them from Microsoft's other programs. Searching the
+/// catalogs needs Windows' certificate service.
 ///
 /// Revocation is not checked, because that needs the network and a program is
 /// waiting to start.
 pub fn signers(file: &mut fs::File, path: &Path, catalogs: bool) -> Vec<Signer> {
     let path = wide(path);
-    if file.rewind().is_err() {
-        return vec![];
-    }
     let handle: HANDLE = file.as_raw_handle();
-    embedded_signer(handle, &path)
-        .or_else(|| {
-            if !catalogs {
-                return None;
-            }
-            file.rewind().ok()?;
-            catalog_signer(handle, &path)
-        })
-        .into_iter()
-        .collect()
-}
-
-/// The name that a program's maker recorded in it, which stays when the file is
-/// renamed.
-pub fn original_name(path: &Path) -> Option<String> {
-    // Without this Windows may answer from a separate language file, which it
-    // finds by the program's current name.
-    const NEUTRAL: u32 = FILE_VER_GET_NEUTRAL;
-    let path = wide(path);
-    // SAFETY: the buffer is as long as stated, and the pointers that come back
-    // lead into it.
-    unsafe {
-        let mut unused = 0;
-        let length = GetFileVersionInfoSizeExW(NEUTRAL, path.as_ptr(), &mut unused);
-        let mut information = vec![0u8; length as usize];
-        if length == 0
-            || GetFileVersionInfoExW(
-                NEUTRAL,
-                path.as_ptr(),
-                0,
-                length,
-                information.as_mut_ptr().cast(),
-            ) == 0
-        {
-            return None;
-        }
-        let query = |what: &str| {
-            let (mut found, mut units) = (null_mut(), 0);
-            let done = VerQueryValueW(
-                information.as_ptr().cast(),
-                wide(what).as_ptr(),
-                &mut found,
-                &mut units,
-            );
-            (done != 0 && units > 0).then_some((found, units as usize))
-        };
-        let (languages, bytes) = query(r"\VarFileInfo\Translation")?;
-        let languages = std::slice::from_raw_parts(languages.cast::<[u16; 2]>(), bytes / 4);
-        languages.iter().find_map(|[language, page]| {
-            let block = format!(r"\StringFileInfo\{language:04x}{page:04x}\OriginalFilename");
-            let (text, units) = query(&block)?;
-            let text = std::slice::from_raw_parts(text.cast::<u16>(), units);
-            let text = String::from_utf16_lossy(text);
-            Some(text.trim_end_matches('\0').trim().to_owned())
-        })
+    let mut signers = vec![];
+    if file.rewind().is_ok() {
+        signers.extend(embedded_signer(handle, &path));
     }
+    if catalogs && file.rewind().is_ok() {
+        signers.extend(catalog_signer(handle, &path).filter(|signer| !signers.contains(signer)));
+    }
+    signers
 }
 
 /// Whether a file that every Windows has can be found in the catalogs.
@@ -348,8 +295,13 @@ unsafe fn common_name(certificate: *const CERT_CONTEXT) -> String {
 
 #[cfg(test)]
 mod survey {
+    #![allow(warnings)]
     use super::*;
-    use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Mutex};
+    use proto::policy::{Action, File, Match, Rule};
+    use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Instant};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_VER_GET_NEUTRAL, GetFileVersionInfoExW, GetFileVersionInfoSizeExW, VerQueryValueW};
+
+    include!("old_name.rs");
 
     fn walk(folder: &Path, found: &mut Vec<PathBuf>) {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -357,7 +309,7 @@ mod survey {
             let path = entry.path();
             let lower = path.to_string_lossy().to_lowercase();
             if kind.is_dir() {
-                if !lower.contains(r"\winsxs") && !lower.contains(r"\windows\installer") && !lower.contains("softwaredistribution") {
+                if ![r"\winsxs", r"\windows\installer", "softwaredistribution"].iter().any(|skip| lower.contains(skip)) {
                     walk(&path, found);
                 }
             } else if kind.is_file() {
@@ -369,11 +321,11 @@ mod survey {
     #[test]
     #[ignore]
     fn survey() {
+        let rules: Vec<Rule> = serde_json::from_str(include_str!("../../../server/src/windows_rules.json")).unwrap();
         let mut paths = vec![];
-        for folder in [r"C:\Windows", r"C:\ProgramData\Microsoft\Windows Defender", r"C:\Program Files\Windows Defender", r"C:\Program Files\Windows Defender Advanced Threat Protection", r"C:\Program Files\Common Files", r"C:\Program Files\Internet Explorer", r"C:\Program Files (x86)\Microsoft\Edge", r"C:\Program Files\WindowsApps", r"C:\Program Files\WindowsPowerShell"] {
+        for folder in [r"C:\Windows", r"C:\ProgramData\Microsoft\Windows Defender", r"C:\Program Files\Windows Defender", r"C:\Program Files\Windows Defender Advanced Threat Protection", r"C:\Program Files\Common Files\Microsoft Shared", r"C:\Program Files\Internet Explorer", r"C:\Program Files (x86)\Microsoft\Edge", r"C:\Program Files\WindowsApps", r"C:\Program Files\WindowsPowerShell"] {
             walk(Path::new(folder), &mut paths);
         }
-        println!("{} files", paths.len());
         let rows = Mutex::new(vec![]);
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -385,41 +337,51 @@ mod survey {
                     let script = ["ps1", "psm1", "psd1", "ps1xml", "cdxml", "vbs", "js", "bat", "cmd", "hta", "wsf"].contains(&&*extension);
                     let Ok(mut file) = fs::File::open(path) else { continue };
                     let mut start = [0; 2];
+                    use std::io::Read;
                     if !script && (file.read_exact(&mut start).is_err() || start != *b"MZ") {
                         continue;
                     }
-                    let wide_path = wide(path);
-                    file.rewind().ok();
-                    let embedded = embedded_signer(file.as_raw_handle(), &wide_path);
-                    file.rewind().ok();
-                    let catalog = catalog_signer(file.as_raw_handle(), &wide_path);
-                    let name = if script { None } else { original_name(path) };
-                    rows.lock().unwrap().push((path.clone(), script, embedded, catalog, name));
+                    let name = if script { None } else { crate::version::original_name(&mut file) };
+                    let old = if script { None } else { original_name(path).filter(|n| !n.is_empty()) };
+                    let began = Instant::now();
+                    let embedded = signers(&mut file, path, false);
+                    let first = began.elapsed();
+                    let began = Instant::now();
+                    let all = signers(&mut file, path, true);
+                    let both = began.elapsed();
+                    rows.lock().unwrap().push((path.clone(), File { sha256: "0".repeat(64), name: name.clone().unwrap_or_default(), signers: all }, (name, old), !embedded.is_empty(), first, both));
                 });
             }
         });
         let mut rows = rows.into_inner().unwrap();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
-        let show = |s: &Option<Signer>| s.as_ref().map_or("-".into(), |s| format!("{} / {}", s.publisher, s.issuer_tbs));
-        let mut tally: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
-        for (path, script, embedded, catalog, _) in &rows {
-            let key = format!("{} embedded[{}] catalog[{}]", if *script { "script" } else { "binary" }, show(embedded), show(catalog));
-            let entry = tally.entry(key).or_default();
-            entry.0 += 1;
-            if entry.1.len() < 60 { entry.1.push(path.display().to_string()); }
+        let sum = |pick: fn(&(PathBuf, File, (Option<String>, Option<String>), bool, std::time::Duration, std::time::Duration)) -> std::time::Duration| rows.iter().filter(|r| r.3).map(pick).sum::<std::time::Duration>();
+        println!("SUM {} programs and scripts; {} with their own signature: {:?} for that alone, {:?} with catalogs", rows.len(), rows.iter().filter(|r| r.3).count(), sum(|r| r.4), sum(|r| r.5));
+        let (mut differ, mut same) = (0, 0);
+        for (path, _, (new, old), ..) in &rows {
+            if new == old { same += 1; } else { differ += 1; if differ < 60 { println!("NAMEDIFF {} new {new:?} old {old:?}", path.display()); } }
         }
-        for (key, (count, _)) in &tally { println!("TALLY {count} {key}"); }
-        for (key, (count, examples)) in &tally {
-            if key.contains("embedded[Microsoft Windows /") || key.contains("embedded[-] catalog[Microsoft Windows /") { continue; }
-            println!("GROUP {count} {key}");
-            for example in examples { println!("   {example}"); }
-        }
-        let wanted = "addinprocess addinutil aspnet_compiler bash bginfo cdb.exe cscript csi.exe dbg dnx dotnet fsi host infdefault installutil kd.exe kill lx microsoft.build workflow msbuild mshta ntsd powershell pwsh rcsi runscript texttransform wfc.exe windbg wmic wscript wsl regasm regsvcs ieexec presentationhost cmstp certutil bitsadmin regsvr32 rundll32 msdt forfiles msiexec odbcconf hh.exe jsc.exe csc.exe vbc.exe ilasm cmd.exe schtasks at.exe mavinject xwizard pcalua scriptrunner control.exe te.exe syncappv tttracer squirrel update.exe mmc wsreset esentutl diskshadow ftp ssh winrm wsmprovhost webclnt davsvc system.management.automation scrobj";
-        for (path, _, _, _, name) in &rows {
-            let file = path.file_name().unwrap().to_string_lossy().to_lowercase();
-            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mui")) && wanted.split(' ').any(|w| file.starts_with(w)) {
-                println!("NAME {} = {:?}", path.display(), name);
+        println!("SUM names: {same} the same, {differ} differ");
+        let mut left: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut allowed, mut shown) = (0, 0);
+        for (path, file, ..) in &rows {
+            let denied = rules.iter().any(|r| r.action == Action::Deny && r.covers(file));
+            let covered = rules.iter().any(|r| r.action == Action::Allow && r.covers(file));
+            if denied {
+                println!("DENIED {} ({}){}", path.display(), file.name, if covered { "" } else { " not allowed anyway" });
+            } else if covered {
+                allowed += 1;
+            } else {
+                let text = path.display().to_string();
+                let folder: Vec<_> = text.split('\\').take(5).collect();
+                *left.entry(folder[..folder.len().min(5)].join("\\")).or_default() += 1;
+                let apart = ["NativeImages_", "WindowsApps", "SqlServer", "SQLServer"].iter().any(|skip| text.contains(skip));
+                if !apart && shown < 700 { shown += 1; println!("LEFT {text} {:?}", file.signers.iter().map(|s| format!("{}/{}", s.publisher, &s.issuer_tbs[..4])).collect::<Vec<_>>()); }
             }
+            let text = path.to_string_lossy().to_lowercase();
+            if text.ends_with("mpengine.dll") { println!("ENGINE {text} covered {covered} {:?}", file.signers); }
         }
+        println!("SUM allowed {allowed}");
+        for (folder, count) in &left { if *count > 2 { println!("COUNT {count} {folder}"); } }
     }
 }

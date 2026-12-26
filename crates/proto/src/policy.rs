@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::fence::{Fence, MAX_ADDRESSES, MAX_FENCES};
+use crate::fence::{Fence, MAX_ADDRESSES, MAX_FENCES, plain_name};
 
 /// Ordered from mildest to strictest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -50,6 +50,10 @@ pub struct Signer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File {
     pub sha256: String,
+    /// The name that its maker recorded in it, or nothing. Anyone can record any
+    /// name, but not change it in a signed file without breaking the signature.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signers: Vec<Signer>,
 }
@@ -57,8 +61,17 @@ pub struct File {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Match {
-    Hash { sha256: String },
-    Publisher { signer: Signer },
+    Hash {
+        sha256: String,
+    },
+    Publisher {
+        signer: Signer,
+    },
+    /// The name recorded in the file. Only for deny rules, because an allow rule
+    /// would cover any file that claims the name.
+    Name {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +85,7 @@ pub struct Rule {
     pub note: String,
 }
 
+pub const MAX_NAME: usize = 1024;
 pub const SCHEMA: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,6 +142,7 @@ impl Signer {
 impl File {
     pub fn validate(&self) -> Result<()> {
         check_sha256(&self.sha256)?;
+        ensure!(self.name.len() <= MAX_NAME, "the recorded name is too long");
         ensure!(self.signers.len() <= 16, "too many signers");
         self.signers.iter().try_for_each(Signer::validate)
     }
@@ -139,13 +154,25 @@ impl Rule {
         match &self.matches {
             Match::Hash { sha256 } => check_sha256(sha256),
             Match::Publisher { signer } => signer.validate(),
+            Match::Name { name } => {
+                ensure!(
+                    self.action == Action::Deny,
+                    "a recorded name can only be denied, because any file can claim it"
+                );
+                ensure!(
+                    !name.trim().is_empty() && name.len() <= MAX_NAME,
+                    "a name must be 1 to {MAX_NAME} bytes"
+                );
+                Ok(())
+            }
         }
     }
 
-    fn covers(&self, file: &File) -> bool {
+    pub fn covers(&self, file: &File) -> bool {
         match &self.matches {
             Match::Hash { sha256 } => *sha256 == file.sha256,
             Match::Publisher { signer } => file.signers.contains(signer),
+            Match::Name { name } => plain_name(&file.name) == plain_name(name),
         }
     }
 }
@@ -213,6 +240,7 @@ mod tests {
     fn file(hash: char, signers: Vec<Signer>) -> File {
         File {
             sha256: hash.to_string().repeat(64),
+            name: String::new(),
             signers,
         }
     }
@@ -270,6 +298,30 @@ mod tests {
         // The publisher's other files still run.
         let other = file('b', vec![signer('1', "Good Software")]);
         assert!(bundle(rules).evaluate(&other).allowed);
+    }
+
+    #[test]
+    fn a_name_can_only_be_denied() {
+        let name = |name: &str| Match::Name { name: name.into() };
+        let policy = bundle(vec![
+            rule("allow", Action::Allow, hash('a')),
+            rule("deny", Action::Deny, name("MSBuild.exe")),
+        ]);
+        for (recorded, allowed) in [
+            ("msbuild.exe", false),
+            ("MSBuild.exe.mui", false),
+            ("msbuild", true),
+            ("", true),
+        ] {
+            let target = File {
+                name: recorded.into(),
+                ..file('a', vec![])
+            };
+            assert_eq!(policy.evaluate(&target).allowed, allowed, "{recorded}");
+        }
+        assert!(rule("r", Action::Deny, name("a.exe")).validate().is_ok());
+        assert!(rule("r", Action::Allow, name("a.exe")).validate().is_err());
+        assert!(rule("r", Action::Deny, name(" ")).validate().is_err());
     }
 
     #[test]

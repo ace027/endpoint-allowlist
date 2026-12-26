@@ -81,6 +81,7 @@ fn code(host: u32, line: &[u16], arguments: &str) -> Command {
     Command::Code(
         File {
             sha256,
+            name: String::new(),
             signers: vec![],
         },
         shown,

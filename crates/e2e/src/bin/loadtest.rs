@@ -67,6 +67,7 @@ impl Load {
                 .map(|item| Event {
                     file: File {
                         sha256: format!("{:064x}", (number * 7 + item * 131) % 5000),
+                        name: String::new(),
                         signers: vec![],
                     },
                     path: r"C:\Program Files\Some Vendor\Some Product\program.exe".into(),

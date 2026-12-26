@@ -22,6 +22,7 @@ use crate::{
     App, audit,
     device_api::clean,
     error::{Error, Result, forbidden, missing, unauthorized},
+    rule_sets,
     store::{Scope, hash_secret, new_secret},
 };
 
@@ -106,6 +107,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/me", get(me))
         .route("/groups", get(list_groups).post(create_group))
         .route("/groups/{id}/rules", get(list_rules).post(add_rules))
+        .route("/rules/windows", get(windows_rules))
         .route("/groups/{id}/fences", get(list_fences).post(save_fence))
         .route("/fences/{id}/events", get(list_fence_events))
         .route("/fences/{id}/revoke", post(revoke_fence))
@@ -390,14 +392,23 @@ async fn verify_audit(State(app): Shared, _: Actor) -> Result<Json<audit::Check>
     Ok(Json(audit::verify(&app.store.db).await?))
 }
 
+/// Ready-made rules for Windows itself. An admin picks which ones to add.
+async fn windows_rules(_: Actor) -> Result<Json<Vec<Rule>>> {
+    Ok(Json(rule_sets::windows()?))
+}
+
 #[derive(Serialize, FromRow)]
 struct Unapproved {
     sha256: String,
+    name: String,
     signers: Db<Vec<Signer>>,
     path: String,
     devices: i64,
     runs: i64,
     last_seen: DateTime<Utc>,
+    /// Whether a deny rule covers it, so that no allow rule can help.
+    #[sqlx(skip)]
+    denied: bool,
 }
 
 /// Files seen in a group that its current policy would not allow, most
@@ -415,27 +426,29 @@ async fn list_unapproved(
     let envelope = app.store.envelope(&group, version).await?;
     let bundle = app.store.key.public().open_policy(&envelope)?;
     let mut files: Vec<Unapproved> = sqlx::query_as(
-        "SELECT f.sha256, f.signers, min(o.path) AS path, count(DISTINCT o.device_id) AS devices,
+        "SELECT f.sha256, f.name, f.signers, min(o.path) AS path, count(DISTINCT o.device_id) AS devices,
            sum(o.count)::bigint AS runs, max(o.last_seen) AS last_seen
          FROM observations o JOIN files f ON f.id = o.file_id
          WHERE o.group_id = $1 AND NOT EXISTS (
            SELECT 1 FROM rules r WHERE r.group_id = $1 AND r.revoked_at IS NULL
              AND r.body->>'kind' = 'hash' AND r.body->>'sha256' = f.sha256)
-         GROUP BY f.id ORDER BY devices DESC, runs DESC, f.id LIMIT 1000",
+         GROUP BY f.id ORDER BY devices DESC, runs DESC, f.id LIMIT 50000",
     )
     .bind(&group)
     .fetch_all(&app.store.db)
     .await?;
     // The query already left out files with their own rule. This leaves out the
     // ones a publisher rule covers.
-    files.retain(|file| {
-        !bundle
-            .evaluate(&File {
-                sha256: file.sha256.clone(),
-                signers: file.signers.0.clone(),
-            })
-            .allowed
+    files.retain_mut(|file| {
+        let decision = bundle.evaluate(&File {
+            sha256: file.sha256.clone(),
+            name: file.name.clone(),
+            signers: file.signers.0.clone(),
+        });
+        file.denied = !decision.allowed && decision.rule_id.is_some();
+        !decision.allowed
     });
+    files.truncate(1000);
     Ok(Json(files))
 }
 

@@ -4,7 +4,7 @@ use chrono::Utc;
 use e2e::Server;
 use proto::{
     fence::{Deed, Identity},
-    policy::File,
+    policy::{File, Signer},
     wire::{CheckinRequest, Event, FenceEvent, Outcome},
 };
 use reqwest::StatusCode;
@@ -14,6 +14,7 @@ fn event(hash: char, count: i64) -> Event {
     Event {
         file: File {
             sha256: hash.to_string().repeat(64),
+            name: String::new(),
             signers: vec![],
         },
         path: "/bin/x\u{7}".into(),
@@ -309,4 +310,46 @@ async fn fences_change_and_forget_what_they_now_allow() {
     assert_eq!(fences[0]["id"], id);
     admin.post(&format!("fences/{id}/revoke"), json!({})).await;
     assert_eq!(admin.get(&path).await, json!([]));
+}
+
+#[tokio::test]
+async fn the_windows_rules_sort_what_was_seen() {
+    let server = Server::start().await;
+    let ann = server.sign_in("ann", "admin").await;
+    let group = ann.group("Office", false).await;
+    let computer = server
+        .raw_computer(&ann.token(&group, 1).await, false)
+        .await;
+    let rules = ann.get("rules/windows").await;
+    let windows: Signer = serde_json::from_value(rules[0]["signer"].clone()).unwrap();
+    assert_eq!(windows.publisher, "Microsoft Windows");
+
+    let mut part = event('a', 1);
+    part.file.signers = vec![windows.clone()];
+    let mut tool = event('b', 1);
+    tool.file.signers = vec![windows];
+    // Neither another case nor an unprintable letter hides the name.
+    tool.file.name = "msbuild.EXE\u{7}".into();
+    let request = CheckinRequest {
+        batch_seq: 1,
+        events: vec![part, tool, event('c', 1)],
+        ..Default::default()
+    };
+    computer.check_in(1, &request).await;
+    let list = format!("groups/{group}/unapproved");
+    assert_eq!(ann.get(&list).await.as_array().unwrap().len(), 3);
+
+    ann.post(&format!("groups/{group}/rules"), json!({ "rules": rules }))
+        .await;
+    let left = ann.get(&list).await;
+    let left: Vec<_> = left
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| (file["sha256"].as_str().unwrap(), &file["denied"]))
+        .collect();
+    let (b, c) = ("b".repeat(64), "c".repeat(64));
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.contains(&(&b, &json!(true))), "{left:?}");
+    assert!(left.contains(&(&c, &json!(false))), "{left:?}");
 }
