@@ -8,7 +8,7 @@ use proto::{
     wire::Outcome,
 };
 
-use crate::{os, state::Agent};
+use crate::{network::mark, os, state::Agent};
 
 /// The policy and mode in use at one moment.
 pub struct Judge {
@@ -17,6 +17,12 @@ pub struct Judge {
     #[cfg_attr(not(windows), expect(dead_code))]
     pub protect: bool,
     pub policy: Option<Bundle>,
+    /// The network rules under which this computer last reached the server.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    pub proven_network: String,
+    /// The present ones, as `network::mark` names them.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    pub network_mark: String,
     /// Why there is no usable policy.
     pub problem: Option<String>,
     /// This program. It must always run, or a recovery code could not be typed
@@ -35,8 +41,13 @@ impl Judge {
         Ok(Self {
             mode: agent.mode(policy.as_ref()),
             protect: agent.state.lab && policy.as_ref().is_some_and(|policy| policy.protect),
+            network_mark: policy
+                .as_ref()
+                .map(|policy| mark(&policy.network))
+                .unwrap_or_default(),
             policy,
             problem,
+            proven_network: agent.state.proven_network.clone(),
             own_hash: os::hash(&mut std::fs::File::open(own)?)?,
         })
     }

@@ -10,6 +10,7 @@ use anyhow::Context;
 use chrono::Utc;
 use proto::{
     fence::Fence,
+    network::NetworkRule,
     policy::{Action, Bundle, File, Match, Mode, Rule, SCHEMA},
     random_hex,
     sign::{Envelope, PrivateKey, Purpose},
@@ -97,8 +98,8 @@ impl Access {
     }
 }
 
-/// What a group can have besides rules. Fences and storage rules are kept in the
-/// same way, each in tables of their own.
+/// What a group can have besides rules. Fences, storage rules and network rules are
+/// kept in the same way, each in tables of their own.
 pub trait Limit: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
     const TABLE: &str;
     /// Where the things it refused are, and the column there that names it.
@@ -134,6 +135,22 @@ impl Limit for StorageRule {
     const EVENTS: (&str, &str) = ("storage_events", "rule_id");
     const KIND: &str = "storage";
     const WORD: &str = "storage rule";
+
+    fn prepare(&mut self, id: &str) -> anyhow::Result<()> {
+        self.id = id.into();
+        self.validate()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Limit for NetworkRule {
+    const TABLE: &str = "network_rules";
+    const EVENTS: (&str, &str) = ("network_events", "rule_id");
+    const KIND: &str = "network";
+    const WORD: &str = "network rule";
 
     fn prepare(&mut self, id: &str) -> anyhow::Result<()> {
         self.id = id.into();
@@ -353,6 +370,12 @@ impl Store {
         .bind(group)
         .fetch_all(&mut *db)
         .await?;
+        let network: Vec<(Json<NetworkRule>,)> = sqlx::query_as(
+            "SELECT body FROM network_rules WHERE group_id=$1 AND revoked_at IS NULL ORDER BY id",
+        )
+        .bind(group)
+        .fetch_all(&mut *db)
+        .await?;
         let bundle = Bundle {
             schema: SCHEMA,
             group_id: group.into(),
@@ -363,6 +386,7 @@ impl Store {
             rules: rules.into_iter().map(|(rule,)| rule.0).collect(),
             fences: fences.into_iter().map(|(fence,)| fence.0).collect(),
             storage: storage.into_iter().map(|(rule,)| rule.0).collect(),
+            network: network.into_iter().map(|(rule,)| rule.0).collect(),
         };
         let envelope = self.key.sign_policy(serde_json::to_vec(&bundle)?)?;
         // Read it back the way an agent will, so a policy that agents would
@@ -388,7 +412,7 @@ impl Store {
             actor,
             "policy.publish",
             group,
-            json!({"version": version, "mode": mode, "protect": protect, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "storage": bundle.storage.len(), "reason": reason}),
+            json!({"version": version, "mode": mode, "protect": protect, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "storage": bundle.storage.len(), "network": bundle.network.len(), "reason": reason}),
         )
         .await?;
         Ok(())
@@ -529,7 +553,7 @@ impl Store {
         Ok(())
     }
 
-    /// Adds a fence or storage rule, in place of an older one if `replaces` names
+    /// Adds a fence, storage rule or network rule, in place of an older one if `replaces` names
     /// it.
     pub async fn save_limit<L: Limit>(
         &self,
@@ -635,7 +659,7 @@ impl Store {
     }
 
     pub async fn forget_old_events(&self) -> Result<()> {
-        for (events, _) in [Fence::EVENTS, StorageRule::EVENTS] {
+        for (events, _) in [Fence::EVENTS, StorageRule::EVENTS, NetworkRule::EVENTS] {
             sqlx::query(&format!(
                 "DELETE FROM {events} WHERE last_seen < now() - interval '30 days'"
             ))
@@ -679,6 +703,12 @@ impl Store {
             &mut tx,
             group,
             old.storage.iter().map(|rule| &rule.id).collect(),
+        )
+        .await?;
+        restore::<NetworkRule>(
+            &mut tx,
+            group,
+            old.network.iter().map(|rule| &rule.id).collect(),
         )
         .await?;
         let mode = now.mode.min(old.mode);

@@ -21,7 +21,7 @@ use crate::{
     network,
     processes::{self, About},
     protect::{self, units, with_image},
-    storage, test_signing_is_on,
+    rules, storage, test_signing_is_on,
 };
 
 const TAG: u32 = u32::from_le_bytes(*b"AlwM");
@@ -196,6 +196,7 @@ unsafe extern "C" fn agent_connected(
     unsafe { AGENT_PORT.0.get().write(port) };
     // An earlier agent may have numbered its fences in another way.
     processes::forget_all();
+    rules::forget();
     AGENT.store(current_process(), SeqCst);
     EPOCH.fetch_add(1, SeqCst);
     MODE.store(MODE_MONITOR, SeqCst);
@@ -229,9 +230,14 @@ unsafe extern "C" fn command_connected(
     }
     let status = match command.kind {
         COMMAND_SETTINGS => change_settings(&command),
-        // SAFETY: both types are made of plain integers.
+        // SAFETY: all these types are made of plain integers.
         COMMAND_NETWORK => match unsafe { entries::<Range>(&command, rest, MAX_RANGES) } {
             Ok(ranges) => network::limit(&command, ranges),
+            Err(status) => status,
+        },
+        // SAFETY: as above.
+        COMMAND_RULES => match unsafe { entries::<Target>(&command, rest, MAX_TARGETS) } {
+            Ok(targets) => rules::set(&command, targets),
             Err(status) => status,
         },
         // SAFETY: as above.
@@ -243,6 +249,7 @@ unsafe extern "C" fn command_connected(
                         About {
                             host: entry.host,
                             fences: entry.fences,
+                            exempt: entry.exempt,
                         },
                     );
                 }
@@ -357,6 +364,7 @@ impl Message {
                 let about = About {
                     host: reply.host,
                     fences: reply.fences,
+                    exempt: reply.exempt,
                 };
                 (answer, Some(about))
             }
@@ -557,17 +565,43 @@ pub fn ask_deed(ask: u32, section: u32, path: Option<Path>) -> Answer {
     message.send().0
 }
 
-/// Tells the agent about a connection that a fence does not allow.
-pub fn report_connection(process: usize, address: [u64; 2], port: u16) {
-    if let Some(mut message) = Message::new(REPORT_CONNECT, process, &[]) {
+fn report_address(
+    ask: u32,
+    process: usize,
+    address: [u64; 2],
+    port: u16,
+    add: impl FnOnce(&mut VerdictRequest),
+) {
+    if let Some(mut message) = Message::new(ask, process, &[]) {
         let request = message.request();
         request.section = u32::from(port);
         let bytes = (u128::from(address[0]) << 64 | u128::from(address[1])).to_ne_bytes();
         for (unit, pair) in request.path.iter_mut().zip(bytes.as_chunks().0) {
             *unit = u16::from_ne_bytes(*pair);
         }
+        add(request);
         message.report();
     }
+}
+
+/// Tells the agent about a connection that a fence does not allow.
+pub fn report_connection(process: usize, address: [u64; 2], port: u16) {
+    report_address(REPORT_CONNECT, process, address, port, |_| {});
+}
+
+/// Tells the agent about a connection that network rules are against.
+pub fn report_rules(process: usize, connection: &Connection, against: u64) {
+    let Connection {
+        incoming,
+        address,
+        port,
+    } = *connection;
+    report_address(REPORT_RULE, process, address, port, |request| {
+        request.other = against;
+        if incoming {
+            request.flags |= FLAG_INCOMING;
+        }
+    });
 }
 
 /// Tells the agent that the current process asked for control over another.

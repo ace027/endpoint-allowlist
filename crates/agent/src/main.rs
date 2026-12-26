@@ -8,6 +8,8 @@ mod events;
 mod judge;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod names;
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+mod network;
 mod os;
 mod run;
 mod state;

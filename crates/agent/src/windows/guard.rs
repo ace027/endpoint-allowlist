@@ -15,12 +15,12 @@ use std::{
 use anyhow::Result;
 use driver_abi::{
     ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, REPORT_CONNECT,
-    REPORT_CONTROL, hosts_of,
+    REPORT_CONTROL, REPORT_RULE, hosts_of,
 };
 use proto::policy::{File, Mode};
 
 use super::{
-    driver::{Driver, Question, global},
+    driver::{About, Driver, Question, global},
     fences,
     known::belongs_to_windows,
 };
@@ -100,10 +100,12 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
         .collect();
 
     shared.fences.find_running();
+    shared.network.forget();
     // Keeps the driver in step with the policy. Setting its mode again after
     // every policy change also voids the answers it remembers.
     let mut current = None;
     let mut network_done = true;
+    let (mut rules_done, mut ruled) = (true, None);
     let mut told = false;
     let mut round = 0u32;
     while open.load(Ordering::SeqCst) {
@@ -118,6 +120,10 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
         let state = Some((version, wanted, shared.known.can_search()));
         let settings = fences::settings(&judge, wanted.protecting);
         let changed = current != state;
+        let refusing = shared.network.may_refuse(&judge);
+        if ruled != Some(refusing) {
+            rules_done = false;
+        }
         let accepted = changed && {
             (network_done, told) = (false, false);
             // Before the rules count, because their exceptions depend on it.
@@ -144,6 +150,19 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
                 shared.cannot_check(format!("which programs belong in a fence: {error:#}"));
             }
             current = state;
+            rules_done = false;
+        }
+        // After the programs, because the exceptions depend on them.
+        if !rules_done && (changed || ruled != Some(refusing) || round.is_multiple_of(5)) {
+            ruled = Some(refusing);
+            match shared.network.tell(&judge, &driver, refusing) {
+                Ok(()) => rules_done = true,
+                Err(error) if !told => {
+                    told = true;
+                    log(format!("the network rules do not work yet: {error:#}"));
+                }
+                Err(_) => {}
+            }
         }
         if accepted {
             shared.set_driver(wanted);
@@ -181,7 +200,7 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
             // It started before this agent was there to stop it.
             let judge = shared.judge();
             let process = fences.add(shared, &judge, question);
-            driver.answer(question, true, process.host(), process.bits(&judge));
+            driver.answer(question, true, process.about(&judge));
         }
         ASK_START => answer_start(shared, driver, question),
         ASK_OPEN | ASK_KEY => {
@@ -193,14 +212,19 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
                     || shared.storage.may_use(shared, &judge, question),
             ];
             let allowed = allowed == [true, true];
-            driver.answer(question, allowed, 0, 0);
+            driver.answer(question, allowed, About::default());
         }
         ASK_DRIVE => {
             let kind = shared.storage.drive_kind(shared, question);
-            driver.answer(question, true, kind, 0);
+            let about = About {
+                host: kind,
+                ..About::default()
+            };
+            driver.answer(question, true, about);
         }
         // The driver waits for no answer to these.
         REPORT_CONNECT => fences.connected(shared, &shared.judge(), question),
+        REPORT_RULE => shared.network.connected(shared, &shared.judge(), question),
         REPORT_CONTROL => fences.reached_out(shared, &shared.judge(), question),
         _ => answer_file(shared, driver, question),
     }
@@ -215,31 +239,31 @@ fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
         .ok_or_else(|| anyhow::anyhow!("no usable path"))
         .and_then(|path| question.open(&path).map(|_| path));
     let process = shared.fences.add(shared, &judge, question);
-    let (host, fences) = (process.host(), process.bits(&judge));
+    let about = process.about(&judge);
     // Nobody swapped the file while its name was being read.
     let checked = checked.and_then(|path| question.open(&path).map(|_| path));
     let path = match checked {
         Ok(path) => path,
         Err(error) => {
-            driver.answer(question, !wants_blocking(&judge), host, fences);
+            driver.answer(question, !wants_blocking(&judge), about);
             let shown = question.path().unwrap_or_default();
             shared.cannot_check(format!("the start of {} ({error:#})", shown.display()));
             return;
         }
     };
     if !shared.fences.may_start(shared, &judge, question, &process) {
-        return driver.answer(question, false, host, fences);
+        return driver.answer(question, false, about);
     }
     let read = match &question.command {
-        Some(line) => commands::read(host, line),
-        None if host == 0 => Command::ScriptsOnly,
+        Some(line) => commands::read(about.host, line),
+        None if about.host == 0 => Command::ScriptsOnly,
         None => Command::Unknown("no command line"),
     };
     match read {
-        Command::ScriptsOnly => driver.answer(question, true, host, fences),
+        Command::ScriptsOnly => driver.answer(question, true, about),
         Command::Code(file, shown) => {
             let (run, outcome) = judge.outcome(&judge.decide(&file));
-            driver.answer(question, run, host, fences);
+            driver.answer(question, run, about);
             if !run {
                 log(format!("blocked {shown}"));
             }
@@ -248,7 +272,7 @@ fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
             }
         }
         Command::Unknown(why) => {
-            driver.answer(question, !wants_blocking(&judge), host, fences);
+            driver.answer(question, !wants_blocking(&judge), about);
             let line = question.command.as_deref().unwrap_or_default();
             let line = String::from_utf16_lossy(&line[..line.len().min(500)]);
             shared.cannot_check(format!("{}: {why}: {line}", path.display()));
@@ -278,7 +302,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
             harmless,
         }) => {
             if harmless {
-                return driver.answer(question, true, 0, 0);
+                return driver.answer(question, true, About::default());
             }
             let decision = judge.decide(&file);
             let (mut run, mut outcome) = judge.outcome(&decision);
@@ -293,7 +317,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
                     log(format!("allowed {shown}, a part of Windows, unchecked"));
                 }
             }
-            driver.answer(question, run, 0, 0);
+            driver.answer(question, run, About::default());
             if !run && question.request.ask == ASK_SCRIPT {
                 log(format!("blocked {shown}, opened as a script"));
             } else if !run {
@@ -308,7 +332,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         }
         Err(error) => {
             // What cannot be checked cannot be allowed.
-            driver.answer(question, !wants_blocking(&judge), 0, 0);
+            driver.answer(question, !wants_blocking(&judge), About::default());
             shared.cannot_check(format!("{shown} ({error:#})"));
         }
     }

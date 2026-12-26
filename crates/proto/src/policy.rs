@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     fence::{Fence, MAX_ADDRESSES, MAX_FENCES, plain_name},
+    network::{self, NetworkRule},
     storage::{MAX_RULES, StorageRule},
 };
 
@@ -109,6 +110,9 @@ pub struct Bundle {
     /// Limits on drives that people plug in and on network shares.
     #[serde(default)]
     pub storage: Vec<StorageRule>,
+    /// Limits on which other computers this one may talk to.
+    #[serde(default)]
+    pub network: Vec<NetworkRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +206,11 @@ impl Bundle {
                 .validate()
                 .with_context(|| format!("fence {}", fence.name))?;
         }
+        for rule in &bundle.network {
+            rule.validate()
+                .with_context(|| format!("network rule {}", rule.name))?;
+        }
+        network::check_size(&bundle.network)?;
         for rule in &bundle.storage {
             rule.validate()
                 .with_context(|| format!("storage rule {}", rule.name))?;
@@ -285,6 +294,7 @@ mod tests {
             rules,
             fences: vec![],
             storage: vec![],
+            network: vec![],
         }
     }
 
@@ -380,6 +390,10 @@ mod tests {
                 serde_json::json!([{"id":"r","action":"allow","kind":"hash","sha256":"AA"}]),
             ),
             ("fences", serde_json::json!([{"name":"f","programs":[]}])),
+            (
+                "network",
+                serde_json::json!([{"name":"n","direction":"out","unknown":1}]),
+            ),
             (
                 "storage",
                 serde_json::json!([{"name":"s","on":"drives","refuse":"changes","unknown":1}]),

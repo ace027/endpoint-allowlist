@@ -3,6 +3,7 @@
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
+    net::IpAddr,
     os::windows::{
         ffi::OsStringExt,
         fs::OpenOptionsExt,
@@ -15,6 +16,7 @@ use std::{
 
 use anyhow::{Result, bail, ensure};
 use driver_abi::*;
+use proto::fence;
 use windows_sys::Win32::{
     Foundation::ERROR_IO_PENDING,
     Storage::{
@@ -61,6 +63,17 @@ pub struct Question {
     pub request: VerdictRequest,
     /// The command line of a program that is starting, if there is one.
     pub command: Option<Vec<u16>>,
+}
+
+/// What an answer tells about the process.
+#[derive(Clone, Copy, Default)]
+pub struct About {
+    /// The kind of script host. For a drive, its kind.
+    pub host: u32,
+    /// The fences around it.
+    pub fences: u64,
+    /// The exceptions from network rules that name its program.
+    pub exempt: u64,
 }
 
 /// Connects with a command, and with the entries `T` that belong to it. Those
@@ -137,6 +150,15 @@ impl Driver {
         connect(CONTROL_PORT, settings, ranges).map(drop)
     }
 
+    /// Replaces the network rules. This can fail like [`Self::limit_network`].
+    pub fn set_rules(&self, command: Command, targets: &[Target]) -> Result<()> {
+        let command = Command {
+            kind: COMMAND_RULES,
+            ..command
+        };
+        connect(CONTROL_PORT, command, targets).map(drop)
+    }
+
     pub fn tell_processes(&self, processes: &[Process]) -> Result<()> {
         let command = Command {
             kind: COMMAND_PROCESSES,
@@ -193,7 +215,7 @@ impl Driver {
     }
 
     /// The driver may have given up waiting, so a failure here is not an error.
-    pub fn answer(&self, question: &Question, allow: bool, host: u32, fences: u64) {
+    pub fn answer(&self, question: &Question, allow: bool, about: About) {
         let message = Outgoing {
             header: FILTER_REPLY_HEADER {
                 Status: 0,
@@ -202,9 +224,10 @@ impl Driver {
             reply: VerdictReply {
                 version: ABI_VERSION,
                 verdict: if allow { VERDICT_ALLOW } else { VERDICT_DENY },
-                host,
+                host: about.host,
                 reserved: 0,
-                fences,
+                fences: about.fences,
+                exempt: about.exempt,
             },
         };
         // SAFETY: the message is as long as stated.
@@ -219,6 +242,16 @@ impl Driver {
 }
 
 impl Question {
+    /// The other computer of a connection, and the port.
+    pub fn address(&self) -> (IpAddr, u16) {
+        let mut bytes = [0; 16];
+        for (pair, unit) in bytes.as_chunks_mut().0.iter_mut().zip(self.request.path) {
+            *pair = unit.to_ne_bytes();
+        }
+        let address = fence::address(u128::from_ne_bytes(bytes));
+        (address, self.request.section as u16)
+    }
+
     /// The file's name as people know it, if the driver could tell.
     pub fn path(&self) -> Option<PathBuf> {
         if self.request.flags & (FLAG_NO_PATH | FLAG_PATH_TRUNCATED) != 0 {

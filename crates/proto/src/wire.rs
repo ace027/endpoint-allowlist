@@ -1,11 +1,14 @@
 //! The messages the agent and server exchange.
 
+use std::net::IpAddr;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     fence::{Deed, Identity},
+    network::Direction,
     policy::{File, Mode},
     sign::Envelope,
     storage::Access,
@@ -109,6 +112,24 @@ pub struct Drive {
     pub serial: String,
 }
 
+/// A connection that a network rule refused, or would have refused.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NetworkEvent {
+    pub rule_id: String,
+    pub direction: Direction,
+    pub outcome: Outcome,
+    /// The path of the program that did it, and what rules know it by.
+    pub program: String,
+    pub identity: Identity,
+    /// The other computer.
+    pub address: IpAddr,
+    /// Of the computer that the connection goes to.
+    pub port: u16,
+    pub count: i64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
 /// Something a storage rule refused, or would have refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StorageEvent {
@@ -163,6 +184,8 @@ pub struct CheckinRequest {
     pub fenced: Vec<FenceEvent>,
     #[serde(default)]
     pub stored: Vec<StorageEvent>,
+    #[serde(default)]
+    pub connected: Vec<NetworkEvent>,
     #[serde(default)]
     pub requests: Vec<AccessRequest>,
     #[serde(default)]

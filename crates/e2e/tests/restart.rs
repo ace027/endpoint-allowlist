@@ -1,5 +1,5 @@
-//! Restarts a real Windows with the driver and the agent installed, and plugs USB
-//! drives into it.
+//! Restarts a real Windows with the driver and the agent installed, plugs USB
+//! drives into it, and limits its network.
 //!
 //! Windows runs in a throwaway virtual machine that `scripts/vm/make.sh` made in
 //! the folder that `ALLOWLIST_VM` names. `ALLOWLIST_WINDOWS_FILES` names a folder
@@ -9,6 +9,7 @@
 use std::{
     fs::OpenOptions,
     io::{Read, Seek, SeekFrom, Write},
+    net::{TcpListener, TcpStream},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -347,6 +348,94 @@ async fn usb_drives(windows: &Windows, lab: &Lab<'_>, folder: &Path) {
     windows.pull_out(&disk, f).await;
 }
 
+/// Rules about the network, while the driver is blocking. Windows reaches this
+/// computer at 10.0.2.2, and this computer reaches Windows at `INCOMING`.
+async fn network(windows: &Windows, lab: &Lab<'_>) {
+    const INCOMING: &str = "127.0.0.1:2223";
+    let save = async |rule: Value, replaces: Option<&str>| {
+        let path = format!("groups/{}/network", lab.group);
+        let body = json!({"rule": rule, "replaces": replaces});
+        let answer = lab.admin.post(&path, body).await;
+        lab.settled("blocking").await;
+        // The rules go to the driver just after its mode.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        answer["id"].as_str().unwrap().to_owned()
+    };
+    let here = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = here.local_addr().unwrap().port();
+    let connect = format!(r"C:\lab\fenced.exe connect 10.0.2.2:{port}");
+    let answer = windows.tell_machine("hostfwd_add tcp:127.0.0.1:2223-:4000");
+    println!("  {answer}");
+    // Whether somebody gets through to a program in Windows.
+    let listens = || {
+        std::thread::scope(|scope| {
+            let listener = scope.spawn(|| windows.start(r"C:\lab\fenced.exe listen 0.0.0.0:4000"));
+            while !listener.is_finished() {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(TcpStream::connect(INCOMING));
+            }
+            listener.join().unwrap()
+        })
+    };
+
+    println!("The network without a rule");
+    assert_eq!(windows.start(&connect), "0");
+    assert_eq!(listens(), "0");
+
+    println!("Nothing goes out");
+    let mut rule = json!({"name": "Out", "direction": "out"});
+    let id = save(rule.clone(), None).await;
+    assert_eq!(windows.start(&connect), "5");
+    assert_eq!(listens(), "0");
+    // The agent itself still gets through, several times.
+    for _ in 0..3 {
+        let before = lab.computer().await["last_seen"].clone();
+        until("the agent checks in", lab.patience, async || {
+            lab.computer().await["last_seen"] != before
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let seen = lab.admin.get(&format!("network/{id}/events")).await;
+    println!("  {seen:#}");
+    let refused = seen.as_array().unwrap().iter().any(|event| {
+        event["address"] == "10.0.2.2" && event["port"] == port && event["blocked"] == true
+    });
+    assert!(refused, "not reported");
+
+    println!("After a restart, except one address");
+    rule["except"] = json!([{"target": format!("10.0.2.2:{port}")}]);
+    let id = save(rule, Some(&id)).await;
+    windows.restart_politely().await;
+    heard_from(lab, "blocking").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(windows.start(&connect), "0");
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+    let connect_other = format!(r"C:\lab\fenced.exe connect 10.0.2.2:{port}");
+    assert_eq!(windows.start(&connect_other), "5");
+
+    println!("Nothing comes in, except SSH");
+    let rule = json!({"name": "In", "direction": "in", "except": [{"target": "10.0.2.0/24:22"}]});
+    let incoming = save(rule, None).await;
+    assert_eq!(listens(), "5");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let seen = lab.admin.get(&format!("network/{incoming}/events")).await;
+    println!("  {seen:#}");
+    let refused = seen.as_array().unwrap().iter().any(|event| {
+        event["direction"] == "in" && event["port"] == 4000 && event["blocked"] == true
+    });
+    assert!(refused, "not reported");
+    for id in [id, incoming] {
+        let path = format!("network/{id}/revoke");
+        lab.admin.post(&path, json!({})).await;
+    }
+    lab.settled("blocking").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(windows.start(&connect_other), "0");
+    assert_eq!(listens(), "0");
+}
+
 fn text(output: &Output) -> String {
     format!(
         "{}{}",
@@ -480,6 +569,7 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
     }
 
     usb_drives(&windows, &lab, server.folder.path()).await;
+    network(&windows, &lab).await;
 
     println!("Safe Mode");
     windows.works("bcdedit.exe /set {default} safeboot network");

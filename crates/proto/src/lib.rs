@@ -1,6 +1,7 @@
 //! Shared by the server and the agent, so both judge a file the same way.
 
 pub mod fence;
+pub mod network;
 pub mod policy;
 pub mod sign;
 pub mod storage;

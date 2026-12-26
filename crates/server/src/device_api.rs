@@ -107,6 +107,7 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
     if request.events.len() > MAX_EVENTS
         || request.fenced.len() > MAX_EVENTS
         || request.stored.len() > MAX_EVENTS
+        || request.connected.len() > MAX_EVENTS
         || request.requests.len() > MAX_REQUESTS
         || request.open_requests.len() > MAX_OPEN_REQUESTS
     {
@@ -143,6 +144,19 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         }
         event.program = clean(&event.program, 1024);
         event.target = clean(&event.target, 1024);
+        event.last_seen = event.last_seen.min(now);
+        event.first_seen = event.first_seen.min(event.last_seen);
+    }
+    for (index, event) in request.connected.iter_mut().enumerate() {
+        if let Some(file) = &event.identity.file {
+            file.validate()
+                .map_err(|error| bad(format!("network event {index}: {error}")))?;
+        }
+        if !(1..=1_000_000).contains(&event.count) {
+            return Err(bad(format!("network event {index}: count out of range")));
+        }
+        event.identity.name = clean(&event.identity.name, 255);
+        event.program = clean(&event.program, 1024);
         event.last_seen = event.last_seen.min(now);
         event.first_seen = event.first_seen.min(event.last_seen);
     }
@@ -262,11 +276,15 @@ pub async fn checkin(
         ));
     };
     // If our last answer was lost, the agent sends the same batch again.
-    let empty = request.events.is_empty() && request.fenced.is_empty() && request.stored.is_empty();
+    let empty = request.events.is_empty()
+        && request.fenced.is_empty()
+        && request.stored.is_empty()
+        && request.connected.is_empty();
     if !empty && request.batch_seq > last_batch {
         save_events(&mut tx, device, &client, &group, &request.events).await?;
         save_fenced(&mut tx, device, &group, &request.fenced).await?;
         save_stored(&mut tx, device, &group, &request.stored).await?;
+        save_connected(&mut tx, device, &group, &request.connected).await?;
         sqlx::query("UPDATE devices SET batch_seq=$2 WHERE id=$1")
             .bind(device)
             .bind(request.batch_seq)
@@ -365,6 +383,68 @@ async fn save_events(
     .bind(events.iter().map(|e| e.first_seen).collect::<Vec<_>>())
     .bind(events.iter().map(|e| e.last_seen).collect::<Vec<_>>())
     .bind(client)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Reports about a network rule that this group does not have are dropped.
+async fn save_connected(
+    db: &mut PgConnection,
+    device: &str,
+    group: &str,
+    events: &[NetworkEvent],
+) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<Vec<u8>> = events
+        .iter()
+        .map(|e| {
+            let parts = (e.direction, e.outcome, &e.program, e.address, e.port);
+            Ok(Sha256::digest(serde_json::to_vec(&parts)?).to_vec())
+        })
+        .collect::<Result<_>>()?;
+    let identities = events
+        .iter()
+        .map(|e| serde_json::to_value(&e.identity))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let texts = |pick: fn(&NetworkEvent) -> &str| events.iter().map(pick).collect::<Vec<_>>();
+    sqlx::query(
+        "INSERT INTO network_events
+           (rule_id, device_id, key, direction, outcome, program, identity, address, port,
+            count, first_seen, last_seen)
+         SELECT t.rule, $2, t.key, min(t.direction), min(t.outcome), min(t.program),
+           (array_agg(t.identity))[1], min(t.address), min(t.port), sum(t.count)::bigint,
+           min(t.first_seen), max(t.last_seen)
+         FROM unnest($3::text[], $4::bytea[], $5::text[], $6::text[], $7::text[], $8::jsonb[],
+             $9::text[], $10::integer[], $11::bigint[], $12::timestamptz[], $13::timestamptz[])
+           AS t(rule, key, direction, outcome, program, identity, address, port, count,
+             first_seen, last_seen)
+         JOIN network_rules r ON r.id = t.rule AND r.group_id = $1
+         GROUP BY t.rule, t.key
+         ON CONFLICT (rule_id, device_id, key) DO UPDATE
+         SET count = network_events.count + excluded.count,
+             last_seen = greatest(network_events.last_seen, excluded.last_seen)",
+    )
+    .bind(group)
+    .bind(device)
+    .bind(texts(|e| &e.rule_id))
+    .bind(keys)
+    .bind(texts(|e| e.direction.as_str()))
+    .bind(texts(|e| e.outcome.as_str()))
+    .bind(texts(|e| &e.program))
+    .bind(identities)
+    .bind(
+        events
+            .iter()
+            .map(|e| e.address.to_string())
+            .collect::<Vec<_>>(),
+    )
+    .bind(events.iter().map(|e| i32::from(e.port)).collect::<Vec<_>>())
+    .bind(events.iter().map(|e| e.count).collect::<Vec<_>>())
+    .bind(events.iter().map(|e| e.first_seen).collect::<Vec<_>>())
+    .bind(events.iter().map(|e| e.last_seen).collect::<Vec<_>>())
     .execute(db)
     .await?;
     Ok(())
