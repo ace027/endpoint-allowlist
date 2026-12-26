@@ -108,6 +108,7 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         || request.fenced.len() > MAX_EVENTS
         || request.stored.len() > MAX_EVENTS
         || request.connected.len() > MAX_EVENTS
+        || request.elevated.len() > MAX_EVENTS
         || request.requests.len() > MAX_REQUESTS
         || request.open_requests.len() > MAX_OPEN_REQUESTS
     {
@@ -159,6 +160,22 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         event.program = clean(&event.program, 1024);
         event.last_seen = event.last_seen.min(now);
         event.first_seen = event.first_seen.min(event.last_seen);
+    }
+    for (index, event) in request.elevated.iter_mut().enumerate() {
+        if let Some(file) = &event.identity.file {
+            file.validate()
+                .map_err(|error| bad(format!("elevation event {index}: {error}")))?;
+        }
+        if event.id.is_empty() || event.id.len() > 64 {
+            return Err(bad(format!("elevation event {index}: bad id")));
+        }
+        event.identity.name = clean(&event.identity.name, 255);
+        event.program = clean(&event.program, 1024);
+        event.arguments = clean(&event.arguments, 2000);
+        event.person = clean(&event.person, 255);
+        event.sid = clean(&event.sid, 200);
+        event.reason = clean(&event.reason, 500);
+        event.at = event.at.min(now);
     }
     for (index, event) in request.stored.iter_mut().enumerate() {
         if let Some(file) = &event.identity.file {
@@ -279,12 +296,14 @@ pub async fn checkin(
     let empty = request.events.is_empty()
         && request.fenced.is_empty()
         && request.stored.is_empty()
-        && request.connected.is_empty();
+        && request.connected.is_empty()
+        && request.elevated.is_empty();
     if !empty && request.batch_seq > last_batch {
         save_events(&mut tx, device, &client, &group, &request.events).await?;
         save_fenced(&mut tx, device, &group, &request.fenced).await?;
         save_stored(&mut tx, device, &group, &request.stored).await?;
         save_connected(&mut tx, device, &group, &request.connected).await?;
+        save_elevated(&mut tx, device, &group, &request.elevated).await?;
         sqlx::query("UPDATE devices SET batch_seq=$2 WHERE id=$1")
             .bind(device)
             .bind(request.batch_seq)
@@ -383,6 +402,48 @@ async fn save_events(
     .bind(events.iter().map(|e| e.first_seen).collect::<Vec<_>>())
     .bind(events.iter().map(|e| e.last_seen).collect::<Vec<_>>())
     .bind(client)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Reports about an elevation rule that this group does not have are dropped.
+async fn save_elevated(
+    db: &mut PgConnection,
+    device: &str,
+    group: &str,
+    events: &[ElevationEvent],
+) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let identities = events
+        .iter()
+        .map(|e| serde_json::to_value(&e.identity))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let texts = |pick: fn(&ElevationEvent) -> &str| events.iter().map(pick).collect::<Vec<_>>();
+    sqlx::query(
+        "INSERT INTO elevation_events
+           (rule_id, device_id, id, program, identity, arguments, person, sid, reason, last_seen)
+         SELECT t.rule, $2, t.id, t.program, t.identity, t.arguments, t.person, t.sid, t.reason,
+           t.at
+         FROM unnest($3::text[], $4::text[], $5::text[], $6::jsonb[], $7::text[], $8::text[],
+             $9::text[], $10::text[], $11::timestamptz[])
+           AS t(rule, id, program, identity, arguments, person, sid, reason, at)
+         JOIN elevation_rules r ON r.id = t.rule AND r.group_id = $1
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group)
+    .bind(device)
+    .bind(texts(|e| &e.rule_id))
+    .bind(texts(|e| &e.id))
+    .bind(texts(|e| &e.program))
+    .bind(identities)
+    .bind(texts(|e| &e.arguments))
+    .bind(texts(|e| &e.person))
+    .bind(texts(|e| &e.sid))
+    .bind(texts(|e| &e.reason))
+    .bind(events.iter().map(|e| e.at).collect::<Vec<_>>())
     .execute(db)
     .await?;
     Ok(())

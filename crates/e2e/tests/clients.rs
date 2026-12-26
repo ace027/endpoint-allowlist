@@ -7,7 +7,10 @@ use proto::{
     network::Direction,
     policy::{File, Signer},
     storage::Access,
-    wire::{AccessRequest, CheckinRequest, Event, FenceEvent, NetworkEvent, Outcome, StorageEvent},
+    wire::{
+        AccessRequest, CheckinRequest, ElevationEvent, Event, FenceEvent, NetworkEvent, Outcome,
+        StorageEvent,
+    },
 };
 use serde_json::{Value, json};
 
@@ -19,6 +22,7 @@ struct Client<'a> {
     fence: String,
     storage: String,
     network: String,
+    elevation: String,
     request: String,
     computer: RawComputer<'a>,
 }
@@ -63,6 +67,11 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
         .post(&format!("{base}/network"), json!({ "rule": network }))
         .await;
     let network = text(network, "id");
+    let elevation = json!({"name": name, "program": {"sha256": "e".repeat(64)}});
+    let elevation = staff
+        .post(&format!("{base}/elevation"), json!({ "rule": elevation }))
+        .await;
+    let elevation = text(elevation, "id");
     let computer = server
         .raw_computer(&staff.token(&group, 1).await, false)
         .await;
@@ -71,7 +80,12 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
     let (status, answer) = computer
         .check_in(
             1,
-            &activity(name, [&fence, &storage, &network], &request, now),
+            &activity(
+                name,
+                [&fence, &storage, &network, &elevation],
+                &request,
+                now,
+            ),
         )
         .await;
     assert_eq!(status, 200, "{answer}");
@@ -82,6 +96,7 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
         fence,
         storage,
         network,
+        elevation,
         request,
         computer,
     }
@@ -89,7 +104,7 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
 
 fn activity(
     name: &str,
-    [fence, storage, network]: [&str; 3],
+    [fence, storage, network, elevation]: [&str; 4],
     request: &str,
     now: chrono::DateTime<Utc>,
 ) -> CheckinRequest {
@@ -140,6 +155,17 @@ fn activity(
             count: 1,
             first_seen: now,
             last_seen: now,
+        }],
+        elevated: vec![ElevationEvent {
+            id: request.into(),
+            rule_id: elevation.into(),
+            program: format!("{name}.exe"),
+            identity: Identity::default(),
+            arguments: String::new(),
+            person: "someone".into(),
+            sid: "S-1-5-21-1".into(),
+            reason: String::new(),
+            at: now,
         }],
         requests: vec![AccessRequest {
             id: request.into(),
@@ -194,6 +220,7 @@ async fn no_route_reaches_another_client() {
         "fences" => json!({ "fence": fence }),
         "storage" => json!({ "rule": storage }),
         "network" => json!({"rule": {"name": "x", "direction": "in"}}),
+        "elevation" => json!({"rule": {"name": "x", "program": {"sha256": "f".repeat(64)}}}),
         "mode" => json!({"mode": "audit"}),
         "protect" => json!({"protect": false}),
         "rollback" => json!({"version": 1}),
@@ -217,6 +244,7 @@ async fn no_route_reaches_another_client() {
             "fences" => &whose.fence,
             "storage" => &whose.storage,
             "network" => &whose.network,
+            "elevation" => &whose.elevation,
             "devices" => &whose.computer.id,
             "people" => "ann",
             _ => "",
@@ -273,6 +301,7 @@ async fn no_route_reaches_another_client() {
         "fences",
         "storage",
         "network",
+        "elevation",
         "versions",
         "unapproved",
     ] {
@@ -283,6 +312,7 @@ async fn no_route_reaches_another_client() {
         format!("fences/{}/events", south.fence),
         format!("storage/{}/events", south.storage),
         format!("network/{}/events", south.network),
+        format!("elevation/{}/events", south.elevation),
         "devices".into(),
         "requests".into(),
         "groups".into(),
@@ -321,7 +351,12 @@ async fn a_computer_cannot_mislead_another_client() {
     // Reports about another client's fence and other limits are dropped.
     let mut report = activity(
         "South",
-        [&north.fence, &north.storage, &north.network],
+        [
+            &north.fence,
+            &north.storage,
+            &north.network,
+            &north.elevation,
+        ],
         "request-2",
         Utc::now(),
     );
@@ -331,6 +366,7 @@ async fn a_computer_cannot_mislead_another_client() {
         format!("fences/{}/events", north.fence),
         format!("storage/{}/events", north.storage),
         format!("network/{}/events", north.network),
+        format!("elevation/{}/events", north.elevation),
     ] {
         let events = staff.get(&path).await;
         assert_eq!(events.as_array().unwrap().len(), 1);

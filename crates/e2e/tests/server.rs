@@ -7,7 +7,10 @@ use proto::{
     network::Direction,
     policy::{File, Signer},
     storage::Access,
-    wire::{CheckinRequest, Drive, Event, FenceEvent, NetworkEvent, Outcome, StorageEvent},
+    wire::{
+        CheckinRequest, Drive, ElevationEvent, Event, FenceEvent, NetworkEvent, Outcome,
+        StorageEvent,
+    },
 };
 use reqwest::StatusCode;
 use serde_json::json;
@@ -529,5 +532,71 @@ async fn network_rules_change_and_forget_what_they_now_allow() {
     assert_eq!(rules.as_array().unwrap().len(), 1);
     assert_eq!(rules[0]["id"], id);
     admin.post(&format!("network/{id}/revoke"), json!({})).await;
+    assert_eq!(admin.get(&path).await, json!([]));
+}
+
+#[tokio::test]
+async fn elevation_rules_and_who_used_them() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let approver = server.sign_in("bob", "approver").await;
+    let group = admin.group("Office", false).await;
+    let computer = server
+        .raw_computer(&admin.token(&group, 1).await, false)
+        .await;
+    let path = format!("groups/{group}/elevation");
+    let rule = json!({"name": "Printer setup", "program": {"sha256": "a".repeat(64)}});
+    for (field, bad) in [
+        // Anyone can name a file like this.
+        ("program", json!({"name": "setup.exe"})),
+        ("people", json!([""])),
+        ("name", json!("")),
+    ] {
+        let mut broken = rule.clone();
+        broken[field] = bad;
+        let (status, _) = admin.try_post(&path, json!({ "rule": broken })).await;
+        assert!(status.is_client_error(), "{field}: {status}");
+    }
+    let (status, _) = approver.try_post(&path, json!({ "rule": rule })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "only admins hand out rights");
+    let id = admin.post(&path, json!({ "rule": rule })).await["id"].clone();
+    let id = id.as_str().unwrap();
+
+    let start = |event: &str, rule: &str| ElevationEvent {
+        id: event.into(),
+        rule_id: rule.into(),
+        program: r"C:\Users\sue\setup.exe".into(),
+        identity: Identity::default(),
+        arguments: "/quiet".into(),
+        person: r"CORP\sue".into(),
+        sid: "S-1-5-21-1".into(),
+        reason: "new printer".into(),
+        at: Utc::now(),
+    };
+    let mut request = CheckinRequest {
+        batch_seq: 1,
+        elevated: vec![
+            start("1", id),
+            start("2", id),
+            start("3", "elevation_of_someone_else"),
+        ],
+        ..Default::default()
+    };
+    let (status, answer) = computer.check_in(1, &request).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let policy = answer["policy"].to_string();
+    assert!(!policy.is_empty(), "{answer}");
+    // One comes again in a later batch.
+    request.batch_seq = 2;
+    assert_eq!(computer.check_in(2, &request).await.0, 200);
+    let events = admin.get(&format!("elevation/{id}/events")).await;
+    let events = events.as_array().unwrap();
+    assert_eq!(events.len(), 2, "every start once: {events:#?}");
+    assert_eq!(events[0]["reason"], "new printer");
+
+    // An approver can take rights away, though not give them.
+    approver
+        .post(&format!("elevation/{id}/revoke"), json!({}))
+        .await;
     assert_eq!(admin.get(&path).await, json!([]));
 }

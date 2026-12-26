@@ -248,6 +248,7 @@ impl Agent {
             fenced: batch.fenced.clone(),
             stored: batch.stored.clone(),
             connected: batch.connected.clone(),
+            elevated: batch.elevated.clone(),
             open_requests: self
                 .state
                 .requests
