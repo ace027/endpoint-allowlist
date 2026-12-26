@@ -185,9 +185,6 @@ pub fn limit(command: &Command, ranges: impl ExactSizeIterator<Item = Range>) ->
 /// nothing of them stays behind.
 fn connect() -> NTSTATUS {
     const RPC_C_AUTHN_WINNT: u32 = 10;
-    const FWPM_SESSION_FLAG_DYNAMIC: u32 = 1;
-    /// The callout may allow, block, or leave the decision to others.
-    const FWP_ACTION_CALLOUT_UNKNOWN: u32 = 0x4000 | 0x0005;
 
     let mut title: [u16; 32] = ports::utf16("Endpoint allowlist");
     let title = title.as_mut_ptr();
@@ -239,6 +236,7 @@ fn connect() -> NTSTATUS {
             filter.displayData.name = title;
             filter.layerKey = *place;
             filter.subLayerKey = SUBLAYER;
+            // It may allow, block, or leave the decision to others.
             filter.action.type_ = FWP_ACTION_CALLOUT_UNKNOWN;
             filter.action.__bindgen_anon_1.calloutKey = callout_name(layer);
             status = FwpmFilterAdd0(engine, &filter, null_mut(), null_mut());
@@ -306,9 +304,6 @@ unsafe extern "C" fn check(
     out: *mut FWPS_CLASSIFY_OUT0,
 ) {
     use FWPS_BUILTIN_LAYERS_ as Layer;
-    const HAS_PROCESS: u32 = 0x40;
-    const RIGHT_TO_DECIDE: u32 = 1;
-    const FWP_ACTION_BLOCK: u32 = 0x1000 | 0x0001;
 
     if MODE.load(SeqCst) == MODE_OFF {
         return;
@@ -316,7 +311,7 @@ unsafe extern "C" fn check(
     // SAFETY: Windows passes valid records, whose values have the types that
     // belong to the layer.
     unsafe {
-        if (*about).currentMetadataValues & HAS_PROCESS == 0 {
+        if (*about).currentMetadataValues & FWPS_METADATA_FIELD_PROCESS_ID == 0 {
             return;
         }
         let process = (*about).processId as usize;
@@ -366,9 +361,9 @@ unsafe extern "C" fn check(
             return;
         }
         ports::report_connection(process, address, port);
-        if fences::is_held(refusing) && (*out).rights & RIGHT_TO_DECIDE != 0 {
+        if fences::is_held(refusing) && (*out).rights & FWPS_RIGHT_ACTION_WRITE != 0 {
             (*out).actionType = FWP_ACTION_BLOCK;
-            (*out).rights &= !RIGHT_TO_DECIDE;
+            (*out).rights &= !FWPS_RIGHT_ACTION_WRITE;
         }
     }
 }

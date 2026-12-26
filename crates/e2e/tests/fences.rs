@@ -10,6 +10,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -33,6 +34,22 @@ fn spawn(program: &Path, arguments: &[&str]) -> Child {
     Command::new(program).args(arguments).spawn().unwrap()
 }
 
+/// What went wrong so far. The test goes on, because one run tells more that way.
+static FAULTS: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+fn check(found: Option<i32>, expected: Option<i32>, what: &str) {
+    if found == expected {
+        println!("  as expected: {what}");
+    } else {
+        fault(format!("{what}: {found:?} instead of {expected:?}"));
+    }
+}
+
+fn fault(what: String) {
+    println!("  WRONG: {what}");
+    FAULTS.lock().unwrap().push(what);
+}
+
 /// One program inside the fences and one outside.
 struct Pair {
     inside: PathBuf,
@@ -49,16 +66,17 @@ fn run(program: &Path, arguments: &[&str]) -> Option<i32> {
 
 impl Pair {
     fn may(&self, arguments: &[&str]) {
-        assert_eq!(run(&self.inside, arguments), WORKED, "{arguments:?}");
-        println!("  allowed: {arguments:?}");
+        let what = format!("allowed {arguments:?}");
+        check(run(&self.inside, arguments), WORKED, &what);
     }
 
     /// Refused for the one inside. The other one can do it, so it is the fence
     /// that refuses.
     fn may_not(&self, arguments: &[&str]) {
-        assert_eq!(run(&self.inside, arguments), REFUSED, "{arguments:?}");
-        assert_eq!(run(&self.outside, arguments), WORKED, "{arguments:?}");
-        println!("  refused: {arguments:?}");
+        let what = format!("refused {arguments:?}");
+        check(run(&self.inside, arguments), REFUSED, &what);
+        let what = format!("allowed outside {arguments:?}");
+        check(run(&self.outside, arguments), WORKED, &what);
     }
 }
 
@@ -83,7 +101,9 @@ fn has(events: &[Value], deed: &str, target: &str, blocked: bool) {
             && text.ends_with(&target.to_lowercase())
             && event["blocked"] == blocked
     });
-    assert!(found, "no {deed} of {target} in {events:#?}");
+    if !found {
+        fault(format!("no {deed} of {target} in {events:#?}"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -227,7 +247,8 @@ async fn a_fence_holds_a_program_and_what_it_starts() {
         &bystander_id,
         &format!("\"{child}\" read \"{secret}\""),
     ]);
-    assert_eq!(run(Path::new(child), &["read", &secret]), WORKED);
+    let alone = run(Path::new(child), &["read", &secret]);
+    check(alone, WORKED, "allowed when started by somebody else");
 
     println!("The network");
     pair.may(&["connect", &open]);
@@ -244,13 +265,13 @@ async fn a_fence_holds_a_program_and_what_it_starts() {
         std::thread::sleep(Duration::from_secs(1));
         // Goes wrong when the other side is inside the fence.
         drop(TcpStream::connect_timeout(&address, Duration::from_secs(3)));
-        assert_eq!(listener.wait().unwrap().code(), expected);
+        check(listener.wait().unwrap().code(), expected, "listening");
     }
 
     println!("What was running before");
     fs::write(path("go"), "").unwrap();
     let mut early = early;
-    assert_eq!(early.wait().unwrap().code(), REFUSED);
+    check(early.wait().unwrap().code(), REFUSED, "refused later");
     let victim = |program: &Path| {
         let mut victim = spawn(&pair.outside, &["when", &path("never"), "read", &secret]);
         std::thread::sleep(Duration::from_millis(500));
@@ -259,8 +280,8 @@ async fn a_fence_holds_a_program_and_what_it_starts() {
         victim.wait().unwrap();
         code
     };
-    assert_eq!(victim(&pair.inside), REFUSED);
-    assert_eq!(victim(&pair.outside), WORKED);
+    check(victim(&pair.inside), REFUSED, "refused to stop a program");
+    check(victim(&pair.outside), WORKED, "allowed to stop a program");
 
     println!("The reports");
     let seen = events(&lab, &files_id).await;
@@ -321,4 +342,6 @@ async fn a_fence_holds_a_program_and_what_it_starts() {
     drop(running);
     bystander.kill().unwrap();
     bystander.wait().unwrap();
+    let faults = FAULTS.lock().unwrap();
+    assert!(faults.is_empty(), "{faults:#?}");
 }

@@ -78,7 +78,8 @@ impl Image {
     /// Reads the file unless that was done before. It must still be the one that
     /// was started.
     fn learn(&self, shared: &Shared) {
-        if matches!(*lock(&self.file), Some((_, true))) {
+        // The kernel's own processes have no file, only a name or not even that.
+        if !self.path.has_root() || matches!(*lock(&self.file), Some((_, true))) {
             return;
         }
         let read = || -> Result<(Arc<File>, bool)> {
