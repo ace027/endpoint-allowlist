@@ -30,7 +30,7 @@ jobs:
         run: |
           $service = Get-Service postgresql* ; Set-Service $service.Name -StartupType Manual; Start-Service $service.Name
           "DATABASE_URL=postgres://postgres:root@127.0.0.1:5432/postgres" >> $env:GITHUB_ENV
-          New-Item -ItemType Directory C:\demo, pictures | Out-Null
+          New-Item -ItemType Directory -Force C:\demo, pictures | Out-Null
           Copy-Item demo/* C:\demo
           Push-Location C:\demo; npm init -y | Out-Null; npm install --silent playwright-core@1.56; Pop-Location
           ./scripts/load-test-driver.ps1
