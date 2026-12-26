@@ -3,8 +3,9 @@
 use chrono::Utc;
 use e2e::Server;
 use proto::{
+    fence::{Deed, Identity},
     policy::File,
-    wire::{CheckinRequest, Event, Outcome},
+    wire::{CheckinRequest, Event, FenceEvent, Outcome},
 };
 use reqwest::StatusCode;
 use serde_json::json;
@@ -217,4 +218,95 @@ async fn admins_can_only_do_what_their_role_allows() {
         .await
         .unwrap();
     assert_eq!(admin.try_post(&mode, json!({"mode": "audit"})).await.0, 401);
+}
+
+#[tokio::test]
+async fn fences_change_and_forget_what_they_now_allow() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Office", false).await;
+    let computer = server
+        .raw_computer(&admin.token(&group, 1).await, false)
+        .await;
+    let path = format!("groups/{group}/fences");
+    let mut fence = json!({
+        "name": "Word",
+        "programs": [{"name": "WinWord.exe"}],
+        "start": {"except": [{"name": "cmd.exe"}, {"name": "powershell.exe"}]},
+        "write": {"only": [r"C:\Users\*\Documents"]},
+    });
+    for (field, bad) in [
+        ("write", json!({"only": ["Documents"]})),
+        ("programs", json!([])),
+        ("clipboard", json!({"only": []})),
+    ] {
+        let mut broken = fence.clone();
+        broken[field] = bad;
+        let (status, _) = admin.try_post(&path, json!({ "fence": broken })).await;
+        assert!(status.is_client_error(), "{field}: {status}");
+    }
+    let id = admin.post(&path, json!({ "fence": fence })).await["id"].clone();
+    let id = id.as_str().unwrap();
+
+    let seen = |deed, target: &str, started: Option<&str>| FenceEvent {
+        fence_id: id.into(),
+        deed,
+        outcome: Outcome::WouldBlock,
+        program: r"C:\Office\WINWORD.EXE".into(),
+        target: target.into(),
+        started: started.map(|name| Identity {
+            name: name.into(),
+            file: None,
+        }),
+        count: 2,
+        first_seen: Utc::now(),
+        last_seen: Utc::now(),
+    };
+    let write = seen(Deed::Write, r"D:\a.txt", None);
+    let mut unknown = write.clone();
+    unknown.fence_id = "fence_of_someone_else".into();
+    let request = CheckinRequest {
+        batch_seq: 1,
+        fenced: vec![
+            write.clone(),
+            write,
+            seen(Deed::Start, r"C:\Windows\System32\cmd.exe", Some("Cmd.Exe")),
+            unknown,
+        ],
+        ..Default::default()
+    };
+    // Sent twice, as after a lost answer.
+    let (status, answer) = computer.check_in(1, &request).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(computer.check_in(2, &request).await.0, 200);
+    let events = admin.get(&format!("fences/{id}/events")).await;
+    assert_eq!(events.as_array().unwrap().len(), 2, "{events}");
+    assert_eq!(
+        (&events[0]["count"], &events[0]["target"]),
+        (&json!(4), &json!(r"D:\a.txt"))
+    );
+
+    // Allowing the folder keeps the other event and drops this one.
+    fence["write"] = json!({"only": [r"C:\Users\*\Documents", "D:\\"]});
+    let change = json!({"fence": fence, "replaces": id});
+    let new = admin.post(&path, change.clone()).await["id"].clone();
+    let events = admin
+        .get(&format!("fences/{}/events", new.as_str().unwrap()))
+        .await;
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(events[0]["deed"], "start");
+    let (status, _) = admin.try_post(&path, change).await;
+    assert_eq!(status, 400, "two people cannot change the same one");
+
+    // Going back brings the old one back.
+    let versions = admin.get(&format!("groups/{group}/versions")).await;
+    assert_eq!(versions[0]["reason"], "fence Word changed");
+    admin
+        .post(&format!("groups/{group}/rollback"), json!({"version": 2}))
+        .await;
+    let fences = admin.get(&path).await;
+    assert_eq!(fences.as_array().unwrap().len(), 1);
+    assert_eq!(fences[0]["id"], id);
+    admin.post(&format!("fences/{id}/revoke"), json!({})).await;
+    assert_eq!(admin.get(&path).await, json!([]));
 }

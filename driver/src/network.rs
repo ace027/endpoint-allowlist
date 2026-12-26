@@ -29,7 +29,7 @@ struct Limits {
 struct Table(UnsafeCell<Limits>);
 // SAFETY: every access holds `LOCK`.
 unsafe impl Sync for Table {}
-struct Lock(UnsafeCell<EX_SPIN_LOCK>);
+struct Lock(UnsafeCell<i32>);
 // SAFETY: only Windows' own locking routines touch it.
 unsafe impl Sync for Lock {}
 
@@ -305,7 +305,7 @@ unsafe extern "C" fn check(
     _flow: u64,
     out: *mut FWPS_CLASSIFY_OUT0,
 ) {
-    use _FWPS_BUILTIN_LAYERS as Layer;
+    use FWPS_BUILTIN_LAYERS_ as Layer;
     const HAS_PROCESS: u32 = 0x40;
     const RIGHT_TO_DECIDE: u32 = 1;
     const FWP_ACTION_BLOCK: u32 = 0x1000 | 0x0001;

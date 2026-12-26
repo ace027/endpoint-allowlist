@@ -22,7 +22,7 @@ main { max-width: 1200px; margin: 0 auto; padding: 24px; }
 h1 { font-size: 21px; margin: 0 0 4px; }
 h2 { font-size: 16px; margin: 28px 0 8px; }
 .lead { color: var(--muted); margin: 0 0 16px; max-width: 70ch; }
-button, input, select { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+button, input, select, textarea { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
 button { cursor: pointer; }
 button.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 button.quiet { border-color: transparent; background: none; color: var(--accent); }
@@ -40,6 +40,7 @@ td.number { text-align: right; font-variant-numeric: tabular-nums; }
 .tag { display: inline-block; font-size: 13px; padding: 0 8px; border: 1px solid currentcolor; border-radius: 99px; white-space: nowrap; }
 .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
 .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 14px; }
+.bar:has(h2) { margin: 28px 0 8px; } .bar h2 { margin: 0; }
 .empty { padding: 28px; text-align: center; color: var(--muted); }
 #notice { margin: 0; padding: 10px 24px; background: var(--panel); border-bottom: 1px solid var(--line); }
 #notice[hidden] { display: none; }
@@ -48,4 +49,6 @@ dialog { width: min(480px, 92vw); border: 1px solid var(--line); border-radius: 
 dialog::backdrop { background: rgb(0 0 0 / .4); }
 dialog form { display: grid; gap: 12px; }
 dialog label { display: grid; gap: 4px; }
+dialog label:has([type=checkbox]) { grid-template-columns: 1fr auto; }
+textarea { resize: vertical; }
 code.secret { display: block; padding: 10px; background: var(--bg); border-radius: 6px; overflow-wrap: anywhere; user-select: all; }
