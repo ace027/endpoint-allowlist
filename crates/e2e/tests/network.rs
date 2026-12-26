@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use e2e::{Lab, Server};
+use e2e::{Lab, Server, until};
 use serde_json::{Value, json};
 
 const WORKED: Option<i32> = Some(0);
@@ -28,6 +28,17 @@ fn variant(folder: &Path, name: &str) -> PathBuf {
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
     file.write_all(name.as_bytes()).unwrap();
     path
+}
+
+/// Waits until the driver has the latest rules, which shows in what this does. The
+/// agent sends them last, and may read every running program before.
+async fn turns(program: &Path, arguments: &[&str], expected: Option<i32>) {
+    let what = format!("{program:?} {arguments:?} ends with {expected:?}");
+    until(&what, Duration::from_secs(60), async || {
+        let status = Command::new(program).args(arguments).status().unwrap();
+        status.code() == expected
+    })
+    .await;
 }
 
 #[track_caller]
@@ -60,8 +71,6 @@ async fn network_rules_refuse_connections() {
         let body = json!({"rule": rule, "replaces": replaces});
         let answer = lab.admin.post(&path, body).await;
         lab.settled(driver).await;
-        // The rules go to the driver just after its mode.
-        tokio::time::sleep(Duration::from_secs(3)).await;
         answer["id"].as_str().unwrap().to_owned()
     };
     let events = async |rule: &str| {
@@ -102,6 +111,8 @@ async fn network_rules_refuse_connections() {
     println!("A rule before blocking is on");
     let mut rule = json!({"name": "One address", "direction": "out", "targets": [web]});
     let id = save(&rule, None, "watching").await;
+    // Nothing shows from outside when a rule that only watches is there.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     expect(&one, &["connect", &web], WORKED);
     let seen = events(&id).await;
     println!("  {seen:#?}");
@@ -115,7 +126,7 @@ async fn network_rules_refuse_connections() {
     println!("Blocking");
     admin.mode(&lab.group, "enforce").await;
     lab.settled("blocking").await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    turns(&one, &["connect", &web], REFUSED).await;
     for program in [&one, &two] {
         expect(program, &["connect", &web], REFUSED);
         expect(program, &["connect", &plain], WORKED);
@@ -130,8 +141,8 @@ async fn network_rules_refuse_connections() {
     rule["targets"] = json!([address]);
     rule["except"] = json!([{"target": "*:443", "program": {"sha256": two_hash}}]);
     let id = save(&rule, Some(&id), "blocking").await;
+    turns(&one, &["connect", &plain], REFUSED).await;
     expect(&one, &["connect", &web], REFUSED);
-    expect(&one, &["connect", &plain], REFUSED);
     expect(&two, &["connect", &web], WORKED);
     expect(&two, &["connect", &plain], REFUSED);
     // What a program starts does not get its exception.
@@ -147,21 +158,27 @@ async fn network_rules_refuse_connections() {
     let inside = json!({
         "name": "Inside",
         "direction": "out",
-        "targets": ["127.0.0.0/8", own.to_string()],
+        // The last one only shows when the rule has arrived.
+        "targets": ["127.0.0.0/8", own.to_string(), web],
     });
     let inside_id = save(&inside, None, "blocking").await;
+    turns(&two, &["connect", &web], REFUSED).await;
     for address in ["127.0.0.1".to_owned(), own.to_string()] {
         expect(&one, &["connect", &format!("{address}:{port}")], WORKED);
     }
 
-    println!("Only watching, and removed");
+    println!("Removed, and only watching");
+    let revoke = async |id: &str| {
+        admin.post(&format!("network/{id}/revoke"), json!({})).await;
+        lab.settled("blocking").await;
+    };
+    revoke(&inside_id).await;
+    turns(&two, &["connect", &web], WORKED).await;
+    expect(&one, &["connect", &web], REFUSED);
     rule["watch"] = json!(true);
     let id = save(&rule, Some(&id), "blocking").await;
-    expect(&one, &["connect", &web], WORKED);
-    for id in [id, inside_id] {
-        admin.post(&format!("network/{id}/revoke"), json!({})).await;
-    }
-    lab.settled("blocking").await;
+    turns(&one, &["connect", &web], WORKED).await;
+    revoke(&id).await;
     expect(&one, &["connect", &web], WORKED);
     drop(running);
 }

@@ -203,6 +203,10 @@ minutes.
 
 Rules go by address, not by name such as `example.com`.
 
+A rule against everything also stops Windows from setting its clock (port 123) and
+from getting updates. A wrong clock can break secure connections, so leave out
+`*:123`.
+
 ## Try it without a driver
 
 This works on Linux with PostgreSQL installed. `exec` stands in for the driver.
