@@ -1,0 +1,45 @@
+name: Demo
+on:
+  push:
+    branches: [proof]
+permissions:
+  contents: write
+env:
+  GIT_DEFAULT_HASH: sha256
+jobs:
+  demo:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            driver/target
+            target
+          key: driver-${{ hashFiles('Cargo.lock', 'driver/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: driver-
+      - name: Build
+        run: |
+          $driver = Start-Process cargo -ArgumentList 'build','--release','--locked' -WorkingDirectory driver -NoNewWindow -PassThru
+          cargo build --workspace --bins --tests --locked; $rest = $LASTEXITCODE
+          $driver.WaitForExit(); if ($rest -or $driver.ExitCode) { exit 1 }
+      - name: Get ready
+        run: |
+          $service = Get-Service postgresql* ; Set-Service $service.Name -StartupType Manual; Start-Service $service.Name
+          "DATABASE_URL=postgres://postgres:root@127.0.0.1:5432/postgres" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory C:\demo, pictures | Out-Null
+          Copy-Item demo/* C:\demo
+          Push-Location C:\demo; npm init -y | Out-Null; npm install --silent playwright-core@1.56; Pop-Location
+          ./scripts/load-test-driver.ps1
+      - name: Demo
+        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1", DEMO_PICTURES: "${{ github.workspace }}\\pictures" }
+        run: cargo test --workspace --locked --test demo -- --ignored --nocapture
+      - name: Keep the pictures
+        if: always()
+        run: |
+          Get-ChildItem pictures
+          git config user.name github-actions; git config user.email github-actions@users.noreply.github.com
+          git add pictures; git commit -qm "Pictures from the demo run ${{ github.run_id }}"; git push -q origin HEAD:proof
