@@ -66,7 +66,7 @@ impl Pictures {
         let line = Self::line(commands);
         let mut window = Command::new("cmd.exe")
             .raw_arg(format!(
-                "/s /k \"@echo off& title Endpoint allowlist demo& mode con: cols=100 lines=30& prompt $s& {line}\""
+                "/s /c \"(@echo off& title Endpoint allowlist demo& mode con: cols=100 lines=30& color 0F& {line}& pause >nul)>CON 2>&1 <CON\""
             ))
             .current_dir(DEMO)
             .creation_flags(NEW_CONSOLE)
