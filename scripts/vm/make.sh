@@ -48,5 +48,6 @@ sudo qemu-system-x86_64 -daemonize -pidfile qemu.pid -display none -vga std \
     -cpu host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time \
     -drive file=windows.img,format=raw,if=ide,cache=unsafe \
     -nic user,model=e1000e,hostfwd=tcp:127.0.0.1:2222-:22 \
+    -device qemu-xhci \
     -monitor unix:monitor,server,nowait
 sudo chmod 666 monitor

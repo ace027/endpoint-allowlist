@@ -201,6 +201,7 @@ mod tests {
             issued_at: Utc::now(),
             rules: vec![],
             fences: vec![],
+            storage: vec![],
         })
         .unwrap()
     }

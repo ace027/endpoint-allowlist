@@ -5,7 +5,8 @@ use e2e::Server;
 use proto::{
     fence::{Deed, Identity},
     policy::{File, Signer},
-    wire::{CheckinRequest, Event, FenceEvent, Outcome},
+    storage::Access,
+    wire::{CheckinRequest, Drive, Event, FenceEvent, Outcome, StorageEvent},
 };
 use reqwest::StatusCode;
 use serde_json::json;
@@ -352,4 +353,96 @@ async fn the_windows_rules_sort_what_was_seen() {
     assert_eq!(left.len(), 2, "{left:?}");
     assert!(left.contains(&(&b, &json!(true))), "{left:?}");
     assert!(left.contains(&(&c, &json!(false))), "{left:?}");
+}
+
+#[tokio::test]
+async fn storage_rules_change_and_forget_what_they_now_allow() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Office", false).await;
+    let computer = server
+        .raw_computer(&admin.token(&group, 1).await, false)
+        .await;
+    let path = format!("groups/{group}/storage");
+    let mut rule = json!({"name": "No sticks", "on": "drives", "refuse": "changes"});
+    for (field, bad) in [("on", json!("floppies")), ("except", json!([{}]))] {
+        let mut broken = rule.clone();
+        broken[field] = bad;
+        let (status, _) = admin.try_post(&path, json!({ "rule": broken })).await;
+        assert!(status.is_client_error(), "{field}: {status}");
+    }
+    let id = admin.post(&path, json!({ "rule": rule })).await["id"].clone();
+    let id = id.as_str().unwrap();
+
+    let seen = |person: &str, serial: &str| StorageEvent {
+        rule_id: id.into(),
+        access: Access::Write,
+        outcome: Outcome::WouldBlock,
+        program: r"C:\Windows\explorer.exe".into(),
+        identity: Identity::default(),
+        person: person.into(),
+        sid: "S-1-5-21-1-2-3-1001".into(),
+        target: r"E:\a.txt".into(),
+        drive: Some(Drive {
+            name: "Test stick".into(),
+            serial: serial.into(),
+        }),
+        count: 2,
+        first_seen: Utc::now(),
+        last_seen: Utc::now(),
+    };
+    let mut unknown = seen("ann", "1");
+    unknown.rule_id = "storage_of_someone_else".into();
+    let request = CheckinRequest {
+        batch_seq: 1,
+        stored: vec![
+            seen("ann", "1"),
+            seen("ann", "2"),
+            seen("bob", "2"),
+            unknown,
+        ],
+        ..Default::default()
+    };
+    // Sent twice, as after a lost answer.
+    let (status, answer) = computer.check_in(1, &request).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(computer.check_in(2, &request).await.0, 200);
+    let events = admin.get(&format!("storage/{id}/events")).await;
+    let events = events.as_array().unwrap();
+    // The same SID with another name is still the same person.
+    assert_eq!(events.len(), 2, "{events:#?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["drive"]["serial"] == "1" && e["count"] == 2)
+    );
+
+    // What was seen moves over to the changed rule.
+    rule["except"] = json!([{"place": "1"}, {"place": "2", "person": "Nobody"}]);
+    let answer = admin
+        .post(&path, json!({"rule": rule, "replaces": id}))
+        .await;
+    let changed = answer["id"].as_str().unwrap();
+    let events = admin.get(&format!("storage/{changed}/events")).await;
+    assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+    assert_eq!(events[0]["drive"]["serial"], "2");
+    let (status, _) = admin
+        .try_post(&path, json!({"rule": rule, "replaces": id}))
+        .await;
+    assert!(status.is_client_error());
+
+    // An older policy version brings the old rule back.
+    let versions = admin.get(&format!("groups/{group}/versions")).await;
+    let version = versions[1]["version"].clone();
+    admin
+        .post(
+            &format!("groups/{group}/rollback"),
+            json!({ "version": version }),
+        )
+        .await;
+    let rules = admin.get(&path).await;
+    assert_eq!(rules.as_array().unwrap().len(), 1);
+    assert_eq!(rules[0]["id"], id);
+    admin.post(&format!("storage/{id}/revoke"), json!({})).await;
+    assert_eq!(admin.get(&path).await, json!([]));
 }

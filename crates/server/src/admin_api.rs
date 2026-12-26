@@ -13,6 +13,8 @@ use proto::{
     fence::{Deed, Fence, Identity},
     policy::{File, Mode, Rule, Signer},
     sign::Purpose,
+    storage::{Kind, StorageRule, Use},
+    wire::Drive,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,7 +25,7 @@ use crate::{
     device_api::clean,
     error::{Error, Result, forbidden, missing, unauthorized},
     rule_sets,
-    store::{Scope, hash_secret, new_secret},
+    store::{Limit, Scope, hash_secret, new_secret},
 };
 
 const COOKIE: &str = "allowlist_session";
@@ -110,7 +112,13 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/rules/windows", get(windows_rules))
         .route("/groups/{id}/fences", get(list_fences).post(save_fence))
         .route("/fences/{id}/events", get(list_fence_events))
-        .route("/fences/{id}/revoke", post(revoke_fence))
+        .route("/fences/{id}/revoke", post(revoke_limit::<Fence>))
+        .route(
+            "/groups/{id}/storage",
+            get(list_storage_rules).post(save_storage_rule),
+        )
+        .route("/storage/{id}/events", get(list_storage_events))
+        .route("/storage/{id}/revoke", post(revoke_limit::<StorageRule>))
         .route("/groups/{id}/versions", get(list_versions))
         .route("/groups/{id}/unapproved", get(list_unapproved))
         .route("/groups/{id}/mode", post(set_mode))
@@ -226,6 +234,7 @@ async fn list_groups(State(app): Shared, _: Actor) -> Result<Json<Value>> {
         "SELECT g.id, g.name, g.lab, g.mode, g.protect, g.current_version,
            (SELECT count(*) FROM rules r WHERE r.group_id = g.id AND r.revoked_at IS NULL) AS rules,
            (SELECT count(*) FROM fences f WHERE f.group_id = g.id AND f.revoked_at IS NULL) AS fences,
+           (SELECT count(*) FROM storage_rules s WHERE s.group_id = g.id AND s.revoked_at IS NULL) AS storage_rules,
            count(d.id) AS devices,
            count(d.id) FILTER (WHERE d.applied_version = g.current_version) AS up_to_date,
            count(d.id) FILTER (WHERE d.last_seen IS NULL OR d.last_seen < now() - interval '1 day') AS silent
@@ -303,6 +312,83 @@ async fn list_fence_events(
                 row.started.as_ref().map(|started| &started.0),
             )
         })
+    });
+    Ok(Json(refused))
+}
+
+async fn list_storage_rules(
+    State(app): Shared,
+    _: Actor,
+    Path(group): Path<String>,
+) -> Result<Json<Value>> {
+    list!(
+        app,
+        "SELECT id, body, created_by, created_at FROM storage_rules
+         WHERE group_id = $1 AND revoked_at IS NULL ORDER BY body->>'name', id",
+        group
+    )
+}
+
+#[derive(Serialize, FromRow)]
+struct RefusedStorage {
+    access: String,
+    program: String,
+    identity: Db<Identity>,
+    person: String,
+    sid: String,
+    target: String,
+    drive: Option<Db<Drive>>,
+    /// Whether any computer really refused it.
+    blocked: bool,
+    devices: i64,
+    count: i64,
+    last_seen: DateTime<Utc>,
+}
+
+/// What a storage rule refused, or would have, as far as it still would.
+async fn list_storage_events(
+    State(app): Shared,
+    _: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<RefusedStorage>>> {
+    let row: Option<(Db<StorageRule>,)> =
+        sqlx::query_as("SELECT body FROM storage_rules WHERE id=$1")
+            .bind(&id)
+            .fetch_optional(&app.store.db)
+            .await?;
+    let (rule,) = row.ok_or_else(|| missing("no such storage rule"))?;
+    let mut refused: Vec<RefusedStorage> = sqlx::query_as(
+        "SELECT access, program, (array_agg(identity))[1] AS identity, person, sid, target, drive,
+           bool_or(outcome = 'blocked') AS blocked, count(DISTINCT device_id) AS devices,
+           sum(count)::bigint AS count, max(last_seen) AS last_seen
+         FROM storage_events WHERE rule_id = $1
+         GROUP BY access, program, person, sid, target, drive
+         ORDER BY devices DESC, count DESC, target LIMIT 2000",
+    )
+    .bind(&id)
+    .fetch_all(&app.store.db)
+    .await?;
+    refused.retain(|row| {
+        let Ok(access) = serde_json::from_value(row.access.clone().into()) else {
+            return false;
+        };
+        let act = Use {
+            on: match row.drive {
+                Some(_) => Kind::Drives,
+                None => Kind::Shares,
+            },
+            access,
+            place: Some(match &row.drive {
+                Some(drive) => &drive.serial,
+                None => &row.target,
+            }),
+        };
+        // Which groups the person is in is not known here.
+        let is = |name: &str| {
+            let name = name.trim().to_lowercase();
+            (name == row.sid.to_lowercase() || name == row.person.to_lowercase()).then_some(true)
+        };
+        rule.refuses(act, is, &row.identity.name, || row.identity.file.as_ref())
     });
     Ok(Json(refused))
 }
@@ -585,18 +671,39 @@ async fn save_fence(
     let actor = actor.needs(Role::Approver)?;
     let id = app
         .store
-        .save_fence(actor, &group, input.fence, input.replaces.as_deref())
+        .save_limit(actor, &group, input.fence, input.replaces.as_deref())
         .await?;
     Ok(Json(json!({"id": id})))
 }
 
-async fn revoke_fence(
+#[derive(Deserialize)]
+struct NewStorageRule {
+    rule: StorageRule,
+    /// The rule that this one takes the place of.
+    replaces: Option<String>,
+}
+
+async fn save_storage_rule(
     State(app): Shared,
     actor: Actor,
-    Path(fence): Path<String>,
+    Path(group): Path<String>,
+    Json(input): Json<NewStorageRule>,
+) -> Result<Json<Value>> {
+    let actor = actor.needs(Role::Approver)?;
+    let id = app
+        .store
+        .save_limit(actor, &group, input.rule, input.replaces.as_deref())
+        .await?;
+    Ok(Json(json!({"id": id})))
+}
+
+async fn revoke_limit<L: Limit>(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     app.store
-        .revoke_fence(actor.needs(Role::Approver)?, &fence)
+        .revoke_limit::<L>(actor.needs(Role::Approver)?, &id)
         .await?;
     Ok(done())
 }

@@ -242,6 +242,7 @@ impl Agent {
             batch_seq: batch.seq,
             events: batch.events.clone(),
             fenced: batch.fenced.clone(),
+            stored: batch.stored.clone(),
             open_requests: self
                 .state
                 .requests

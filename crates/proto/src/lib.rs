@@ -3,6 +3,7 @@
 pub mod fence;
 pub mod policy;
 pub mod sign;
+pub mod storage;
 pub mod wire;
 
 use rand::{RngCore, rngs::OsRng};

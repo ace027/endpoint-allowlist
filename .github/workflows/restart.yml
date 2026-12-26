@@ -55,7 +55,7 @@ jobs:
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ntfs-3g netpbm netcat-openbsd aria2 > /dev/null
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ntfs-3g dosfstools netpbm netcat-openbsd aria2 > /dev/null
           df -h /
       - name: Build the test and start Windows
         run: |

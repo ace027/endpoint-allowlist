@@ -7,7 +7,8 @@
 //! host opens, and programs that start with a command line, go the same way.
 //!
 //! A program can also be inside a fence, which limits what it may open, change,
-//! start and connect to. See `fences`.
+//! start and connect to. See `fences`. Storage rules limit what may be done on
+//! USB drives and network shares, whichever program does it. See `storage`.
 //!
 //! The driver holds no rules and parses no input. It has five jobs: spot what
 //! has to be checked, ask, remember an "allow" until the file changes, refuse
@@ -30,6 +31,7 @@ mod ports;
 mod processes;
 mod protect;
 mod scripts;
+mod storage;
 
 use core::{
     ffi::c_void,
@@ -251,7 +253,7 @@ unsafe extern "C" fn before_section(
 /// Why an opened file gets a second look, passed on in the completion context.
 const LOOK_FOR_PROTECTED: usize = 1;
 const LOOK_FOR_SCRIPT: usize = 2;
-/// From here on up it holds the uses to ask a fence about.
+/// From here on up it holds the uses to ask fences and storage rules about.
 const LOOK_FOR_FENCE: u32 = 8;
 
 /// Runs before Windows opens or creates a file.
@@ -303,7 +305,7 @@ unsafe extern "C" fn after_open(
     unsafe {
         let refused = looks & LOOK_FOR_PROTECTED != 0 && protect::is_protected(data)
             || looks >> LOOK_FOR_FENCE != 0
-                && fences::is_open_refused(data, (looks >> LOOK_FOR_FENCE) as u32)
+                && fences::is_open_refused(data, &*objects, (looks >> LOOK_FOR_FENCE) as u32)
             || looks & LOOK_FOR_SCRIPT != 0 && scripts::is_refused(data, &*objects);
         if !refused {
             return DONE;
@@ -383,7 +385,8 @@ fn is_network(objects: &FLT_RELATED_OBJECTS) -> bool {
     properties.DeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM
 }
 
-/// Renaming is checked against the protected files and the fences first.
+/// Renaming is checked against the protected files, the fences and the storage
+/// rules first.
 unsafe extern "C" fn before_information(
     data: PFLT_CALLBACK_DATA,
     objects: PCFLT_RELATED_OBJECTS,

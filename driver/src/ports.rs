@@ -21,7 +21,7 @@ use crate::{
     network,
     processes::{self, About},
     protect::{self, units, with_image},
-    test_signing_is_on,
+    storage, test_signing_is_on,
 };
 
 const TAG: u32 = u32::from_le_bytes(*b"AlwM");
@@ -277,6 +277,7 @@ fn change_settings(command: &Command) -> NTSTATUS {
         return status;
     }
     fences::set(command);
+    storage::set(command);
     EPOCH.fetch_add(1, SeqCst);
     MODE.store(command.mode, SeqCst);
     STATUS_SUCCESS
@@ -516,6 +517,29 @@ pub fn ask_process(process: PEPROCESS, id: usize) -> Option<About> {
 /// The parts of a path that a question is about, one after the other.
 pub type Path<'a> = &'a [&'a [u16]];
 
+/// Asks what kind of drive this is, and returns one of the `DRIVE_*` values.
+pub fn ask_drive(name: &[u16]) -> u32 {
+    let Some(mut message) = Message::new(ASK_DRIVE, current_process(), &[]) else {
+        return DRIVE_UNKNOWN;
+    };
+    add_path(name, message.request());
+    message.send().1.map_or(DRIVE_UNKNOWN, |about| about.host)
+}
+
+/// Asks whether the current process may use a file like this. `uses` holds the
+/// `OPEN_*` flags.
+pub fn ask_open(objects: &FLT_RELATED_OBJECTS, uses: u32, path: Option<Path>) -> Answer {
+    if path.is_none() && uses & (OPEN_DRIVE_READ | OPEN_DRIVE_WRITE) != 0 {
+        // Some rules are about whole drives, so this much helps.
+        let asked =
+            storage::with_drive_name(objects, |drive| ask_deed(ASK_OPEN, uses, Some(&[drive])));
+        if let Some(answer) = asked {
+            return answer;
+        }
+    }
+    ask_deed(ASK_OPEN, uses, path)
+}
+
 /// Asks whether the current process may do this to a file or a key. `ask` is
 /// [`ASK_OPEN`] with its flags, or [`ASK_KEY`].
 pub fn ask_deed(ask: u32, section: u32, path: Option<Path>) -> Answer {
@@ -524,6 +548,8 @@ pub fn ask_deed(ask: u32, section: u32, path: Option<Path>) -> Answer {
     };
     let request = message.request();
     request.section = section;
+    // SAFETY: always safe to call.
+    request.other = unsafe { PsGetCurrentThreadId() } as u64;
     match path {
         Some(parts) => parts.iter().for_each(|part| add_path(part, request)),
         None => request.flags |= FLAG_NO_PATH,

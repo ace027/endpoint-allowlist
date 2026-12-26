@@ -1,5 +1,8 @@
 //! Holds programs to the limits that a fence puts around them.
 //!
+//! Files are also checked against the storage rules here, so that the agent gets
+//! one question about each use of a file.
+//!
 //! The driver knows which fences are around each process and what kind of limits
 //! those have. Whether a certain file or key is inside the limits is for the
 //! agent to say. A program that is in no fence with such a limit costs nothing
@@ -11,9 +14,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering::SeqCst},
 };
 
-use driver_abi::{
-    ASK_KEY, ASK_OPEN, Command, MODE_ENFORCE, MODE_OFF, OPEN_READ, OPEN_SHARE, OPEN_WRITE,
-};
+use driver_abi::{ASK_KEY, Command, MODE_ENFORCE, MODE_OFF, OPEN_READ, OPEN_SHARE, OPEN_WRITE};
 
 use crate::{
     MODE,
@@ -21,6 +22,7 @@ use crate::{
     ports::{self, Answer},
     processes,
     protect::{CHANGES, FILE_DELETE_ON_CLOSE, FILE_OPEN, FILE_OPEN_BY_FILE_ID, units},
+    storage,
 };
 
 /// Each has one bit for each fence that has the limit.
@@ -89,17 +91,16 @@ pub unsafe fn check_open(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS
     let (reads, writes) = (READS.load(SeqCst), WRITES.load(SeqCst));
     let network = NETWORK.load(SeqCst);
     let mine = around(reads | writes | network);
-    if mine == 0 {
-        return Open::Pass;
-    }
     let (options, disposition) = (options & 0x00FF_FFFF, options >> 24);
     let changes_now = disposition != FILE_OPEN || options & FILE_DELETE_ON_CLOSE != 0;
-    let mut uses = 0;
     // Listing what is in a folder is not reading a file.
-    if mine & reads != 0 && access & READS_DATA != 0 && options & FILE_DIRECTORY_FILE == 0 {
+    let is_read = access & READS_DATA != 0 && options & FILE_DIRECTORY_FILE == 0;
+    let is_write = access & CHANGES != 0 || changes_now;
+    let mut uses = storage::uses(objects, is_read, is_write);
+    if mine & reads != 0 && is_read {
         uses |= OPEN_READ;
     }
-    if mine & writes != 0 && (access & CHANGES != 0 || changes_now) {
+    if mine & writes != 0 && is_write {
         uses |= OPEN_WRITE;
     }
     if mine & network != 0 && crate::is_network(objects) {
@@ -110,11 +111,11 @@ pub unsafe fn check_open(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS
         return Open::Pass;
     }
     let answer = if options & FILE_OPEN_BY_FILE_ID == 0 {
-        ports::with_name(data, |name| ports::ask_deed(ASK_OPEN, uses, Some(&[name])))
-            .unwrap_or_else(|| ports::ask_deed(ASK_OPEN, uses, None))
+        ports::with_name(data, |name| ports::ask_open(objects, uses, Some(&[name])))
+            .unwrap_or_else(|| ports::ask_open(objects, uses, None))
     } else if changes_now {
         // It would be too late once the path is known.
-        ports::ask_deed(ASK_OPEN, uses, None)
+        ports::ask_open(objects, uses, None)
     } else {
         return Open::LookAgain(uses);
     };
@@ -128,14 +129,18 @@ pub unsafe fn check_open(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS
 /// The second look at a file opened by its number. Returns whether to refuse.
 ///
 /// # Safety
-/// `data` must be a create operation that has finished.
-pub unsafe fn is_open_refused(data: PFLT_CALLBACK_DATA, uses: u32) -> bool {
+/// `data` and `objects` must belong to a create operation that has finished.
+pub unsafe fn is_open_refused(
+    data: PFLT_CALLBACK_DATA,
+    objects: &FLT_RELATED_OBJECTS,
+    uses: u32,
+) -> bool {
     // SAFETY: the caller vouches for the operation.
     if unsafe { (*data).IoStatus.__bindgen_anon_1.Status } < 0 {
         return false;
     }
-    let answer = ports::with_name(data, |name| ports::ask_deed(ASK_OPEN, uses, Some(&[name])))
-        .unwrap_or_else(|| ports::ask_deed(ASK_OPEN, uses, None));
+    let answer = ports::with_name(data, |name| ports::ask_open(objects, uses, Some(&[name])))
+        .unwrap_or_else(|| ports::ask_open(objects, uses, None));
     is_refused(answer)
 }
 
@@ -152,16 +157,17 @@ pub unsafe fn is_move_refused(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OB
         }
         let (reads, writes) = (READS.load(SeqCst), WRITES.load(SeqCst));
         let mine = around(reads | writes);
-        if mine == 0 {
+        let stored = storage::uses(objects, false, true);
+        if mine == 0 && stored == 0 {
             return false;
         }
         let read = if mine & reads != 0 { OPEN_READ } else { 0 };
-        let write = if mine & writes != 0 { OPEN_WRITE } else { 0 };
+        let write = stored | if mine & writes != 0 { OPEN_WRITE } else { 0 };
         // Under its new name the file could be read as well as written.
         let from = ports::with_name(data, |name| {
-            ports::ask_deed(ASK_OPEN, read | write, Some(&[name]))
+            ports::ask_open(objects, read | write, Some(&[name]))
         })
-        .unwrap_or_else(|| ports::ask_deed(ASK_OPEN, read | write, None));
+        .unwrap_or_else(|| ports::ask_open(objects, read | write, None));
         if is_refused(from) {
             return true;
         }
@@ -169,9 +175,9 @@ pub unsafe fn is_move_refused(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OB
             return false;
         }
         let to = with_destination(data, objects, |path| {
-            ports::ask_deed(ASK_OPEN, write, Some(path))
+            ports::ask_open(objects, write, Some(path))
         })
-        .unwrap_or_else(|| ports::ask_deed(ASK_OPEN, write, None));
+        .unwrap_or_else(|| ports::ask_open(objects, write, None));
         is_refused(to)
     }
 }

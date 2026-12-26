@@ -105,6 +105,7 @@ fn unknown_computer() -> Error {
 fn validate(request: &mut CheckinRequest) -> Result<()> {
     if request.events.len() > MAX_EVENTS
         || request.fenced.len() > MAX_EVENTS
+        || request.stored.len() > MAX_EVENTS
         || request.requests.len() > MAX_REQUESTS
         || request.open_requests.len() > MAX_OPEN_REQUESTS
     {
@@ -141,6 +142,26 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         }
         event.program = clean(&event.program, 1024);
         event.target = clean(&event.target, 1024);
+        event.last_seen = event.last_seen.min(now);
+        event.first_seen = event.first_seen.min(event.last_seen);
+    }
+    for (index, event) in request.stored.iter_mut().enumerate() {
+        if let Some(file) = &event.identity.file {
+            file.validate()
+                .map_err(|error| bad(format!("storage event {index}: {error}")))?;
+        }
+        if !(1..=1_000_000).contains(&event.count) {
+            return Err(bad(format!("storage event {index}: count out of range")));
+        }
+        event.identity.name = clean(&event.identity.name, 255);
+        event.program = clean(&event.program, 1024);
+        event.target = clean(&event.target, 1024);
+        event.person = clean(&event.person, 255);
+        event.sid = clean(&event.sid, 200);
+        if let Some(drive) = &mut event.drive {
+            drive.name = clean(&drive.name, 255);
+            drive.serial = clean(&drive.serial, 255);
+        }
         event.last_seen = event.last_seen.min(now);
         event.first_seen = event.first_seen.min(event.last_seen);
     }
@@ -240,10 +261,11 @@ pub async fn checkin(
         ));
     };
     // If our last answer was lost, the agent sends the same batch again.
-    let empty = request.events.is_empty() && request.fenced.is_empty();
+    let empty = request.events.is_empty() && request.fenced.is_empty() && request.stored.is_empty();
     if !empty && request.batch_seq > last_batch {
         save_events(&mut tx, device, &group, &request.events).await?;
         save_fenced(&mut tx, device, &group, &request.fenced).await?;
+        save_stored(&mut tx, device, &group, &request.stored).await?;
         sqlx::query("UPDATE devices SET batch_seq=$2 WHERE id=$1")
             .bind(device)
             .bind(request.batch_seq)
@@ -336,6 +358,70 @@ async fn save_events(
     .bind(&hashes)
     .bind(events.iter().map(|e| e.outcome.as_str()).collect::<Vec<_>>())
     .bind(&paths)
+    .bind(events.iter().map(|e| e.count).collect::<Vec<_>>())
+    .bind(events.iter().map(|e| e.first_seen).collect::<Vec<_>>())
+    .bind(events.iter().map(|e| e.last_seen).collect::<Vec<_>>())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Reports about a storage rule that this group does not have are dropped.
+async fn save_stored(
+    db: &mut PgConnection,
+    device: &str,
+    group: &str,
+    events: &[StorageEvent],
+) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<Vec<u8>> = events
+        .iter()
+        .map(|e| {
+            let parts = (e.access, e.outcome, &e.program, &e.sid, &e.target, &e.drive);
+            Ok(Sha256::digest(serde_json::to_vec(&parts)?).to_vec())
+        })
+        .collect::<Result<_>>()?;
+    let identities = events
+        .iter()
+        .map(|e| serde_json::to_value(&e.identity))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let drives = events
+        .iter()
+        .map(|e| e.drive.as_ref().map(serde_json::to_value).transpose())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let texts = |pick: fn(&StorageEvent) -> &str| events.iter().map(pick).collect::<Vec<_>>();
+    sqlx::query(
+        "INSERT INTO storage_events
+           (rule_id, device_id, key, access, outcome, program, identity, person, sid, target, drive,
+            count, first_seen, last_seen)
+         SELECT t.rule, $2, t.key, min(t.access), min(t.outcome), min(t.program),
+           (array_agg(t.identity))[1], min(t.person), min(t.sid), min(t.target),
+           (array_agg(t.drive))[1], sum(t.count)::bigint, min(t.first_seen), max(t.last_seen)
+         FROM unnest($3::text[], $4::bytea[], $5::text[], $6::text[], $7::text[], $8::jsonb[],
+             $9::text[], $10::text[], $11::text[], $12::jsonb[], $13::bigint[], $14::timestamptz[],
+             $15::timestamptz[])
+           AS t(rule, key, access, outcome, program, identity, person, sid, target, drive, count,
+             first_seen, last_seen)
+         JOIN storage_rules r ON r.id = t.rule AND r.group_id = $1
+         GROUP BY t.rule, t.key
+         ON CONFLICT (rule_id, device_id, key) DO UPDATE
+         SET count = storage_events.count + excluded.count,
+             last_seen = greatest(storage_events.last_seen, excluded.last_seen)",
+    )
+    .bind(group)
+    .bind(device)
+    .bind(texts(|e| &e.rule_id))
+    .bind(keys)
+    .bind(texts(|e| e.access.as_str()))
+    .bind(texts(|e| e.outcome.as_str()))
+    .bind(texts(|e| &e.program))
+    .bind(identities)
+    .bind(texts(|e| &e.person))
+    .bind(texts(|e| &e.sid))
+    .bind(texts(|e| &e.target))
+    .bind(drives)
     .bind(events.iter().map(|e| e.count).collect::<Vec<_>>())
     .bind(events.iter().map(|e| e.first_seen).collect::<Vec<_>>())
     .bind(events.iter().map(|e| e.last_seen).collect::<Vec<_>>())

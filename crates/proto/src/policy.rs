@@ -4,7 +4,10 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::fence::{Fence, MAX_ADDRESSES, MAX_FENCES, plain_name};
+use crate::{
+    fence::{Fence, MAX_ADDRESSES, MAX_FENCES, plain_name},
+    storage::{MAX_RULES, StorageRule},
+};
 
 /// Ordered from mildest to strictest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -103,6 +106,9 @@ pub struct Bundle {
     /// Limits on what approved programs may do.
     #[serde(default)]
     pub fences: Vec<Fence>,
+    /// Limits on drives that people plug in and on network shares.
+    #[serde(default)]
+    pub storage: Vec<StorageRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,6 +202,14 @@ impl Bundle {
                 .validate()
                 .with_context(|| format!("fence {}", fence.name))?;
         }
+        for rule in &bundle.storage {
+            rule.validate()
+                .with_context(|| format!("storage rule {}", rule.name))?;
+        }
+        ensure!(
+            bundle.storage.len() <= MAX_RULES,
+            "a group can have {MAX_RULES} storage rules"
+        );
         ensure!(
             bundle.fences.len() <= MAX_FENCES,
             "a group can have {MAX_FENCES} fences"
@@ -270,6 +284,7 @@ mod tests {
             issued_at: Utc::now(),
             rules,
             fences: vec![],
+            storage: vec![],
         }
     }
 
@@ -365,6 +380,10 @@ mod tests {
                 serde_json::json!([{"id":"r","action":"allow","kind":"hash","sha256":"AA"}]),
             ),
             ("fences", serde_json::json!([{"name":"f","programs":[]}])),
+            (
+                "storage",
+                serde_json::json!([{"name":"s","on":"drives","refuse":"changes","unknown":1}]),
+            ),
             // A limit that this version does not know must not be passed over.
             (
                 "fences",

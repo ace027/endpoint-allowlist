@@ -8,6 +8,7 @@ use crate::{
     fence::{Deed, Identity},
     policy::{File, Mode},
     sign::Envelope,
+    storage::Access,
 };
 
 pub const PATH_ENROLL: &str = "/v1/enroll";
@@ -99,6 +100,37 @@ pub struct FenceEvent {
     pub last_seen: DateTime<Utc>,
 }
 
+/// A drive that somebody plugged in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drive {
+    /// What its maker calls it.
+    pub name: String,
+    /// Empty if it has none.
+    pub serial: String,
+}
+
+/// Something a storage rule refused, or would have refused.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StorageEvent {
+    pub rule_id: String,
+    pub access: Access,
+    pub outcome: Outcome,
+    /// The path of the program that did it, and what rules know it by.
+    pub program: String,
+    pub identity: Identity,
+    /// The user's name, or the SID again if there is no name.
+    pub person: String,
+    pub sid: String,
+    /// The file's path.
+    pub target: String,
+    /// Not there for a file on a share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<Drive>,
+    pub count: i64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AccessRequest {
     pub id: String,
@@ -129,6 +161,8 @@ pub struct CheckinRequest {
     pub events: Vec<Event>,
     #[serde(default)]
     pub fenced: Vec<FenceEvent>,
+    #[serde(default)]
+    pub stored: Vec<StorageEvent>,
     #[serde(default)]
     pub requests: Vec<AccessRequest>,
     #[serde(default)]

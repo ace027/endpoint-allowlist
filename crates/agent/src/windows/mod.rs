@@ -2,9 +2,12 @@
 //! people's commands arrive on, and the installer.
 
 mod driver;
+mod drives;
 pub mod fences;
 pub mod guard;
 pub mod install;
 pub mod known;
+mod people;
 pub mod pipe;
 pub mod service;
+pub mod storage;

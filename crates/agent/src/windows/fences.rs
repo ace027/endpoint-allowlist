@@ -45,7 +45,10 @@ use windows_sys::Win32::{
     },
 };
 
-use super::driver::{Driver, Question, file_index, global};
+use super::{
+    driver::{Driver, Question, file_index, global},
+    storage,
+};
 use crate::{
     commands,
     judge::Judge,
@@ -181,6 +184,15 @@ fn mask<'a>(fences: impl Iterator<Item = (usize, &'a Fence)>) -> u64 {
     fences.fold(0, |bits, (number, _)| bits | 1 << number)
 }
 
+/// How to report something that is refused, or that `held` says is only watched.
+pub fn outcome(judge: &Judge, held: bool) -> Outcome {
+    match judge.mode {
+        Mode::Learning => Outcome::Learned,
+        _ if held => Outcome::Blocked,
+        _ => Outcome::WouldBlock,
+    }
+}
+
 fn is_held(judge: &Judge, fence: &Fence) -> bool {
     judge.mode == Mode::Enforce && !fence.watch
 }
@@ -212,6 +224,7 @@ pub fn settings(judge: &Judge, protect: bool) -> Command {
         writes: with(&|fence| fence.write.is_some()),
         registry: with(&|fence| fence.registry.is_some()),
         network: with(&|fence| fence.network.is_some()),
+        storage: storage::limits(judge),
         network_except: with(&|fence| fence.network().is_some_and(|(except, _)| except)),
         ..Command::default()
     }
@@ -369,7 +382,11 @@ impl Table {
 
     /// Whether the fences around the process allow what it does to a file or key.
     pub fn may_do(&self, shared: &Shared, judge: &Judge, question: &Question) -> bool {
+        const FENCED: u32 = OPEN_READ | OPEN_WRITE | OPEN_SHARE;
         let request = &question.request;
+        if request.ask != ASK_KEY && request.section & FENCED == 0 {
+            return true;
+        }
         let Some(process) = self.get(request.process_id) else {
             log(format!(
                 "a fence was asked about an unknown process, {}",
@@ -532,16 +549,11 @@ impl Table {
                 deed.as_str()
             ));
         }
-        let outcome = match judge.mode {
-            Mode::Learning => Outcome::Learned,
-            _ if held => Outcome::Blocked,
-            _ => Outcome::WouldBlock,
-        };
         let now = Utc::now();
         lock(&shared.events).see_fenced(FenceEvent {
             fence_id: fence.id.clone(),
             deed,
-            outcome,
+            outcome: outcome(judge, held),
             program,
             target: target.into(),
             started,
@@ -556,7 +568,31 @@ impl Table {
         self.file_name(&path.to_string_lossy())
     }
 
-    fn file_name(&self, path: &str) -> String {
+    /// The path of the program that a process runs, and what rules know it by.
+    pub fn program(&self, shared: &Shared, id: u64, needs_file: bool) -> (String, Identity) {
+        let Some(process) = self.get(id) else {
+            return (format!("process {id}"), Identity::default());
+        };
+        let own = &process.images[0];
+        if needs_file {
+            own.learn(shared);
+        }
+        let identity = Identity {
+            name: own.name.clone(),
+            file: own.known().as_deref().cloned(),
+        };
+        (self.shown(&own.path), identity)
+    }
+
+    /// Whether this is the drive that Windows itself runs from. It can be a USB
+    /// drive, and Windows would not survive a rule about it.
+    pub fn is_windows_drive(&self, name: &str) -> bool {
+        let letter = std::env::var("SystemRoot").unwrap_or_default();
+        let file = self.file_name(&format!(r"{name}\"));
+        !letter.is_empty() && file.chars().next() == letter.chars().next()
+    }
+
+    pub fn file_name(&self, path: &str) -> String {
         const MAX_AGE: Duration = Duration::from_secs(5);
         let mut drives = lock(&self.drives);
         if drives

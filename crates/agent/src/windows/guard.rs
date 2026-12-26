@@ -14,7 +14,8 @@ use std::{
 
 use anyhow::Result;
 use driver_abi::{
-    ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, REPORT_CONNECT, REPORT_CONTROL, hosts_of,
+    ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, REPORT_CONNECT,
+    REPORT_CONTROL, hosts_of,
 };
 use proto::policy::{File, Mode};
 
@@ -119,6 +120,8 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
         let changed = current != state;
         let accepted = changed && {
             (network_done, told) = (false, false);
+            // Before the rules count, because their exceptions depend on it.
+            shared.storage.look_up_people(shared, &judge);
             driver
                 .set(settings)
                 // The driver keeps doing what it was told before.
@@ -157,6 +160,7 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
         round = round.wrapping_add(1);
         if round.is_multiple_of(300) {
             shared.fences.clean_up();
+            shared.storage.look_up_people(shared, &judge);
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -181,8 +185,19 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
         }
         ASK_START => answer_start(shared, driver, question),
         ASK_OPEN | ASK_KEY => {
-            let allowed = fences.may_do(shared, &shared.judge(), question);
+            let judge = shared.judge();
+            // Both have their say, so that both get to report.
+            let allowed = [
+                fences.may_do(shared, &judge, question),
+                question.request.ask != ASK_OPEN
+                    || shared.storage.may_use(shared, &judge, question),
+            ];
+            let allowed = allowed == [true, true];
             driver.answer(question, allowed, 0, 0);
+        }
+        ASK_DRIVE => {
+            let kind = shared.storage.drive_kind(shared, question);
+            driver.answer(question, true, kind, 0);
         }
         // The driver waits for no answer to these.
         REPORT_CONNECT => fences.connected(shared, &shared.judge(), question),
