@@ -59,12 +59,16 @@ fn look(path: &str, depth: usize) -> Result<Option<Drive>> {
     if depth > 0 && disks.iter().any(Disk::is_image) {
         // An image on a stick goes in and out with the stick.
         for host in hosts(path)? {
-            // One on a share counts as built in.
-            if let Some(volume) = host.strip_suffix('\\')
-                && volume.starts_with(r"\\?\Volume{")
-                && let Some(drive) = look(volume, depth - 1)?
-            {
-                return Ok(Some(drive));
+            // Windows leaves out the backslash that its documentation shows.
+            let host = host.trim_end_matches('\\');
+            if host.starts_with(r"\\?\Volume{") {
+                if let Some(drive) = look(host, depth - 1)? {
+                    return Ok(Some(drive));
+                }
+            } else {
+                // An image on a share counts as built in.
+                let is_share = host.starts_with(r"\\") && !host.starts_with(r"\\?\");
+                ensure!(is_share, "a disk image lies on {host:?}");
             }
         }
     }
