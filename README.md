@@ -71,7 +71,7 @@ A fence limits what chosen programs, and everything that they start, may do:
 
 Each limit is "only these" or "all but these". A star stands for anything, and a
 folder covers everything below it. A program inside a fence also cannot take
-control of a program outside it.
+control of a program outside it, unless it started that one itself.
 
 A new fence only watches, and its page lists what it would have refused. A fence
 refuses things only when watching is off and its group is in enforce mode.

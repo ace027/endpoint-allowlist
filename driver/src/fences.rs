@@ -275,7 +275,9 @@ pub fn may_control(other: usize) -> bool {
         return true;
     };
     let missing = mine & !other_is.fences;
-    if missing == 0 {
+    // A fence that does not hold what its programs start leaves them control over
+    // that, which they need to start it at all.
+    if missing == 0 || processes::is_started_by_me(other) {
         return true;
     }
     ports::report_control(other);

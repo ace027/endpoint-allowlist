@@ -59,6 +59,7 @@ const FUNCTIONS: &[&str] = &[
     "ObRegisterCallbacks",
     "ObUnRegisterCallbacks",
     "PsGetCurrentProcessId",
+    "PsGetProcessCreateTimeQuadPart",
     "PsGetProcessId",
     "PsGetThreadProcessId",
     "PsSetCreateProcessNotifyRoutineEx",

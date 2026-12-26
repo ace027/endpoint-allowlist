@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use e2e::{Lab, Server};
@@ -56,12 +56,19 @@ struct Pair {
     outside: PathBuf,
 }
 
+/// Returns nothing if the program does not end in time.
 fn run(program: &Path, arguments: &[&str]) -> Option<i32> {
-    Command::new(program)
-        .args(arguments)
-        .status()
-        .unwrap()
-        .code()
+    let mut child = spawn(program, arguments);
+    let started = Instant::now();
+    while started.elapsed() < PATIENCE {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    None
 }
 
 impl Pair {

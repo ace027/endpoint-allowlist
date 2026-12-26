@@ -26,6 +26,11 @@ struct Slot {
     /// The process number in the high half and the host in the low one.
     process: AtomicU64,
     fences: AtomicU64,
+    /// The process that the next two are about, or zero.
+    child: AtomicU64,
+    starter: AtomicU64,
+    /// When the starter itself was created, because its number may be used again.
+    starter_since: AtomicU64,
 }
 
 /// Two numbers can share a slot, in which case the older entry goes and is asked
@@ -34,6 +39,9 @@ static PROCESSES: [Slot; 32_768] = [const {
     Slot {
         process: AtomicU64::new(0),
         fences: AtomicU64::new(0),
+        child: AtomicU64::new(0),
+        starter: AtomicU64::new(0),
+        starter_since: AtomicU64::new(0),
     }
 }; 32_768];
 
@@ -49,6 +57,35 @@ pub fn remember(process: usize, about: About) {
     slot.fences.store(about.fences, SeqCst);
     let entry = (process as u64) << 32 | u64::from(about.host);
     slot.process.store(entry, SeqCst);
+}
+
+/// The number of the process that is running now, and when it was created.
+fn myself() -> (u64, u64) {
+    // SAFETY: always safe to call, and the current process stays while this
+    // thread is in it.
+    unsafe {
+        let since = PsGetProcessCreateTimeQuadPart(IoGetCurrentProcess());
+        (PsGetCurrentProcessId() as u64, since as u64)
+    }
+}
+
+fn remember_starter(child: usize) {
+    let slot = slot(child);
+    let (starter, since) = myself();
+    slot.child.store(0, SeqCst);
+    slot.starter.store(starter, SeqCst);
+    slot.starter_since.store(since, SeqCst);
+    slot.child.store(child as u64, SeqCst);
+}
+
+/// Whether the current process started this one. That is not known of processes
+/// that started while no agent was connected.
+pub fn is_started_by_me(child: usize) -> bool {
+    let slot = slot(child);
+    let is_child = || slot.child.load(SeqCst) == child as u64;
+    is_child()
+        && (slot.starter.load(SeqCst), slot.starter_since.load(SeqCst)) == myself()
+        && is_child()
 }
 
 pub fn forget_all() {
@@ -110,6 +147,9 @@ unsafe extern "C" fn process_changed(
         if recall(id).is_some() {
             slot(id).process.store(0, SeqCst);
         }
+        let _ = slot(id)
+            .child
+            .compare_exchange(id as u64, 0, SeqCst, SeqCst);
         return;
     }
     // SAFETY: always safe to call.
@@ -117,6 +157,7 @@ unsafe extern "C" fn process_changed(
     if MODE.load(SeqCst) == MODE_OFF || starter == AGENT.load(SeqCst) {
         return;
     }
+    remember_starter(id);
     // SAFETY: Windows passes a valid record, which this callback may change.
     let information = unsafe { &mut *information };
     let answer = loop {
