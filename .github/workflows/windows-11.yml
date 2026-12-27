@@ -1,7 +1,9 @@
 name: Windows 11
 # Tests that need a Windows 11 with a desktop. This takes about 40 minutes, so it runs
 # only when somebody starts it. The kit has a Windows 11 test of its own.
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push: { branches: [run-11-tests] }
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
