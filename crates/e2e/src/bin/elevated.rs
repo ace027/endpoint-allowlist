@@ -23,10 +23,10 @@ fn main() {
     // What a click on a file in an open or save dialog does.
     let mut opened = vec![];
     for name in ["mark.cmd", "note.txt", "mark.msc", "page.html"] {
-        for menu in [false, true] {
-            fs::write(&draft, format!("opening {name} {menu}")).unwrap();
+        for how in ["open", "menu", "runas"] {
+            fs::write(&draft, format!("opening {name} {how}")).unwrap();
             let path = Path::new(scratch).join(name);
-            opened.push(format!("{name} {menu}: {}", windows::open(&path, menu)));
+            opened.push(format!("{name} {how}: {}", windows::open(&path, how)));
         }
     }
     let text = format!(
@@ -55,19 +55,30 @@ mod windows {
         WindowsAndMessaging::SW_SHOWNORMAL,
     };
 
-    /// Opens a file through Windows' shell, with `menu` by way of its shortcut menu.
-    pub fn open(path: &Path, menu: bool) -> bool {
+    /// Opens a file through Windows' shell. `menu` goes by way of its shortcut menu, and
+    /// `runas` is that menu's "Run as administrator".
+    pub fn open(path: &Path, how: &str) -> bool {
+        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
         let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut wanted = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_FLAG_NO_UI
                 | SEE_MASK_NOASYNC
-                | if menu { SEE_MASK_INVOKEIDLIST } else { 0 },
+                | if how == "menu" {
+                    SEE_MASK_INVOKEIDLIST
+                } else {
+                    0
+                },
+            lpVerb: if how == "runas" {
+                verb.as_ptr()
+            } else {
+                std::ptr::null()
+            },
             lpFile: path.as_ptr(),
             nShow: SW_SHOWNORMAL,
             ..Default::default()
         };
-        // SAFETY: the path ends in zero and outlives the call.
+        // SAFETY: both texts end in zero and outlive the call.
         unsafe { ShellExecuteExW(&mut wanted) != 0 }
     }
 }

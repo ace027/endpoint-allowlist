@@ -47,14 +47,11 @@ use windows_sys::{
             Threading::{
                 CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
                 DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-                INFINITE, InitializeProcThreadAttributeList,
-                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                INFINITE, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_JOB_LIST,
                 PROCESS_INFORMATION, STARTUPINFOEXW, UpdateProcThreadAttribute,
                 WaitForSingleObject,
             },
-            WindowsProgramming::{
-                LOGON32_PROVIDER_VIRTUAL, PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
-            },
+            WindowsProgramming::LOGON32_PROVIDER_VIRTUAL,
         },
         UI::Shell::{DeleteProfileW, LoadUserProfileW, PROFILEINFOW, UnloadUserProfile},
     },
@@ -493,7 +490,10 @@ pub fn profiles() -> Result<Vec<(String, PathBuf)>> {
     Ok(found)
 }
 
-/// Holds the program and what it starts. Nothing can leave it.
+/// Holds the program and what it starts. Nothing can leave it. The window of a console
+/// program is a process that Windows starts, outside of this. That is why the limit is
+/// here and not in a policy against other processes, which would refuse the window too,
+/// and with it every console program.
 fn job(children: bool) -> Result<OwnedHandle> {
     // SAFETY: the handle is owned as soon as it is known to be good, and the limits
     // have the stated size.
@@ -559,8 +559,6 @@ fn create(plan: &Plan, token: &OwnedHandle, job: &OwnedHandle) -> Result<(u32, O
         bInheritHandle: 0,
     };
     let jobs = [job.as_raw_handle()];
-    let alone = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
-    let count = if plan.children { 1 } else { 2 };
     // SAFETY: everything that the calls point to outlives them, sizes are as stated,
     // and the new handles are owned from here on.
     unsafe {
@@ -571,31 +569,23 @@ fn create(plan: &Plan, token: &OwnedHandle, job: &OwnedHandle) -> Result<(u32, O
         let variables = Variables(variables);
 
         let mut size = 0;
-        InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
         let mut room = vec![0u64; size.div_ceil(8)];
-        let made = InitializeProcThreadAttributeList(room.as_mut_ptr().cast(), count, 0, &mut size);
+        let made = InitializeProcThreadAttributeList(room.as_mut_ptr().cast(), 1, 0, &mut size);
         ensure!(made != 0, last_error());
         let mut attributes = Attributes(room);
         let list = attributes.0.as_mut_ptr().cast();
-        let set = |which: u32, value: *const c_void, size: usize| {
-            let set =
-                UpdateProcThreadAttribute(list, 0, which as usize, value, size, null_mut(), null());
-            ensure!(set != 0, "limit the program: {}", last_error());
-            Ok(())
-        };
         // Inside the job from its first moment on.
-        set(
-            PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        let set = UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
             jobs.as_ptr().cast(),
             size_of_val(&jobs),
-        )?;
-        if !plan.children {
-            set(
-                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-                (&raw const alone).cast(),
-                size_of_val(&alone),
-            )?;
-        }
+            null_mut(),
+            null(),
+        );
+        ensure!(set != 0, "limit the program: {}", last_error());
 
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
