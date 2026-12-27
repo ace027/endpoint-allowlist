@@ -414,9 +414,14 @@ pub struct Agent {
     pub folder: TempDir,
 }
 
-/// The agent sits in the build folder, somewhere above this test program.
 pub fn agent_program() -> PathBuf {
-    let name = format!("allowlist-agent{}", std::env::consts::EXE_SUFFIX);
+    program("allowlist-agent")
+}
+
+/// Another program from the same build. It sits in the build folder, somewhere above this
+/// test program, or next to it on a computer that only got the files.
+pub fn program(name: &str) -> PathBuf {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     std::env::current_exe()
         .unwrap()
         .ancestors()

@@ -3,9 +3,10 @@
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
+    io,
     net::IpAddr,
     os::windows::{
-        ffi::OsStringExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
@@ -17,12 +18,20 @@ use std::{
 use anyhow::{Result, bail, ensure};
 use driver_abi::*;
 use proto::fence;
+use windows_sys::Wdk::{
+    Foundation::OBJECT_ATTRIBUTES,
+    Storage::FileSystem::{
+        FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_SEQUENTIAL_ONLY, FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile,
+    },
+};
 use windows_sys::Win32::{
-    Foundation::ERROR_IO_PENDING,
+    Foundation::{ERROR_IO_PENDING, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING},
     Storage::{
         FileSystem::{
             BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+            FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle,
         },
         InstallableFileSystems::{
             FILTER_MESSAGE_HEADER, FILTER_REPLY_HEADER, FilterConnectCommunicationPort,
@@ -30,12 +39,13 @@ use windows_sys::Win32::{
         },
     },
     System::{
-        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+        IO::{CancelIoEx, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED},
         Threading::CreateEventW,
     },
 };
 
-use crate::os::wide;
+use super::people;
+use crate::{names, os::wide};
 
 /// "The request was accepted and is still waiting", as this library reports it.
 const HRESULT_IO_PENDING: i32 = (0x8007_0000 | ERROR_IO_PENDING) as i32;
@@ -124,6 +134,66 @@ pub fn global(path: &Path) -> PathBuf {
     let mut name = OsString::from(r"\\?\GLOBALROOT");
     name.push(path);
     name.into()
+}
+
+/// Opens a file by the kernel's name for it, to read what `process` uses.
+///
+/// Often only that person may open a file on a network share, and not the computer. The
+/// share can also have another drive letter, or none, for everybody else.
+pub fn open_for(process: u64, path: &Path) -> io::Result<File> {
+    if names::is_on_share(&path.to_string_lossy())
+        && let Some(Ok(file)) = people::acting_as(process, || open_exactly(path))
+    {
+        return Ok(file);
+    }
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(global(path))
+}
+
+/// Opens a file by the kernel's name for it, without the `\\?\GLOBALROOT` that all other
+/// ways need. Anybody can give that name another meaning for themselves.
+fn open_exactly(path: &Path) -> io::Result<File> {
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let length = u16::try_from(name.len() * 2).map_err(|_| io::ErrorKind::InvalidFilename)?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    let what = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut file = null_mut();
+    let mut result = IO_STATUS_BLOCK::default();
+    // SAFETY: the name and everything else live until the call returns, and the handle
+    // is owned from then on.
+    unsafe {
+        let status = NtCreateFile(
+            &mut file,
+            FILE_GENERIC_READ,
+            &what,
+            &mut result,
+            null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_SEQUENTIAL_ONLY | FILE_OPEN_FOR_BACKUP_INTENT,
+            null(),
+            0,
+        );
+        if status < 0 {
+            return Err(io::Error::from_raw_os_error(
+                RtlNtStatusToDosError(status) as i32
+            ));
+        }
+        Ok(File::from_raw_handle(file))
+    }
 }
 
 impl Driver {
@@ -293,11 +363,7 @@ impl Question {
         if self.request.flags & FLAG_LINK != 0 {
             bail!("a link with a script's name");
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN)
-            .open(global(path))?;
+        let file = open_for(self.request.process_id, path)?;
         if self.request.flags & FLAG_FILE_INDEX != 0 {
             ensure!(
                 file_index(&file) == Some(self.request.file_index),
