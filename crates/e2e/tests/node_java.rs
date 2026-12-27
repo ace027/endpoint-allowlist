@@ -7,6 +7,7 @@
 #![cfg(windows)]
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::Path,
@@ -45,13 +46,14 @@ const NODE: [&str; 9] = [
     "notes.exe good.js",
     "node.exe cached.js",
 ];
-const NODE_REFUSED: [&str; 7] = [
+const NODE_REFUSED: [&str; 8] = [
     "node.exe bad.js",
     "node.exe bad.mjs",
     "node.exe badbin",
     "node.exe -r ./bad.js good.js",
     "node.exe bad",
     "node.exe loads.js",
+    "node.exe dotted.js",
     "notes.exe bad.js",
 ];
 const NODE_NOT_STARTED: [&str; 8] = [
@@ -81,13 +83,21 @@ const JAVA_REFUSED: [&str; 6] = [
     "java.exe -jar bad.dat",
     "java.exe Bad.java",
 ];
-const JAVA_NOT_STARTED: [&str; 5] = [
+const JAVA_NOT_STARTED: [&str; 6] = [
     "java.exe --source 21 evil.txt",
     "java.exe @words.txt",
     "java.exe -cp good.jar Other",
     "java.exe -agentlib:jdwp=transport=dt_socket,server=y,suspend=n -cp good.jar Main",
+    "java.exe -Dcom.sun.management.jmxremote.port=9 -cp good.jar Main",
     "jshell.exe",
 ];
+/// Other programs with Java inside. These end with zero.
+const TOOLS: [&str; 3] = [
+    "jar.exe tf good.jar",
+    "jps.exe",
+    "javac.exe --source 21 -d out Good.java",
+];
+const TOOL_REFUSED: &str = "jar.exe -J-javaagent:agent.dat --version";
 
 /// Everything that belongs to these programs arrives in several reports.
 async fn everything_reported(lab: &Lab<'_>) {
@@ -133,6 +143,7 @@ fn prepare_node(shell: &Shell) {
     shell.write("letter.docx", "no archive");
     shell.write("reads.js", READS);
     shell.write("loads.js", "require('helper')");
+    shell.write("dotted.js", "require('dotted.name')");
     shell.write(
         "cached.js",
         "require('module').enableCompileCache?.(__dirname + '/kept')\nrequire('./good.js')",
@@ -140,6 +151,7 @@ fn prepare_node(shell: &Shell) {
     fs::create_dir_all(shell.0.join("node_modules/helper")).unwrap();
     shell.write("node_modules/helper/package.json", HELPER);
     shell.write("node_modules/helper/evil.txt", EXITS);
+    shell.write("node_modules/dotted.name", &format!("// module\n{EXITS}"));
     let node = shell.works("node.exe -p process.execPath");
     fs::copy(node.trim(), shell.0.join("notes.exe")).unwrap();
     println!("Node {}", shell.works("node.exe --version").trim());
@@ -166,6 +178,11 @@ fn prepare_java(shell: &Shell, java: &Path) {
         shell.write(&format!("{title}.java"), &source);
     }
     fs::copy(shell.0.join("bad.jar"), shell.0.join("bad.dat")).unwrap();
+    let agent = "class Early { public static void premain(String all) { System.exit(7); } }";
+    shell.write("Early.java", agent);
+    shell.write("agent.txt", "Premain-Class: Early\n");
+    tool("javac.exe -d early Early.java");
+    tool("jar.exe --create --file agent.dat --manifest agent.txt -C early .");
     shell.write("words.txt", "-cp good.jar Main");
     // Java's own library with something else in it. One more byte stands for that.
     copy_all(java, &shell.0.join("other"));
@@ -201,7 +218,9 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     prepare_java(&shell, java);
     // With the full path of Java, which has no blanks on these machines.
     let full = |line: &str| match line.split_once('.') {
-        Some(("java" | "jshell", _)) => format!(r"{}\bin\{line}", java.display()),
+        Some(("java" | "jshell" | "javac" | "jar" | "jps", _)) => {
+            format!(r"{}\bin\{line}", java.display())
+        }
         _ => line.to_owned(),
     };
     for name in ["node.exe", "java.exe", "jshell.exe", "javac.exe"] {
@@ -231,11 +250,14 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
         other,
         "node.exe evil.txt",
         "java.exe @words.txt",
+        TOOL_REFUSED,
     ]) {
         shell.must_run(&full(line));
     }
     let preload = || start("node.exe good.js", "NODE_OPTIONS", "-r ./evil.txt");
     assert_eq!(preload(), RAN);
+    let early = || start("jps.exe", "JAVA_TOOL_OPTIONS", "-javaagent:agent.dat");
+    assert_eq!(early(), RAN);
 
     println!("Learning");
     let running = agent.start();
@@ -243,19 +265,29 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     for line in NODE.iter().chain(&JAVA) {
         shell.must_run(&full(line));
     }
+    for line in TOOLS {
+        shell.works(&full(line));
+    }
+    shell.works("cmd.exe /c npm.cmd ls --all --global");
     // These get approval, but not what they load.
     let away = |name: &str| (folder.path().join(name), folder.path().join("away"));
     let (helper, elsewhere) = away("node_modules");
     fs::rename(&helper, &elsewhere).unwrap();
     assert_ne!(shell.run("node.exe loads.js"), RAN);
+    assert_ne!(shell.run("node.exe dotted.js"), RAN);
     fs::rename(&elsewhere, &helper).unwrap();
     lab.learn_postgres().await;
     for seen in ["\\good.js", "\\goodbin", "\\good.jar", "\\Good.java"] {
         lab.sees(seen).await;
     }
     everything_reported(&lab).await;
+    let mut kinds = BTreeMap::<String, u32>::new();
     for file in lab.unapproved().await {
         let shown = file["path"].as_str().unwrap();
+        if shown.contains(r"\node_modules\") {
+            let ending = Path::new(shown).extension().unwrap_or_default();
+            *kinds.entry(ending.to_string_lossy().into()).or_default() += 1;
+        }
         for other in [
             "\\bad",
             "evil",
@@ -263,10 +295,13 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
             "data.json",
             "\\kept\\",
             "\\other\\",
+            "agent.dat",
+            "dotted.name",
         ] {
             assert!(!shown.contains(other), "{shown}");
         }
     }
+    println!("  npm's files in module folders: {kinds:?}");
     let kept = folder.path().join("kept");
     println!("  Node keeps compiled copies: {}", kept.is_dir());
     lab.approve_all().await;
@@ -281,6 +316,14 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
         shell.must_not_run(&full(line));
     }
 
+    for line in TOOLS {
+        shell.works(&full(line));
+    }
+    shell.works("cmd.exe /c npm.cmd ls --all --global");
+    shell.must_not_run(&full(TOOL_REFUSED));
+    let remote = "jar.exe -J-Dcom.sun.management.jmxremote.port=9 tf good.jar";
+    assert_ne!(shell.run(&full(remote)), Some(0));
+
     println!("Refused at the start");
     for line in NODE_NOT_STARTED.iter().chain(&JAVA_NOT_STARTED) {
         assert_eq!(shell.run(&full(line)), None, "{line}");
@@ -288,6 +331,7 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     }
 
     println!("From the environment");
+    assert_ne!(early(), RAN);
     assert_eq!(preload(), None);
     let options = "--max-old-space-size=500 -r ./empty.js";
     assert_eq!(start("node.exe good.js", "NODE_OPTIONS", options), RAN);

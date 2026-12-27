@@ -14,15 +14,19 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use driver_abi::{
-    ABI_VERSION, ASK_KEY, Command, FLAG_FILE_INDEX, MAX_PROCESSES, MODE_ENFORCE, MODE_MONITOR,
-    OPEN_READ, OPEN_SHARE, OPEN_WRITE, Process as Entry, Range,
+    ABI_VERSION, ASK_KEY, ASK_PROCESS, Command, FLAG_FILE_INDEX, HOST_JAVA, HOST_JAVA_CONSOLE,
+    HOST_JAVA_TOOL, MAX_PROCESSES, MODE_ENFORCE, MODE_MONITOR, OPEN_READ, OPEN_SHARE, OPEN_WRITE,
+    Process as Entry, Range,
 };
 use proto::{
     fence::{Deed, Fence, Identity, MAX_FENCES},
@@ -34,8 +38,9 @@ use windows_sys::Win32::{
     Storage::FileSystem::QueryDosDeviceW,
     System::{
         Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
+            CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW,
+            PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPMODULE,
+            TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
         },
         Threading::{
             GetProcessTimes, OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -49,7 +54,7 @@ use super::{
     network, storage,
 };
 use crate::{
-    commands,
+    commands, java,
     judge::Judge,
     names::{self, Drives},
     os,
@@ -125,6 +130,10 @@ impl Image {
 pub struct Process {
     /// Its own program, and then the others that led to it, each once.
     images: Vec<Arc<Image>>,
+    /// The command line, if it started while this agent was there.
+    command: Option<Vec<u16>>,
+    /// Whether it has loaded Java's library.
+    java: AtomicBool,
     since: Instant,
 }
 
@@ -139,12 +148,20 @@ impl Process {
         }
         Self {
             images,
+            command: None,
+            java: AtomicBool::new(false),
             since: Instant::now(),
         }
     }
 
     pub fn host(&self) -> u32 {
-        commands::host(&self.images[0].name)
+        const JAVA: u32 = HOST_JAVA | HOST_JAVA_CONSOLE;
+        let named = commands::host(&self.images[0].name);
+        if named & JAVA == 0 && self.java.load(Ordering::SeqCst) {
+            named | HOST_JAVA_TOOL
+        } else {
+            named
+        }
     }
 
     /// The fences around this process with their numbers.
@@ -282,6 +299,19 @@ impl Table {
         self.get(process).map(|process| process.host())
     }
 
+    /// The process loads Java's library now. Returns what kind of host that makes it, and
+    /// its command line.
+    pub fn loads_java(&self, process: u64) -> (u32, Option<Vec<u16>>) {
+        // Locked, so that nothing older reaches the driver after the answer.
+        let processes = lock(&self.processes);
+        processes
+            .get(&process)
+            .map_or((HOST_JAVA_TOOL, None), |process| {
+                process.java.store(true, Ordering::SeqCst);
+                (process.host(), process.command.clone())
+            })
+    }
+
     /// Looks at everything that runs already. The driver tells about the rest.
     pub fn find_running(&self) {
         lock(&self.processes).clear();
@@ -297,7 +327,8 @@ impl Table {
             let index = open_for(id, &path).ok().and_then(|file| file_index(&file));
             // Older ones come first, so a parent that is not there yet is not the
             // real one but has only been given its number.
-            let process = Process::new(Image::new(path, id, index), &[self.get(parent)]);
+            let mut process = Process::new(Image::new(path, id, index), &[self.get(parent)]);
+            process.java = has_java(id).into();
             lock(&self.processes).entry(id).or_insert(Arc::new(process));
         }
     }
@@ -356,7 +387,14 @@ impl Table {
         }
         // Whoever starts a program can say that somebody else is its parent.
         let others = [self.get(request.other), self.get(request.parent)];
-        let process = Arc::new(Process::new(own, &others));
+        let mut process = Process::new(own, &others);
+        process.command = question.command.clone();
+        if request.ask == ASK_PROCESS {
+            let known = self.get(request.process_id);
+            let java = known.is_some_and(|known| known.java.load(Ordering::SeqCst));
+            process.java = (java || has_java(request.process_id)).into();
+        }
+        let process = Arc::new(process);
         lock(&self.processes).insert(request.process_id, process.clone());
         process
     }
@@ -668,6 +706,34 @@ fn running() -> Vec<(u64, u64)> {
         }
     }
     found
+}
+
+/// Whether the process has loaded Java's library.
+fn has_java(process: u64) -> bool {
+    // SAFETY: the snapshot is owned here, and the entry knows its own size.
+    unsafe {
+        let which = TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32;
+        let snapshot = CreateToolhelp32Snapshot(which, process as u32);
+        if snapshot == INVALID_HANDLE_VALUE {
+            // A process of the kernel, a protected one, or one that is gone.
+            return false;
+        }
+        let snapshot = OwnedHandle::from_raw_handle(snapshot);
+        let mut entry = MODULEENTRY32W {
+            dwSize: size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Module32FirstW(snapshot.as_raw_handle(), &mut entry);
+        while more != 0 {
+            let length = entry.szModule.iter().position(|unit| *unit == 0);
+            let name = &entry.szModule[..length.unwrap_or(entry.szModule.len())];
+            if java::is_library(&String::from_utf16_lossy(name), "") {
+                return true;
+            }
+            more = Module32NextW(snapshot.as_raw_handle(), &mut entry);
+        }
+    }
+    false
 }
 
 /// The program that a process runs, by the kernel's name, and when it started.

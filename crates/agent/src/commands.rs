@@ -44,9 +44,7 @@ pub fn host(original_name: &str) -> u32 {
         "mshta.exe" => HOST_HTML_APPLICATION,
         "node.exe" => HOST_NODE,
         "java.exe" | "javaw.exe" => HOST_JAVA,
-        "jshell.exe" | "jrunscript.exe" => HOST_JAVA_CONSOLE,
-        // These load classes that their command line names.
-        "javac.exe" | "javadoc.exe" | "jarsigner.exe" | "keytool.exe" => HOST_JAVA_TOOL,
+        "jshell.exe" | "jrunscript.exe" | "jjs.exe" => HOST_JAVA_CONSOLE,
         name if is_python(name) => HOST_PYTHON,
         _ => 0,
     }
