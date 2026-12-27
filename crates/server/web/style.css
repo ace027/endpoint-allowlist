@@ -36,6 +36,8 @@ th { font-size: 13px; font-weight: 600; color: var(--muted); white-space: nowrap
 td.number { text-align: right; font-variant-numeric: tabular-nums; }
 .sub { display: block; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .path { overflow-wrap: anywhere; }
+/* Every space counts here. */
+.exact { overflow-wrap: anywhere; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 14px; color: var(--text); }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .tag { display: inline-block; font-size: 13px; padding: 0 8px; border: 1px solid currentcolor; border-radius: 99px; white-space: nowrap; }
 .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }

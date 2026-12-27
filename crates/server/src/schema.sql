@@ -325,6 +325,8 @@ CREATE TABLE IF NOT EXISTS access_requests (
   rule_id    text,
   PRIMARY KEY (device_id, id)
 );
+-- For a request for administrator rights: the arguments, and the SID of who asks.
+ALTER TABLE access_requests ADD COLUMN IF NOT EXISTS elevate jsonb;
 CREATE INDEX IF NOT EXISTS access_requests_pending ON access_requests (created_at) WHERE status = 'pending';
 
 CREATE TABLE IF NOT EXISTS admins (

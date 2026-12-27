@@ -236,6 +236,11 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         item.file
             .validate()
             .map_err(|error| bad(format!("request {index}: {error}")))?;
+        if let Some(wanted) = &item.elevate {
+            wanted
+                .validate(&item.file, &item.path)
+                .map_err(|error| bad(format!("request {index}: {error}")))?;
+        }
         item.file.name = clean(&item.file.name, 255);
         if !(8..=64).contains(&item.id.len()) {
             return Err(bad(format!("request {index}: bad ID")));
@@ -351,8 +356,9 @@ pub async fn checkin(
     }
     for item in &request.requests {
         sqlx::query(
-            "INSERT INTO access_requests (device_id, id, group_id, file, path, username, reason)
-             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+            "INSERT INTO access_requests
+               (device_id, id, group_id, file, path, username, reason, elevate)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING",
         )
         .bind(device)
         .bind(&item.id)
@@ -361,6 +367,7 @@ pub async fn checkin(
         .bind(&item.path)
         .bind(&item.user)
         .bind(&item.reason)
+        .bind(item.elevate.as_ref().map(Db))
         .execute(&mut *tx)
         .await?;
     }

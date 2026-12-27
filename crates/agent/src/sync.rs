@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::Utc;
 use proto::{
+    elevation::Wanted,
     random_hex,
     sign::{PrivateKey, PublicKey},
     wire::*,
@@ -167,19 +168,32 @@ pub fn enroll(dir: &Path, options: Enrollment) -> Result<()> {
     )
 }
 
-/// Queues an access request for the next check-in and returns its ID.
-pub fn request_access(dir: &Path, path: &Path, reason: &str, user: &str) -> Result<String> {
+/// Queues an access request for the next check-in and returns its ID. With `elevate`
+/// it is about administrator rights.
+pub fn request_access(
+    dir: &Path,
+    path: &Path,
+    reason: &str,
+    user: &str,
+    elevate: Option<Wanted>,
+) -> Result<String> {
     ensure!(
         !reason.trim().is_empty(),
         "give a reason, so the approver can decide"
     );
     Agent::load(dir)?;
+    let file = os::inspect(path)?;
+    let path = path.to_string_lossy().into_owned();
+    if let Some(wanted) = &elevate {
+        wanted.validate(&file, &path)?;
+    }
     let request = AccessRequest {
         id: random_hex(12),
-        file: os::inspect(path)?,
-        path: path.to_string_lossy().into_owned(),
+        file,
+        path,
         user: user.into(),
         reason: reason.into(),
+        elevate,
     };
     let folder = dir.join("requests");
     fs::create_dir_all(&folder)?;
