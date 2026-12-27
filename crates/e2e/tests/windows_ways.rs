@@ -17,16 +17,19 @@ use e2e::{
 /// Every script here makes this file, and the test looks for it.
 const MARK: &str = "ran.txt";
 
-fn makes_mark(shell: &Shell) -> String {
-    let mark = shell.0.join(MARK);
+/// The one that Windows runs by itself has another, because it can come at any time.
+const TRAP_MARK: &str = "trapped.txt";
+
+fn makes_mark(shell: &Shell, mark: &str) -> String {
+    let mark = shell.0.join(mark);
     format!(
         "CreateObject(\"Scripting.FileSystemObject\").CreateTextFile(\"{}\").Close",
         mark.display()
     )
 }
 
-fn has_mark(shell: &Shell) -> bool {
-    let mark = shell.0.join(MARK);
+fn has_mark(shell: &Shell, mark: &str) -> bool {
+    let mark = shell.0.join(mark);
     let there = mark.exists();
     let _ = fs::remove_file(mark);
     there
@@ -34,9 +37,9 @@ fn has_mark(shell: &Shell) -> bool {
 
 /// Whether the script inside ran.
 fn ran(shell: &Shell, line: &str) -> bool {
-    has_mark(shell);
+    has_mark(shell, MARK);
     let code = shell.run(line);
-    let ran = has_mark(shell);
+    let ran = has_mark(shell, MARK);
     println!(
         "  {} with {code:?}: {line}",
         if ran { "ran" } else { "did not run" }
@@ -47,7 +50,7 @@ fn ran(shell: &Shell, line: &str) -> bool {
 /// Makes a package that does nothing but run a script.
 fn package(shell: &Shell, name: &str, comment: &str) {
     let path = shell.0.join(name);
-    let script = format!("{} '{comment}", makes_mark(shell)).replace('\'', ":Rem ");
+    let script = format!("{} '{comment}", makes_mark(shell, MARK)).replace('\'', ":Rem ");
     let make = format!(
         r#"Set installer = CreateObject("WindowsInstaller.Installer")
 Set package = installer.OpenDatabase("{path}", 3)
@@ -94,7 +97,7 @@ fn scriptlet(shell: &Shell) {
 ]]></script>
 </registration>
 </scriptlet>"#,
-            makes_mark(shell)
+            makes_mark(shell, MARK)
         ),
     );
     // Every ending will do, and the library can have another name too.
@@ -105,7 +108,7 @@ fn scriptlet(shell: &Shell) {
 
 /// Has Windows run a script by itself every few seconds.
 fn trap(shell: &Shell) {
-    let script = makes_mark(shell).replace('\'', "''");
+    let script = makes_mark(shell, TRAP_MARK).replace('\'', "''");
     shell.write(
         "trap.ps1",
         &format!(
@@ -189,7 +192,7 @@ async fn windows_runs_no_unchecked_code_by_itself() {
     let page_works = ran(&shell, &page);
     trap(&shell);
     until("Windows runs the script by itself", PATIENCE, async || {
-        has_mark(&shell)
+        has_mark(&shell, TRAP_MARK)
     })
     .await;
 
@@ -224,9 +227,12 @@ async fn windows_runs_no_unchecked_code_by_itself() {
     println!("  the page in rundll32 worked before: {page_works}");
     // What it has loaded already stays.
     shell.run("taskkill.exe /f /im scrcons.exe");
-    has_mark(&shell);
+    has_mark(&shell, TRAP_MARK);
     sleep(Duration::from_secs(20));
-    assert!(!has_mark(&shell), "Windows ran the script by itself");
+    assert!(
+        !has_mark(&shell, TRAP_MARK),
+        "Windows ran the script by itself"
+    );
     console(&shell, windows);
     console(&shell, &at("bad.msc"));
     for seen in ["\\bad.msi", "\\bad.msc"] {
