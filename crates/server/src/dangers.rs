@@ -224,6 +224,13 @@ fn taken_off(name: &str) -> [i64; 2] {
     [web::mark(name), web::mark(&format!("www.{name}"))]
 }
 
+/// The name that an exception goes by, which covers the one with `www.` as well.
+fn without_www(name: &str) -> &str {
+    let rest = name.strip_prefix("www.");
+    rest.filter(|rest| web::site(rest).is_some())
+        .unwrap_or(name)
+}
+
 async fn exceptions(db: impl PgExecutor<'_>) -> sqlx::Result<BTreeSet<i64>> {
     let names: Vec<(String,)> = sqlx::query_as("SELECT name FROM danger_exceptions")
         .fetch_all(db)
@@ -390,36 +397,45 @@ pub async fn list_exceptions(db: &PgPool) -> crate::error::Result<Vec<Exception>
 }
 
 /// Takes a name off the lists for all clients. A client's own rules about the site still
-/// count.
+/// count. It works only if the site then opens as far as the lists go.
 pub async fn add_exception(
     db: &PgPool,
     actor: &str,
     name: &str,
     reason: &str,
 ) -> crate::error::Result<()> {
-    let name = web::host(name.trim())
+    let host = web::host(name.trim())
         .filter(|name| web::site(name).is_some())
         .ok_or_else(|| bad("write a site such as example.com, without https://"))?;
+    let name = without_www(&host);
     let reason = reason.trim();
     if reason.is_empty() || reason.chars().count() > 300 || reason.chars().any(char::is_control) {
         return Err(bad("say why, in at most 300 characters and on one line"));
     }
     let mut tx = db.begin().await?;
     let published = published(&mut *tx).await?;
-    let is_on = |name: &str| published.contains(&web::mark(name));
-    if !taken_off(&name).iter().any(|mark| published.contains(mark))
-        && let Some(above) = web::covered_by(&name).skip(1).find(|above| is_on(above))
-    {
+    let exceptions = exceptions(&mut *tx).await?;
+    let is_on = |name: &&str| {
+        let mark = web::mark(name);
+        published.contains(&mark) && !exceptions.contains(&mark)
+    };
+    let above = web::covered_by(name).skip(1).filter(is_on);
+    let mut above: Vec<&str> = above.map(without_www).collect();
+    above.dedup();
+    // In the order in which each can be allowed.
+    above.reverse();
+    if !above.is_empty() {
         return Err(bad(format!(
-            "the list has {above}, which stands for {name} as well. Allow {above} here, or only \
-             {name} with a rule in the group"
+            "a list has {0}, and everything under a name counts with it. To open {name}, first \
+             allow {0} here, or allow only {name} with a rule in the group",
+            above.join(" and then ")
         )));
     }
     let added = sqlx::query(
         "INSERT INTO danger_exceptions (name, reason, created_by) VALUES ($1, $2, $3)
          ON CONFLICT DO NOTHING",
     )
-    .bind(&name)
+    .bind(name)
     .bind(reason)
     .bind(actor)
     .execute(&mut *tx)
@@ -429,7 +445,7 @@ pub async fn add_exception(
     }
     merge(&mut tx).await?;
     let detail = json!({ "reason": reason });
-    audit::record(&mut tx, SERVICE, actor, "dangerous.allow", &name, detail).await?;
+    audit::record(&mut tx, SERVICE, actor, "dangerous.allow", name, detail).await?;
     tx.commit().await?;
     Ok(())
 }

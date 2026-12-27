@@ -693,7 +693,8 @@ async fn computers_follow_the_list_of_dangerous_sites() {
 async fn a_site_allowed_for_every_client() {
     let server = Server::start().await;
     let admin = server.sign_in("ann", "admin").await;
-    let list = "video.net\nwww.video.net\nbit.ly\nshop.com\nevil.shop.com\ngone.com\n";
+    let list = "video.net\nwww.video.net\nbit.ly\nshop.com\nevil.shop.com\ngone.com\n\
+        deep.com\nb.deep.com\nwww.a.b.deep.com\n";
     let list = Arc::new(Mutex::new(list.to_owned()));
     let dangers = Dangers::new(server.db.clone(), vec![publish(&list).await], false).unwrap();
     dangers.only_these().await.unwrap();
@@ -757,7 +758,13 @@ async fn a_site_allowed_for_every_client() {
         ("intranet", "write a site"),
         ("8.8.8.8", "write a site"),
         ("https://bit.ly", "write a site"),
-        ("a.b.video.net", "the list has video.net"),
+        ("a.b.video.net", "first allow video.net here"),
+        // It is on the list itself, but would stay blocked all the same.
+        ("evil.shop.com", "first allow shop.com here"),
+        (
+            "www.a.b.deep.com",
+            "first allow deep.com and then b.deep.com here",
+        ),
     ] {
         let (status, answer) = admin.try_post("dangers", allow(name)).await;
         assert_eq!(status, 400, "{name}");
@@ -766,14 +773,24 @@ async fn a_site_allowed_for_every_client() {
     let without = json!({"name": "bit.ly", "reason": " "});
     assert_eq!(admin.try_post("dangers", without).await.0, 400);
 
-    for name in ["Video.net", "bit.ly", "shop.com", "later.com"] {
+    // Both this and the name without www are on the list.
+    admin.post("dangers", allow("WWW.Video.net")).await;
+    sync().await;
+    for host in ["www.video.net", "video.net", "a.video.net"] {
+        assert_eq!(blocks(host).await, [false, false], "{host}");
+    }
+    assert_eq!(admin.try_post("dangers", allow("video.net")).await.0, 400);
+    for name in ["deep.com", "b.deep.com", "www.a.b.deep.com"] {
+        admin.post("dangers", allow(name)).await;
+    }
+    for name in ["bit.ly", "shop.com", "later.com"] {
         admin.post("dangers", allow(name)).await;
     }
     assert_eq!(admin.try_post("dangers", allow("bit.ly")).await.0, 400);
     *list.lock().unwrap() += "later.com\n";
     update(&server, &dangers).await;
     sync().await;
-    for host in ["www.video.net", "a.video.net", "shop.com", "later.com"] {
+    for host in ["www.a.b.deep.com", "a.video.net", "shop.com", "later.com"] {
         assert_eq!(blocks(host).await, [false, false], "{host}");
     }
     // A client's own rule still counts, and so do other names under the site.
@@ -801,14 +818,15 @@ async fn a_site_allowed_for_every_client() {
     sync().await;
     assert_eq!(blocks("bit.ly").await, [true, true]);
     let left = viewer.get("dangers").await;
-    assert_eq!(left["exceptions"].as_array().unwrap().len(), 3);
-    assert_eq!(left["exceptions"][0]["name"], "later.com");
-    assert_eq!(left["exceptions"][0]["created_by"], "ann");
-    assert_eq!(left["exceptions"][0]["on_a_list"], true);
+    assert_eq!(left["exceptions"].as_array().unwrap().len(), 6);
+    let mut all = left["exceptions"].as_array().unwrap().iter();
+    let later = all.find(|one| one["name"] == "later.com").unwrap();
+    assert_eq!(later["created_by"], "ann");
+    assert_eq!(later["on_a_list"], true);
     let log = admin.get("audit").await;
     let log: Vec<_> = log.as_array().unwrap().iter().collect();
     let count = |action: &str| log.iter().filter(|entry| entry["action"] == action).count();
-    assert_eq!(count("dangerous.allow"), 4);
+    assert_eq!(count("dangerous.allow"), 7);
     let removed = log
         .iter()
         .find(|entry| entry["action"] == "dangerous.allow.remove");
