@@ -4,6 +4,7 @@ pub mod elevation;
 pub mod fence;
 pub mod network;
 pub mod policy;
+pub mod remote;
 pub mod sign;
 pub mod storage;
 pub mod web;

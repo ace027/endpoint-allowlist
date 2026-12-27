@@ -97,6 +97,50 @@ async fn a_resent_batch_counts_once() {
 }
 
 #[tokio::test]
+async fn refused_macros_are_counted() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Office", false).await;
+    let token = admin.token(&group, 2).await;
+    let path = format!("groups/{group}/macros-refused");
+    let nothing = admin.get(&path).await;
+    assert_eq!(
+        (&nothing["times"], &nothing["devices"]),
+        (&json!(0), &json!(0))
+    );
+
+    let refused = |letter, count| Event {
+        outcome: Outcome::Blocked,
+        ..event(letter, count)
+    };
+    let mut by_path = refused('a', 2);
+    by_path.path = r"\Device\X\VBA7.1\Vbe7.dll".into();
+    let mut by_name = refused('b', 3);
+    by_name.file.name = "VBE7.DLL".into();
+    let mut similar = refused('c', 1);
+    similar.path = r"\Device\X\notvbe7.dll".into();
+    let mut only_seen = event('d', 1);
+    only_seen.path = by_path.path.clone();
+    for _ in 0..2 {
+        let computer = server.raw_computer(&token, false).await;
+        let request = CheckinRequest {
+            batch_seq: 1,
+            events: vec![
+                by_path.clone(),
+                by_name.clone(),
+                similar.clone(),
+                only_seen.clone(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(computer.check_in(1, &request).await.0, 200);
+    }
+    let told = admin.get(&path).await;
+    assert_eq!((&told["times"], &told["devices"]), (&json!(10), &json!(2)));
+    assert!(told["last_seen"].is_string());
+}
+
+#[tokio::test]
 async fn real_computers_can_never_be_set_to_block() {
     let server = Server::start().await;
     let admin = server.sign_in("ann", "admin").await;

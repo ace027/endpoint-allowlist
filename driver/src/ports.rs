@@ -484,14 +484,14 @@ pub fn ask(
     objects: &FLT_RELATED_OBJECTS,
     network: bool,
     using: Use,
-) -> Answer {
+) -> (Answer, u32) {
     let (ask, section, flags) = match using {
         Use::Code(section) => (ASK_CODE, section, 0),
         Use::Script => (ASK_SCRIPT, 0, 0),
         Use::AnyName => (ASK_SCRIPT, 0, FLAG_ANY_NAME),
     };
     let Some(mut message) = Message::new(ask, current_process(), &[]) else {
-        return Answer::Deny;
+        return (Answer::Deny, 0);
     };
     let request = message.request();
     request.section = section;
@@ -504,7 +504,8 @@ pub fn ask(
     }
     add_file_index(objects.Instance, objects.FileObject, request);
     add_name(data, request);
-    message.send().0
+    let (answer, about) = message.send();
+    (answer, about.map_or(0, |about| about.host))
 }
 
 /// Tells the agent about a script that cannot be checked, so that it is logged.

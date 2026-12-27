@@ -4,7 +4,7 @@
 //! Java opens, whatever its name, so what is left here are the classes that its command
 //! line names, which can be some of Java's own, and options in other files.
 
-use driver_abi::HOST_JAVA;
+use driver_abi::{HOST_JAVA, HOST_JAVA_CONSOLE};
 
 use crate::commands::{Command, code, identity, is_script};
 
@@ -49,7 +49,12 @@ const HARMLESS: [&str; 17] = [
     "--enable-preview",
 ];
 /// These let others tell Java what to run.
-const DEBUGGER: [&str; 3] = ["-agentlib:jdwp", "-Xrunjdwp", "-Xdebug"];
+const REMOTE: [&str; 4] = [
+    "-agentlib:jdwp",
+    "-Xrunjdwp",
+    "-Xdebug",
+    "-Dcom.sun.management.",
+];
 const FILES: [&str; 2] = ["-XX:Flags", "-XX:VMOptionsFile"];
 
 pub fn read(line: &[u16], arguments: Option<&str>, words: &[&str]) -> Command {
@@ -97,7 +102,7 @@ pub fn read(line: &[u16], arguments: Option<&str>, words: &[&str]) -> Command {
                     rest.next();
                 }
             }
-            _ if begins(word, &HARMLESS) && !begins(word, &DEBUGGER) => {}
+            _ if begins(word, &HARMLESS) && !begins(word, &REMOTE) => {}
             _ => return typed(),
         }
     }
@@ -120,10 +125,31 @@ fn class(name: &str) -> Command {
     )
 }
 
-/// The compiler and the like run nothing but classes, which get checked.
+/// Programs with a prompt, and `jcmd`, which can open a running Java to others.
+pub fn read_console(line: &[u16], arguments: Option<&str>, words: &[&str]) -> Command {
+    // Nobody checks the file behind `-f`. Java also puts the names of files in the place of
+    // a pattern, and a file can be called `-f`.
+    let in_file = |word: &&str| {
+        let plain = word.replace('"', "");
+        plain == "-f"
+            || ["*", "?", "-*", "-?"]
+                .iter()
+                .any(|start| plain.starts_with(start))
+    };
+    if words.iter().any(in_file) {
+        return Command::Unknown("Java commands in a file");
+    }
+    code("Java console", HOST_JAVA_CONSOLE, line, arguments)
+}
+
+/// Programs with Java inside, such as the compiler, run nothing but classes, which get
+/// checked.
 pub fn read_tool(arguments: Option<&str>) -> Command {
     match arguments {
-        Some(all) if is_harmless(all) => Command::ScriptsOnly,
+        // That is a command of `jcmd`, which is known by its name otherwise.
+        Some(all) if is_harmless(all) && !all.replace('"', "").contains("ManagementAgent") => {
+            Command::ScriptsOnly
+        }
         _ => Command::Unknown("an option for Java that is not known to be harmless"),
     }
 }
@@ -131,11 +157,7 @@ pub fn read_tool(arguments: Option<&str>) -> Command {
 /// Looks through options that can have quotes anywhere.
 fn is_harmless(options: &str) -> bool {
     let plain = options.replace(['"', '\''], "");
-    !DEBUGGER
-        .iter()
-        .chain(&FILES)
-        .chain(&["--source"])
-        .any(|bad| plain.contains(bad))
+    !REMOTE.iter().chain(&FILES).any(|bad| plain.contains(bad))
 }
 
 /// Looks for a setting that lets others tell Java what to run.
@@ -146,7 +168,9 @@ pub fn refuses(environment: &[(String, String)]) -> Option<&'static str> {
         .filter(|(name, _)| NAMES.iter().any(|known| name.eq_ignore_ascii_case(known)))
         .any(|(_, value)| {
             let in_file = |word: &str| word.trim_start_matches(['"', '\'']).starts_with('@');
-            !is_harmless(value) || value.split_whitespace().any(in_file)
+            !is_harmless(value)
+                || value.contains("--source")
+                || value.split_whitespace().any(in_file)
         })
         .then_some("Java options in the environment that are not known to be harmless")
 }
@@ -216,6 +240,7 @@ mod tests {
             "java --what X",
             "java -agentlib:jdwp=transport=dt_socket,server=y X",
             "java -Xdebug -jar a.jar",
+            "java -Dcom.sun.management.jmxremote.port=9 -jar a.jar",
             r#"java -Da="b c" -jar a.jar"#,
         ] {
             assert!(
@@ -228,15 +253,34 @@ mod tests {
     #[test]
     fn tools_and_environment() {
         let tool = |line| read_by(HOST_JAVA_TOOL, line) == Command::ScriptsOnly;
-        assert!(tool(r"javac -d out X.java"));
+        assert!(tool(r"javac --source 21 -d out X.java"));
+        assert!(!tool(
+            "jar -J-Dcom.sun.management.jmxremote.port=1 tf a.jar"
+        ));
         assert!(!tool("javac -J-agentlib:jdwp=x X.java"));
         assert!(!tool(r#"javac -J-XX:Fl"ags=a" X.java"#));
+        assert!(!tool(r#"renamed 12 Management"Agent".start"#));
+
+        let console = |line| read_by(HOST_JAVA_CONSOLE, line);
+        for line in ["jcmd 12 VM.version", "jcmd", "jshell -s", "jrunscript -e 1"] {
+            assert!(matches!(console(line), Command::Code(..)), "{line}");
+        }
+        for line in [
+            "jcmd 12 -f a.txt",
+            r#"jcmd 12 "-f" a.txt"#,
+            "jcmd 12 -? a",
+            "jcmd 1 *",
+        ] {
+            assert!(matches!(console(line), Command::Unknown(_)), "{line}");
+        }
 
         let refuses = |name: &str, value: &str| refuses(&[(name.into(), value.into())]).is_some();
         assert!(!refuses("JAVA_TOOL_OPTIONS", "-Dx=y -Xmx1g"));
         assert!(refuses("java_tool_options", r#"-Dx=y "-agentlib:jd"wp=x"#));
         assert!(refuses("JDK_JAVA_OPTIONS", "-Dx=y @file"));
         assert!(refuses("JDK_JAVA_OPTIONS", "--source 21"));
+        let remote = "-Dx=y -Dcom.sun.management.jmxremote.port=9";
+        assert!(refuses("_JAVA_OPTIONS", remote));
         assert!(!refuses("OTHER", "@file"));
     }
 }

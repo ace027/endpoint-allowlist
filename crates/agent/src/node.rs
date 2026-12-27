@@ -100,9 +100,11 @@ fn gets_checked(name: &str) -> bool {
     let drive =
         matches!(name.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
     let path = if drive { &name[2..] } else { name };
+    // Its folder does not count, because Node can take another way to the same file.
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     // For a folder, Node looks for `package.json` and `index.js` in it.
     !path.contains([':', '?', '#', '%'])
-        && (matches!(path, "." | "..") || is_script(&path.replace('/', r"\"), HOST_NODE))
+        && (matches!(path, "." | "..") || is_script(file, HOST_NODE))
 }
 
 pub fn read(line: &[u16], arguments: Option<&str>, words: &[&str]) -> Command {
@@ -125,6 +127,9 @@ pub fn refuses(environment: &[(String, String)]) -> Option<&'static str> {
     environment.iter().find_map(|(name, value)| {
         if name.eq_ignore_ascii_case("NODE_REPL_EXTERNAL_MODULE") && !value.is_empty() {
             return Some("NODE_REPL_EXTERNAL_MODULE makes Node run another file");
+        }
+        if name.eq_ignore_ascii_case("NODE_PATH") && !value.is_empty() {
+            return Some("NODE_PATH makes Node take modules from another folder");
         }
         let words: Vec<_> = value.split_whitespace().collect();
         let known = !name.eq_ignore_ascii_case("NODE_OPTIONS")
@@ -236,7 +241,8 @@ mod tests {
             assert!(!refuses("NODE_OPTIONS", value), "{value}");
         }
         assert!(refuses("NODE_REPL_EXTERNAL_MODULE", "a.txt"));
-        assert!(!refuses("NODE_PATH", "x y"));
+        assert!(refuses("Node_Path", "x y"));
+        assert!(!refuses("NODE_PATH", ""));
     }
 
     #[test]

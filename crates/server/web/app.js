@@ -240,7 +240,7 @@ async function groups(id, limit) {
   if (group && group.client_id !== client) { pick(group.client_id); drawTop(); }
   if (group && limit === "sites") return sitesPage(group);
   if (group && limit) {
-    const [kind, page] = limit.startsWith("storage_") ? ["storage", storagePage] : limit.startsWith("network_") ? ["network", networkPage] : limit.startsWith("elevation_") ? ["elevation", elevationPage] : limit.startsWith("web_") ? ["web", webPage] : ["fences", fencePage];
+    const [kind, page] = limit.startsWith("storage_") ? ["storage", storagePage] : limit.startsWith("network_") ? ["network", networkPage] : limit.startsWith("elevation_") ? ["elevation", elevationPage] : limit.startsWith("web_") ? ["web", webPage] : limit.startsWith("remote_") ? ["remote", remotePage] : ["fences", fencePage];
     const found = (await api(`groups/${id}/${kind}`)).find((l) => l.id === limit);
     if (found) return page(group, found);
   }
@@ -260,7 +260,7 @@ async function groups(id, limit) {
 
 async function groupPage(group) {
   const base = `groups/${group.id}`;
-  const [unapproved, rules, fences, storage, network, elevation, web, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/elevation`), api(`${base}/web`), api(`${base}/versions`)]);
+  const [unapproved, rules, fences, storage, network, elevation, web, remote, versions, macros] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/elevation`), api(`${base}/web`), api(`${base}/remote`), api(`${base}/versions`), api(`${base}/macros-refused`)]);
   const open = unapproved.filter((f) => !f.denied);
   const allow = (matches, note) => ({ action: "allow", note, ...matches });
   const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
@@ -298,6 +298,7 @@ async function groupPage(group) {
           reveal("Enrollment token", "Copy it now. It is not shown again.", token);
         } catch (error) { notify(error.message, "bad"); }
       })),
+    macros.times > 0 && el("p", { className: "lead" }, `Office macros were refused ${macros.times === 1 ? "once" : `${macros.times} times`} on ${macros.devices === 1 ? "one computer" : `${macros.devices} computers`}, last on ${date(macros.last_seen)}.`),
     el("h2", {}, "Programs without a rule"),
     can("approver") && open.length > 1 && el("div", { className: "bar" }, button(`Approve all ${open.length} files`, async () => {
       if (!await ask("Approve everything in this list?", "Do this only for a baseline you trust. Each file gets its own rule.", [], "Approve all")) return;
@@ -361,10 +362,19 @@ async function groupPage(group) {
           if (await ask(`Remove the web rule ${r.body.name}?`, text, [], "Remove")) act(() => api(`web/${r.id}/revoke`, {}), "Web rule removed.");
         })),
     ]), "No web rules. People can visit every site, and nobody records which."),
+    el("div", { className: "bar" }, el("h2", {}, "Access without a VPN"), group.lab && can("admin") && button("New remote access rule", () => editRemote(group, base))),
+    table(["Rule", "What it leads to", "For", "Gateway", ""], remote.map((r) => [
+      button(r.body.name, () => go("groups", `${group.id}/${r.id}`), "quiet"), [el("span", { className: "path" }, r.body.host), el("span", { className: "sub" }, `Port ${r.body.ports.join(", ")}`)],
+      r.body.people.join(", ") || "Everyone", [r.gateway ?? r.body.gateway, " ", r.ready ? tag("Ready", "good") : tag("Not there", "warn")],
+      el("div", { className: "actions" }, can("admin") && button("Change", () => editRemote(group, base, r)),
+        can("approver") && button("Remove", async () => {
+          if (await ask(`Remove the remote access rule ${r.body.name}?`, "New connections stop at once, and open ones within about a minute.", [], "Remove")) act(() => api(`remote/${r.id}/revoke`, {}), "Remote access rule removed.");
+        })),
+    ]), group.lab ? "No remote access rules. Computers reach only what their own network lets them." : "In this version only lab groups can have remote access rules."),
     el("h2", {}, "Policy versions"),
     table(["Version", "Change", "Published", ""], versions.map((v, i) => [v.version, v.reason, [date(v.created_at), el("span", { className: "sub" }, `by ${v.created_by}`)],
       i > 0 && can("admin") && button("Go back to this", async () => {
-        if (await ask(`Go back to version ${v.version}?`, "Its rules are published again as a new version. This never makes the group stricter. Elevation rules that were removed or changed since then do not come back.", [], "Go back")) act(() => api(`${base}/rollback`, { version: v.version }), "Rolled back.");
+        if (await ask(`Go back to version ${v.version}?`, "Its rules are published again as a new version. This never makes the group stricter. Elevation rules and remote access rules that were removed or changed since then do not come back.", [], "Go back")) act(() => api(`${base}/rollback`, { version: v.version }), "Rolled back.");
       })]), ""),
   ];
 }
@@ -583,6 +593,52 @@ async function networkPage(group, rule) {
   ];
 }
 
+// ---- remote access rules ----
+
+async function editRemote(group, base, old) {
+  const body = old?.body ?? { name: "", host: "", ports: [], people: [] };
+  const answer = await ask(old ? "Change the remote access rule" : "New remote access rule",
+    "Computers in this group are to reach one service inside the network from anywhere. In this version only Linux computers can do so. Another computer of the client, the gateway, makes the last step to it. Saving a change ends the connections that are open now.",
+    [["name", "Name", { maxLength: 100, value: body.name }],
+      ["host", "The name that people use for it, such as files.corp.example", { maxLength: 253, value: body.host }],
+      ["address", "Its address, if the gateway cannot find it by that name", { required: false, value: body.address ?? "" }],
+      ["ports", "TCP ports, such as 443, 3389", { value: body.ports.join(", ") }],
+      ["gateway", "Gateway: the name or ID of a lab computer that can reach it", { value: body.gateway ?? "" }],
+      ["people", "Only these users and groups, such as CORP\\Engineers, one per line. Empty means everyone", { rows: 2, required: false, value: body.people.join("\n") }]], old ? "Save changes" : "Add rule");
+  if (!answer) return;
+  act(async () => {
+    const wanted = answer.gateway.trim();
+    let gateway = wanted;
+    if (wanted !== body.gateway && !wanted.startsWith("dev_")) {
+      const all = await api(`devices?client=${encodeURIComponent(group.client_id)}&search=${encodeURIComponent(wanted)}`);
+      const found = all.filter((d) => !d.revoked_at && d.hostname.toLowerCase() === wanted.toLowerCase());
+      if (!found.length) throw new Error(`There is no computer called ${wanted}.`);
+      if (found.length > 1) throw new Error(`Several computers are called ${wanted}. Use the ID from the Computers page.`);
+      gateway = found[0].id;
+    }
+    const rule = { name: answer.name, host: answer.host.trim().toLowerCase(), ports: answer.ports.split(/[\s,]+/).filter(Boolean).map(Number), gateway, people: lines(answer.people) };
+    if (answer.address.trim()) rule.address = answer.address.trim();
+    await api(`${base}/remote`, { rule, replaces: old?.id });
+  }, "Remote access rule saved. Computers get it at their next check-in.");
+}
+
+const size = (bytes) => bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
+
+async function remotePage(group, rule) {
+  const events = await api(`remote/${rule.id}/events`);
+  const state = (e) => e.refused ? [tag("Refused", "bad"), el("span", { className: "sub" }, e.refused)]
+    : !e.opened_at ? tag("Not made") : e.ended_at ? ["Until ", date(e.ended_at)] : e.lost ? tag("Lost sight of", "warn") : tag("Open", "good");
+  return [
+    button(group.name, () => go("groups", group.id), "quiet"),
+    el("h1", {}, rule.body.name),
+    el("p", { className: "lead" }, `Who connected to ${rule.body.host} in the last year. The newest 1,000 are shown.`),
+    table(["Who", "Computer", "Port", "Asked", "Connection", "Sent and received"], events.map((e) => [
+      [e.person || e.sid || "Not known", e.program && el("span", { className: "sub" }, e.program)], e.hostname, String(e.port), date(e.asked_at), state(e),
+      e.opened_at ? `${size(e.sent)}, ${size(e.received)}` : ""]),
+    "Nobody so far."),
+  ];
+}
+
 // ---- elevation rules ----
 
 function describeElevation(rule) {
@@ -728,9 +784,11 @@ async function dangers() {
 let search = "";
 async function computers() {
   const list = await api(ofClient(`devices?search=${encodeURIComponent(search)}`));
+  // A computer tells about each problem once, so the last one stays here for a day.
+  const problem = (d) => d.last_error || (Date.now() - new Date(d.problem_at || 0) < 86_400_000 ? d.problem : "");
   const state = (d) => d.revoked_at ? tag("Removed", "bad")
     : d.duplicate_at ? tag("Possible copy", "bad")
-    : d.last_error ? tag("Problem", "warn")
+    : problem(d) ? tag("Problem", "warn")
     : d.applied_version === d.current_version ? tag("Up to date", "good") : tag("Waiting for policy", "warn");
   return [
     el("h1", {}, "Computers"),
@@ -738,7 +796,7 @@ async function computers() {
       el("input", { name: "q", value: search, placeholder: "Computer name", ariaLabel: "Computer name" }), el("button", {}, "Search")),
     table(["Computer", !client && "Client", "Group", "State", "Mode", "Last check-in", ""], list.map((d) => [
       [d.hostname, el("span", { className: "sub" }, `${d.platform}, ${d.id}`)], !client && d.client_name, d.group_name,
-      [state(d), d.last_error && el("span", { className: "sub" }, d.last_error)],
+      [state(d), problem(d) && el("span", { className: "sub" }, `${d.problem_at ? `${date(d.problem_at)}: ` : ""}${problem(d)}`)],
       [modeTag(d.applied_mode), d.driver && el("span", { className: "sub" }, `Driver ${d.driver}`),
         d.protection && el("span", { className: "sub" }, `Tamper protection ${d.protection}`)], date(d.last_seen),
       can("admin", d.client_id) && !d.revoked_at && el("div", { className: "actions" },
