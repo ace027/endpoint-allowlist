@@ -193,7 +193,7 @@ async fn an_ordinary_user_starts_one_program_as_an_administrator() {
         fs::write(open.join(name), "x").unwrap();
     }
     let program = open.join("tool.exe");
-    fs::copy(env!("CARGO_BIN_EXE_elevated"), &program).unwrap();
+    fs::copy(e2e::program("elevated"), &program).unwrap();
     let report = |name: &str| open.join(name);
     let told = |name: &str| format!("{} {}", report(name).display(), open.display());
 
