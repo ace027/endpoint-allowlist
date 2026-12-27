@@ -744,25 +744,34 @@ async fn follow(shared: &Arc<Shared>) -> Result<()> {
 /// Runs for as long as the agent does.
 pub fn run(shared: &Arc<Shared>) {
     // Left over if the agent crashed, and nobody listens there now.
+    forget_names(shared);
+    loop {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build();
+        let result = runtime.map_err(Into::into).and_then(|runtime| {
+            let result = runtime.block_on(follow(shared));
+            // Ends all that was started, or it would go on with nobody to stop it, and
+            // keep the addresses from the next round.
+            runtime.shutdown_timeout(Duration::from_secs(5));
+            result
+        });
+        forget_names(shared);
+        if let Err(error) = result {
+            log(format!("there is no access without a VPN now: {error:#}"));
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg_attr(not(windows), expect(unused_variables))]
+fn forget_names(shared: &Shared) {
     #[cfg(windows)]
     if shared.installed
         && let Err(error) = crate::hosts::set(&[])
     {
         log(format!("names lead nowhere: {error:#}"));
-    }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build();
-    let runtime = match runtime {
-        Ok(runtime) => runtime,
-        Err(error) => return log(format!("there is no access without a VPN: {error}")),
-    };
-    loop {
-        if let Err(error) = runtime.block_on(follow(shared)) {
-            log(format!("there is no access without a VPN now: {error:#}"));
-        }
-        std::thread::sleep(Duration::from_secs(60));
     }
 }
 
