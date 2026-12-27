@@ -104,6 +104,9 @@ pub struct Bundle {
     /// a code. Only lab computers accept it in this version.
     #[serde(default)]
     pub protect: bool,
+    /// Turns macros off in Office. Only lab computers accept it in this version.
+    #[serde(default)]
+    pub macros_off: bool,
     pub issued_at: DateTime<Utc>,
     pub rules: Vec<Rule>,
     /// Limits on what approved programs may do.
@@ -316,6 +319,7 @@ mod tests {
             version: 1,
             mode: Mode::Audit,
             protect: false,
+            macros_off: false,
             issued_at: Utc::now(),
             rules,
             fences: vec![],

@@ -277,6 +277,11 @@ impl Admin<'_> {
         self.post(&path, json!({ "protect": protect })).await;
     }
 
+    pub async fn macros(&self, group: &str, off: bool) {
+        let path = format!("groups/{group}/macros");
+        self.post(&path, json!({ "off": off })).await;
+    }
+
     /// Makes a one-time code. `kind` is `recovery` or `unlock`.
     pub async fn code(&self, computer: &str, kind: &str, challenge: &str) -> String {
         let path = format!("devices/{computer}/{kind}");

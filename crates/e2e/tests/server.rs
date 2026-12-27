@@ -121,6 +121,25 @@ async fn real_computers_can_never_be_set_to_block() {
     assert!(forced.execute(&server.db).await.is_err());
     admin.protect(&lab, true).await;
 
+    // So is the switch for macros in Office.
+    let path = format!("groups/{office}/macros");
+    let (status, _) = admin.try_post(&path, json!({"off": true})).await;
+    assert_eq!(status, 400);
+    let forced = sqlx::query("UPDATE groups SET macros_off=true WHERE NOT lab");
+    assert!(forced.execute(&server.db).await.is_err());
+    let version = async || {
+        let groups = admin.get("groups").await;
+        let mut all = groups.as_array().unwrap().iter();
+        all.find(|group| group["id"] == *lab).unwrap()["current_version"]
+            .as_i64()
+            .unwrap()
+    };
+    let before = version().await;
+    admin.macros(&lab, true).await;
+    admin.macros(&lab, true).await;
+    assert_eq!(version().await, before + 1, "nothing new the second time");
+    admin.macros(&lab, false).await;
+
     // A real computer cannot join a lab group, nor the reverse.
     for (group, lab) in [(&lab, false), (&office, true)] {
         let request = json!({
