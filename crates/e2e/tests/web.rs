@@ -443,7 +443,8 @@ async fn from_first_visit_to_a_blocked_category() {
         admin.post(&path, json!({ "rule": rule })).await;
         agent.ok(&["sync"]).await;
     };
-    save(json!({"name": "Games", "action": "deny", "categories": ["games"]})).await;
+    let note = "Play at home.";
+    save(json!({"name": "Games", "action": "deny", "categories": ["games"], "note": note})).await;
     assert_eq!(visit(&["www.chess.com"]).await, 0);
     assert_eq!(
         visit(&["files.north.com", "--address", "10.1.2.3"]).await,
@@ -465,7 +466,13 @@ async fn from_first_visit_to_a_blocked_category() {
     assert_eq!(visit(&["www.chess.com"]).await, 0);
     admin.mode(&group, "enforce").await;
     agent.ok(&["sync"]).await;
-    assert_eq!(visit(&["www.chess.com"]).await, 126);
+    let blocked = agent.run(&["visit", "www.chess.com"]).await;
+    assert_eq!(blocked.status.code(), Some(126));
+    let told = String::from_utf8_lossy(&blocked.stdout);
+    assert!(
+        told.contains("counts as: games") && told.contains(note),
+        "{told}"
+    );
     assert_eq!(visit(&["example.com"]).await, 0, "not sorted yet");
     save(json!({"name": "Chess club", "action": "allow", "sites": ["chess.com"]})).await;
     assert_eq!(

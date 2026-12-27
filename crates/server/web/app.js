@@ -634,7 +634,8 @@ function describeWeb(rule) {
   const sites = rule.sites.map((site) => site === "*" ? "every site" : site);
   return [rule.action === "allow" ? "Allows" : "Blocks", kinds.length > 0 && sub(kinds.join(", ")),
     sites.length > 0 && sub(sites.slice(0, 20).join(", ") + (sites.length > 20 ? ` and ${sites.length - 20} more` : "")),
-    rule.people.length > 0 && sub(`Only for ${rule.people.join(", ")}`)];
+    rule.people.length > 0 && sub(`Only for ${rule.people.join(", ")}`),
+    rule.quiet && sub("Without a message to people"), rule.note && sub(`Tells people: ${rule.note}`)];
 }
 
 async function editWeb(base, old, sites = []) {
@@ -649,6 +650,8 @@ async function editWeb(base, old, sites = []) {
       ["category", "Categories", { boxes: [...categories.map((c) => [c.id, categoryName(c.id), body.categories.includes(c.id), c.about]),
         ["unsorted", "Unsorted sites", body.unsorted, "Sites that nobody has sorted yet, or that nothing could be told about"]] }],
       ["people", "Only these users and groups, such as CORP\\Interns. Empty means everyone", { rows: 2, required: false, value: body.people.join("\n") }],
+      ["tell", "Show people a message when it blocks a site", { type: "checkbox", required: false, checked: !body.quiet }],
+      ["note", "What the message tells them to do. Empty means: If you need it for your work, ask your IT support.", { maxLength: 300, required: false, value: body.note ?? "" }],
       ["watch", "Only watch, block nothing", { type: "checkbox", required: false, checked: body.watch }]], old ? "Save changes" : "Add rule");
   if (!answer) return;
   act(async () => {
@@ -657,6 +660,8 @@ async function editWeb(base, old, sites = []) {
     const rule = { name: answer.name, action: answer.action, sites: lines(answer.sites).map(host), people: lines(answer.people),
       categories: categories.map((c) => c.id).filter((id) => answer[`category-${id}`]), unsorted: "category-unsorted" in answer,
       watch: answer.action === "deny" && answer.watch === "on" };
+    if (rule.action === "deny" && answer.tell !== "on") rule.quiet = true;
+    if (rule.action === "deny" && answer.note.trim()) rule.note = answer.note.trim();
     await api(`${base}/web`, { rule, replaces: old?.id });
   }, "Web rule saved. Computers get it at their next check-in.");
 }
@@ -666,8 +671,8 @@ async function webPage(group, rule) {
   return [
     button(group.name, () => go("groups", group.id), "quiet"),
     el("h1", {}, rule.body.name),
-    el("p", { className: "lead" }, rule.body.action === "allow" ? "This rule allows sites, so it has nothing to record." : "What this rule blocked, or would have blocked, in the last 30 days. Things that a later change allows are left out."),
-    table(["Site", "By", "Result", "Computers", "Times", "Last"], events.map((e) => [
+    el("p", { className: "lead" }, rule.body.action === "allow" ? "This rule allows sites, so it has nothing to record." : "What this rule blocked, or would have blocked, in the last 30 days. Things that a later change allows are left out. One visit can make several connections."),
+    table(["Site", "By", "Result", "Computers", "Connections", "Last"], events.map((e) => [
       [el("span", { className: "path" }, e.host), el("span", { className: "sub" }, e.category ? categoryName(e.category) : "Unsorted")],
       [e.person || "Unknown user", el("span", { className: "sub" }, e.program)],
       e.blocked ? tag("Blocked", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen)]),
@@ -680,8 +685,8 @@ async function sitesPage(group) {
   return [
     button(group.name, () => go("groups", group.id), "quiet"),
     el("h1", {}, "Visited sites"),
-    el("p", { className: "lead" }, "Sites that these computers visited in the last 30 days, without who did. A new site gets its category after about 15 minutes, if sorting is on."),
-    table(["Site", "Category", "Computers", "Times", "Last", ""], sites.map((s) => [
+    el("p", { className: "lead" }, "Sites that these computers visited in the last 30 days, without who did. One visit can make several connections. A new site gets its category after about 15 minutes, if sorting is on."),
+    table(["Site", "Category", "Computers", "Connections", "Last", ""], sites.map((s) => [
       el("span", { className: "path" }, s.site), s.internal ? "Own network" : s.category ? categoryName(s.category) : tag("Unsorted", "warn"), s.devices, s.count, date(s.last_seen),
       can("approver") && button("New rule", () => editWeb(`groups/${group.id}`, null, [s.site]))]),
     "No visits so far. Computers report them only while the group has a web rule."),

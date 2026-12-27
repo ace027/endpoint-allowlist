@@ -231,6 +231,13 @@ async fn web_rules_refuse_websites() {
         fenced(&["tls", "example.com", &com]) == REFUSED
     })
     .await;
+    // Windows' own services have session 0, where nobody sees anything.
+    let output = Command::new(FENCED).arg("session").output().unwrap();
+    let session = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    println!("  This is session {session}");
+    if session != "0" {
+        expect(&["window", "Website blocked: example.com"], WORKED);
+    }
     expect(&["tls", "www.example.com", &com], REFUSED);
     expect(&["tls-slow", "example.com", &com], REFUSED);
     expect(&["http", "example.com", &plain], REFUSED);

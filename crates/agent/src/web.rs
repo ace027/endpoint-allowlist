@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     judge::Judge,
+    notice::Notice,
     state::{read_json, write_json},
 };
 
@@ -140,6 +141,8 @@ pub struct Place {
 /// What comes of a visit.
 pub struct Outcome {
     pub open: bool,
+    /// What to tell the person, if the site is blocked.
+    pub notice: Option<Notice>,
     visits: SiteVisits,
     event: Option<WebEvent>,
 }
@@ -198,6 +201,9 @@ impl Judge {
                 (!refused, Some(rule))
             }
         };
+        let notice = rule
+            .filter(|_| !open)
+            .and_then(|rule| Notice::new(rule, &visit));
         let event = rule.map(|rule| WebEvent {
             rule_id: rule.id.clone(),
             outcome: if open {
@@ -216,6 +222,7 @@ impl Judge {
         });
         Some(Outcome {
             open,
+            notice,
             visits: SiteVisits {
                 site: site.unwrap_or(host).into(),
                 internal,
