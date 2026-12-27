@@ -6,6 +6,7 @@ use proto::{
     fence::{Deed, Identity},
     network::Direction,
     policy::{File, Signer},
+    remote::{ConnectRequest, PATH_CONNECT},
     storage::Access,
     wire::{
         AccessRequest, CheckinRequest, ElevationEvent, Event, FenceEvent, NetworkEvent, Outcome,
@@ -24,6 +25,7 @@ struct Client<'a> {
     network: String,
     elevation: String,
     web: String,
+    remote: String,
     request: String,
     computer: RawComputer<'a>,
 }
@@ -81,6 +83,25 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
     let computer = server
         .raw_computer(&staff.token(&group, 1).await, true)
         .await;
+    let remote = json!({"name": name, "host": format!("{}.example.com", name.to_lowercase()),
+        "ports": [443], "gateway": computer.id});
+    let remote = staff
+        .post(&format!("{base}/remote"), json!({ "rule": remote }))
+        .await;
+    let remote = text(remote, "id");
+    // Its gateway is not there, which leaves an entry.
+    let caller = server
+        .raw_computer(&staff.token(&group, 1).await, true)
+        .await;
+    let ask = ConnectRequest {
+        id: "0".repeat(32),
+        rule: remote.clone(),
+        port: 443,
+        person: name.into(),
+        sid: String::new(),
+        program: String::new(),
+    };
+    assert_eq!(caller.call(PATH_CONNECT, &ask).await.0, 403);
     let request = format!("request-{}", name.to_lowercase());
     let now = Utc::now();
     let (status, answer) = computer
@@ -104,6 +125,7 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
         network,
         elevation,
         web,
+        remote,
         request,
         computer,
     }
@@ -250,6 +272,9 @@ async fn no_route_reaches_another_client() {
         "network" => json!({"rule": {"name": "x", "direction": "in"}}),
         "elevation" => json!({"rule": {"name": "x", "program": {"sha256": "f".repeat(64)}}}),
         "web" => json!({"rule": {"name": "x", "action": "deny", "sites": ["x.com"]}}),
+        "remote" => {
+            json!({"rule": {"name": "x", "host": "x.example.com", "ports": [1], "gateway": north.computer.id}})
+        }
         "mode" => json!({"mode": "audit"}),
         "protect" => json!({"protect": false}),
         "macros" => json!({"off": false}),
@@ -277,6 +302,7 @@ async fn no_route_reaches_another_client() {
             "network" => &whose.network,
             "elevation" => &whose.elevation,
             "web" => &whose.web,
+            "remote" => &whose.remote,
             "devices" => &whose.computer.id,
             "people" => "ann",
             "dangers" => "x.com",
@@ -337,6 +363,7 @@ async fn no_route_reaches_another_client() {
         "network",
         "elevation",
         "web",
+        "remote",
         "sites",
         "versions",
         "unapproved",
@@ -350,6 +377,7 @@ async fn no_route_reaches_another_client() {
         format!("network/{}/events", south.network),
         format!("elevation/{}/events", south.elevation),
         format!("web/{}/events", south.web),
+        format!("remote/{}/events", south.remote),
         "devices".into(),
         "requests".into(),
         "groups".into(),
