@@ -78,6 +78,17 @@ CREATE TABLE IF NOT EXISTS elevation_rules (
 );
 CREATE INDEX IF NOT EXISTS elevation_rules_active ON elevation_rules (group_id) WHERE revoked_at IS NULL;
 
+-- Which websites people may visit, kept like fences.
+CREATE TABLE IF NOT EXISTS web_rules (
+  id         text PRIMARY KEY,
+  group_id   text NOT NULL REFERENCES groups(id),
+  body       jsonb NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS web_rules_active ON web_rules (group_id) WHERE revoked_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS policies (
   group_id   text NOT NULL REFERENCES groups(id),
   version    bigint NOT NULL,
@@ -232,6 +243,72 @@ CREATE TABLE IF NOT EXISTS elevation_events (
 CREATE INDEX IF NOT EXISTS elevation_events_rule ON elevation_events (rule_id, last_seen);
 CREATE INDEX IF NOT EXISTS elevation_events_age ON elevation_events (last_seen);
 
+-- Websites that a web rule refused, or would have refused.
+CREATE TABLE IF NOT EXISTS web_events (
+  rule_id    text NOT NULL REFERENCES web_rules(id),
+  device_id  text NOT NULL REFERENCES devices(id),
+  -- A hash of what makes two events the same.
+  key        bytea NOT NULL,
+  outcome    text NOT NULL,
+  host       text NOT NULL,
+  -- What it counted as at the time.
+  category   text,
+  program    text NOT NULL,
+  person     text NOT NULL,
+  sid        text NOT NULL,
+  count      bigint NOT NULL,
+  first_seen timestamptz NOT NULL,
+  last_seen  timestamptz NOT NULL,
+  PRIMARY KEY (rule_id, device_id, key)
+);
+CREATE INDEX IF NOT EXISTS web_events_age ON web_events (last_seen);
+
+-- Which sites each computer visited, without saying who did.
+CREATE TABLE IF NOT EXISTS web_visits (
+  group_id   text NOT NULL REFERENCES groups(id),
+  device_id  text NOT NULL REFERENCES devices(id),
+  site       text NOT NULL,
+  internal   boolean NOT NULL,
+  count      bigint NOT NULL,
+  first_seen timestamptz NOT NULL,
+  last_seen  timestamptz NOT NULL,
+  PRIMARY KEY (group_id, device_id, site)
+);
+CREATE INDEX IF NOT EXISTS web_visits_age ON web_visits (last_seen);
+
+-- What kind of site each one is. All clients share this list, so nothing in it may
+-- say who visited a site, and nobody gets to see that a site is on it already.
+CREATE TABLE IF NOT EXISTS sites (
+  name       text PRIMARY KEY,
+  -- NULL while it is not sorted, or if nobody could tell.
+  category   text,
+  sorted_at  timestamptz,
+  next_try   timestamptz NOT NULL DEFAULT now(),
+  tries      integer NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS sites_due ON sites (next_try);
+
+-- Which clients want to know about which sites.
+CREATE TABLE IF NOT EXISTS client_sites (
+  client_id  text NOT NULL REFERENCES clients(id),
+  site       text NOT NULL,
+  -- The computer that asked first.
+  device_id  text NOT NULL REFERENCES devices(id),
+  added_at   timestamptz NOT NULL DEFAULT now(),
+  last_seen  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (client_id, site)
+);
+CREATE INDEX IF NOT EXISTS client_sites_site ON client_sites (site);
+CREATE INDEX IF NOT EXISTS client_sites_device ON client_sites (device_id, added_at);
+CREATE INDEX IF NOT EXISTS client_sites_new ON client_sites (client_id, added_at);
+CREATE INDEX IF NOT EXISTS client_sites_age ON client_sites (last_seen);
+
+-- How many sites were sent out for sorting on each day, to keep to a limit.
+CREATE TABLE IF NOT EXISTS sorting_days (
+  day        date PRIMARY KEY,
+  sites      bigint NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS access_requests (
   device_id  text NOT NULL REFERENCES devices(id),
   id         text NOT NULL,
@@ -248,6 +325,8 @@ CREATE TABLE IF NOT EXISTS access_requests (
   rule_id    text,
   PRIMARY KEY (device_id, id)
 );
+-- For a request for administrator rights: the arguments, and the SID of who asks.
+ALTER TABLE access_requests ADD COLUMN IF NOT EXISTS elevate jsonb;
 CREATE INDEX IF NOT EXISTS access_requests_pending ON access_requests (created_at) WHERE status = 'pending';
 
 CREATE TABLE IF NOT EXISTS admins (

@@ -18,8 +18,8 @@ use proto::{
     random_hex,
     storage::Access,
     wire::{
-        ElevationEvent, Event, FenceEvent, MAX_BODY, MAX_EVENTS, NetworkEvent, Outcome,
-        StorageEvent,
+        ElevationEvent, Event, FenceEvent, MAX_BODY, MAX_EVENTS, NetworkEvent, Outcome, SiteVisits,
+        StorageEvent, WebEvent,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -30,9 +30,21 @@ use crate::state::{Agent, read_json, write_json};
 const MAX_PENDING: usize = 20_000;
 const MAX_SPOOL_FILES: usize = 2_000;
 const EVENTS_PER_FILE: usize = 100;
-/// How many events from fences, storage and network rules one computer may save in an
-/// hour. A program can touch any number of new files.
+/// How many events of each [`Source`] one computer may save in an hour. A program can
+/// touch any number of new files.
 const LIMITED_PER_HOUR: usize = 5_000;
+
+/// What has a limit of its own, so that nobody can hide one kind of event behind
+/// many of another.
+#[derive(Clone, Copy)]
+enum Source {
+    /// Fences and storage and network rules.
+    Limits,
+    /// What web rules refused.
+    Browsed,
+    /// Visits as such. Anybody can make up any number of names.
+    Visited,
+}
 
 /// Events with the same file and outcome become one, with a count.
 #[derive(Default)]
@@ -43,8 +55,10 @@ pub struct Pending {
     connected: HashMap<(String, Direction, Outcome, String, IpAddr, u16), NetworkEvent>,
     /// Every one of these counts by itself.
     elevated: Vec<ElevationEvent>,
-    /// The start of the current hour and how many events it has had.
-    hour: Option<(Instant, usize)>,
+    browsed: HashMap<(String, Outcome, String, String, String), WebEvent>,
+    visited: HashMap<String, SiteVisits>,
+    /// The start of the current hour, and how many events of each source it has had.
+    hour: Option<(Instant, [usize; 3])>,
     pub dropped: u64,
 }
 
@@ -59,6 +73,10 @@ struct Spooled {
     connected: Vec<NetworkEvent>,
     #[serde(default)]
     elevated: Vec<ElevationEvent>,
+    #[serde(default)]
+    browsed: Vec<WebEvent>,
+    #[serde(default)]
+    visited: Vec<SiteVisits>,
 }
 
 impl Pending {
@@ -150,6 +168,40 @@ impl Pending {
         }
     }
 
+    pub fn add_browsed(&mut self, event: WebEvent) {
+        let key = (
+            event.rule_id.clone(),
+            event.outcome,
+            event.host.clone(),
+            event.program.clone(),
+            event.sid.clone(),
+        );
+        match self.browsed.entry(key) {
+            Entry::Occupied(mut known) => {
+                let known = known.get_mut();
+                known.count = (known.count + event.count).min(1_000_000);
+                known.first_seen = known.first_seen.min(event.first_seen);
+                known.last_seen = known.last_seen.max(event.last_seen);
+                known.category = event.category;
+            }
+            Entry::Vacant(slot) => drop(slot.insert(event)),
+        }
+    }
+
+    pub fn add_visited(&mut self, visits: SiteVisits) {
+        match self.visited.entry(visits.site.clone()) {
+            Entry::Occupied(mut known) => {
+                let known = known.get_mut();
+                known.count = (known.count + visits.count).min(1_000_000);
+                known.first_seen = known.first_seen.min(visits.first_seen);
+                known.last_seen = known.last_seen.max(visits.last_seen);
+                // Nothing that ever was inside the network is asked about.
+                known.internal |= visits.internal;
+            }
+            Entry::Vacant(slot) => drop(slot.insert(visits)),
+        }
+    }
+
     #[cfg_attr(not(any(windows, test)), expect(dead_code))]
     pub fn see_elevated(&mut self, event: ElevationEvent) {
         self.elevated.push(event);
@@ -158,36 +210,46 @@ impl Pending {
     /// Adds an event from a fence unless this hour has had too many.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub fn see_fenced(&mut self, event: FenceEvent) {
-        self.see_limited(|pending| pending.add_fenced(event));
+        self.see_limited(Source::Limits, |pending| pending.add_fenced(event));
     }
 
     #[cfg_attr(not(windows), expect(dead_code))]
     pub fn see_stored(&mut self, event: StorageEvent) {
-        self.see_limited(|pending| pending.add_stored(event));
+        self.see_limited(Source::Limits, |pending| pending.add_stored(event));
     }
 
     #[cfg_attr(not(windows), expect(dead_code))]
     pub fn see_connected(&mut self, event: NetworkEvent) {
-        self.see_limited(|pending| pending.add_connected(event));
+        self.see_limited(Source::Limits, |pending| pending.add_connected(event));
     }
 
-    #[cfg_attr(not(windows), expect(dead_code))]
-    fn see_limited(&mut self, add: impl FnOnce(&mut Self)) {
-        let hour = self.hour.get_or_insert((Instant::now(), 0));
-        if hour.0.elapsed() > Duration::from_secs(3600) {
-            *hour = (Instant::now(), 0);
+    /// A visit to a website, and what a web rule had to say about it.
+    pub fn see_visit(&mut self, visits: SiteVisits, event: Option<WebEvent>) {
+        self.see_limited(Source::Visited, |pending| pending.add_visited(visits));
+        if let Some(event) = event {
+            self.see_limited(Source::Browsed, |pending| pending.add_browsed(event));
         }
-        if hour.1 >= LIMITED_PER_HOUR {
+    }
+
+    fn see_limited(&mut self, source: Source, add: impl FnOnce(&mut Self)) {
+        let hour = self.hour.get_or_insert((Instant::now(), [0; 3]));
+        if hour.0.elapsed() > Duration::from_secs(3600) {
+            *hour = (Instant::now(), [0; 3]);
+        }
+        if hour.1[source as usize] >= LIMITED_PER_HOUR {
             self.dropped += 1;
             return;
         }
-        let count =
-            |pending: &Self| pending.fenced.len() + pending.stored.len() + pending.connected.len();
+        let count = |pending: &Self| match source {
+            Source::Limits => pending.fenced.len() + pending.stored.len() + pending.connected.len(),
+            Source::Browsed => pending.browsed.len(),
+            Source::Visited => pending.visited.len(),
+        };
         let before = count(self);
         add(self);
         let new = count(self) - before;
         if let Some(hour) = &mut self.hour {
-            hour.1 += new;
+            hour.1[source as usize] += new;
         }
     }
 
@@ -197,6 +259,8 @@ impl Pending {
             && self.stored.is_empty()
             && self.connected.is_empty()
             && self.elevated.is_empty()
+            && self.browsed.is_empty()
+            && self.visited.is_empty()
     }
 
     fn drain(&mut self) -> Spooled {
@@ -206,6 +270,8 @@ impl Pending {
             stored: self.stored.drain().map(|(_, event)| event).collect(),
             connected: self.connected.drain().map(|(_, event)| event).collect(),
             elevated: std::mem::take(&mut self.elevated),
+            browsed: self.browsed.drain().map(|(_, event)| event).collect(),
+            visited: self.visited.drain().map(|(_, visits)| visits).collect(),
         }
     }
 }
@@ -248,11 +314,27 @@ pub fn spool(dir: &Path, pending: &mut Pending) -> Result<()> {
             elevated: chunk.to_vec(),
             ..Spooled::default()
         });
+    let browsed = drained
+        .browsed
+        .chunks(EVENTS_PER_FILE)
+        .map(|chunk| Spooled {
+            browsed: chunk.to_vec(),
+            ..Spooled::default()
+        });
+    let visited = drained
+        .visited
+        .chunks(EVENTS_PER_FILE)
+        .map(|chunk| Spooled {
+            visited: chunk.to_vec(),
+            ..Spooled::default()
+        });
     for part in events
         .chain(fenced)
         .chain(stored)
         .chain(connected)
         .chain(elevated)
+        .chain(browsed)
+        .chain(visited)
     {
         let name = format!(
             "{:020}-{}.json",
@@ -277,6 +359,10 @@ pub struct Batch {
     pub connected: Vec<NetworkEvent>,
     #[serde(default)]
     pub elevated: Vec<ElevationEvent>,
+    #[serde(default)]
+    pub browsed: Vec<WebEvent>,
+    #[serde(default)]
+    pub visited: Vec<SiteVisits>,
     /// The spool files these events came from.
     sources: Vec<String>,
     /// More events are waiting for the next check-in.
@@ -339,6 +425,8 @@ impl Batch {
                 merged.stored.len(),
                 merged.connected.len(),
                 merged.elevated.len(),
+                merged.browsed.len(),
+                merged.visited.len(),
             ];
             let most = most.into_iter().max().unwrap_or_default();
             if most + EVENTS_PER_FILE > MAX_EVENTS || size > MAX_BODY / 2 {
@@ -361,6 +449,12 @@ impl Batch {
                     .into_iter()
                     .for_each(|event| merged.add_connected(event));
                 merged.elevated.extend(part.elevated);
+                part.browsed
+                    .into_iter()
+                    .for_each(|event| merged.add_browsed(event));
+                part.visited
+                    .into_iter()
+                    .for_each(|visits| merged.add_visited(visits));
             }
             batch.sources.push(name);
         }
@@ -370,6 +464,8 @@ impl Batch {
         batch.stored = drained.stored;
         batch.connected = drained.connected;
         batch.elevated = drained.elevated;
+        batch.browsed = drained.browsed;
+        batch.visited = drained.visited;
         Ok(batch)
     }
 
@@ -387,6 +483,69 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_visits_hide_nothing_else() {
+        let now = Utc::now();
+        let visits = |site: String| SiteVisits {
+            site,
+            internal: false,
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+        };
+        let refused = |host: &str| WebEvent {
+            rule_id: "r".into(),
+            outcome: Outcome::Blocked,
+            host: host.into(),
+            category: None,
+            program: "browser.exe".into(),
+            person: "sue".into(),
+            sid: "S-1-5-21-1".into(),
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+        };
+        let connected = |port| NetworkEvent {
+            rule_id: "r".into(),
+            direction: Direction::Out,
+            outcome: Outcome::Blocked,
+            program: "tool.exe".into(),
+            identity: Default::default(),
+            address: [192, 0, 2, 1].into(),
+            port,
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+        };
+        let mut pending = Pending::default();
+        for number in 0..LIMITED_PER_HOUR + 10 {
+            pending.see_visit(visits(format!("made-up{number}.com")), None);
+        }
+        assert_eq!(pending.visited.len(), LIMITED_PER_HOUR);
+        assert_eq!(pending.dropped, 10);
+        pending.see_visit(visits("evil.com".into()), Some(refused("evil.com")));
+        assert_eq!(pending.browsed.len(), 1);
+        for number in 0..LIMITED_PER_HOUR {
+            let host = format!("made-up{number}.com");
+            pending.see_visit(visits(host.clone()), Some(refused(&host)));
+        }
+        assert_eq!(pending.browsed.len(), LIMITED_PER_HOUR);
+        pending.see_limited(Source::Limits, |pending| {
+            pending.add_connected(connected(1))
+        });
+        assert_eq!(pending.connected.len(), 1);
+        // The other way round as well.
+        let mut pending = Pending::default();
+        for port in 0..=LIMITED_PER_HOUR as u16 {
+            pending.see_limited(Source::Limits, |pending| {
+                pending.add_connected(connected(port))
+            });
+        }
+        assert_eq!(pending.connected.len(), LIMITED_PER_HOUR);
+        pending.see_visit(visits("evil.com".into()), Some(refused("evil.com")));
+        assert_eq!((pending.browsed.len(), pending.visited.len()), (1, 1));
+    }
 
     #[test]
     fn every_start_with_administrator_rights_is_kept() {

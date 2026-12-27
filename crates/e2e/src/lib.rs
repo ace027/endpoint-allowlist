@@ -57,6 +57,7 @@ impl Server {
             store,
             poll_seconds: 1,
             secure_cookies: true,
+            sites_per_client: 1000,
         });
 
         let folder = tempfile::tempdir().unwrap();

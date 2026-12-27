@@ -16,22 +16,27 @@ mod state;
 mod sync;
 mod task;
 mod version;
+mod web;
 #[cfg(windows)]
 mod windows;
 
 use std::{
+    net::IpAddr,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use chrono::Utc;
 use clap::{Parser, Subcommand};
+use proto::elevation::{Start, Wanted, choose};
 
 use events::{Pending, spool};
 use judge::Judge;
 use state::Agent;
 use sync::{Enrollment, Report, enroll};
 use task::Task;
+use web::{Sites, Visitor};
 
 /// Keeps this computer to its list of approved programs.
 #[derive(Parser)]
@@ -82,6 +87,26 @@ enum Command {
         program: PathBuf,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<String>,
+    },
+    /// Lab only: put a website through the web rules, without going there.
+    Visit {
+        host: String,
+        /// Where the name leads.
+        #[arg(long)]
+        address: Option<IpAddr>,
+    },
+    /// Lab only: put a program through the rules for administrator rights, without
+    /// starting it.
+    Elevate {
+        program: PathBuf,
+        /// Of whoever would start it.
+        #[arg(long)]
+        sid: String,
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        arguments: String,
+        /// Ask for the rights with this reason if no rule gives them.
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -134,6 +159,13 @@ fn execute(dir: &Path, command: Command) -> Result<ExitCode> {
         Command::Service => windows::service::run()?,
         Command::Task(task) => print!("{}", perform(dir, task.absolute()?)?),
         Command::Exec { program, arguments } => return lab_exec(dir, &program, &arguments),
+        Command::Visit { host, address } => return lab_visit(dir, &host, address),
+        Command::Elevate {
+            program,
+            sid,
+            arguments,
+            reason,
+        } => return lab_elevate(dir, &program, Wanted { arguments, sid }, reason),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -176,4 +208,68 @@ fn lab_exec(dir: &Path, program: &Path, arguments: &[String]) -> Result<ExitCode
         .args(arguments)
         .status()?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+/// The same for websites. It knows no users, so a rule for some people counts as if
+/// it could not tell who asks.
+fn lab_visit(dir: &Path, host: &str, address: Option<IpAddr>) -> Result<ExitCode> {
+    ensure!(
+        Agent::load(dir)?.state.lab,
+        "visit only works on lab computers"
+    );
+    let host = proto::web::host(host).context("that is not the name of a website")?;
+    let visitor = Visitor {
+        program: std::env::current_exe()?.to_string_lossy().into_owned(),
+        person: String::new(),
+        sid: String::new(),
+    };
+    let judge = Judge::load(dir)?;
+    let Some(outcome) = judge.visit(&Sites::load(dir)?, &host, address, visitor, |_| None) else {
+        println!("there are no web rules");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let mut pending = Pending::default();
+    pending.see_visit(outcome.visits, outcome.event);
+    spool(dir, &mut pending)?;
+    if !outcome.open {
+        eprintln!("blocked by policy: {host}");
+        return Ok(ExitCode::from(BLOCKED));
+    }
+    println!("open");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The same for administrator rights. It takes the SID on trust, which the service for
+/// Windows must never do.
+fn lab_elevate(
+    dir: &Path,
+    program: &Path,
+    wanted: Wanted,
+    reason: Option<String>,
+) -> Result<ExitCode> {
+    let agent = Agent::load(dir)?;
+    ensure!(agent.state.lab, "elevate only works on lab computers");
+    let program = std::path::absolute(program)?;
+    let judge = Judge::load(dir)?;
+    let start = Start {
+        file: &os::inspect(&program)?,
+        arguments: &wanted.arguments,
+        computer: &agent.state.device_id,
+        now: Utc::now(),
+    };
+    let rules = judge
+        .policy
+        .as_ref()
+        .map_or(&[][..], |policy| &policy.elevation);
+    if let Some(rule) = choose(rules, &start, |who| Some(who == wanted.sid)) {
+        println!("allowed by {}", rule.name);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(reason) = reason {
+        let user = os::user_name();
+        let id = sync::request_access(dir, &program, &reason, &user, Some(wanted))?;
+        println!("request {id} will be sent at the next check-in");
+    }
+    eprintln!("no rule gives this program administrator rights");
+    Ok(ExitCode::from(BLOCKED))
 }

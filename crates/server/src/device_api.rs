@@ -10,7 +10,9 @@ use axum::{
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::Utc;
-use proto::{elevation::MAX_ARGUMENTS, fence::Identity, policy::Mode, sign::PublicKey, wire::*};
+use proto::{
+    elevation::MAX_ARGUMENTS, fence::Identity, policy::Mode, sign::PublicKey, web, wire::*,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, types::Json as Db};
@@ -18,6 +20,7 @@ use sqlx::{PgConnection, types::Json as Db};
 use crate::{
     App, audit,
     error::{Error, Result, bad, unauthorized},
+    sites,
     store::{hash_secret, new_id},
 };
 
@@ -109,6 +112,9 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         || request.stored.len() > MAX_EVENTS
         || request.connected.len() > MAX_EVENTS
         || request.elevated.len() > MAX_EVENTS
+        || request.browsed.len() > MAX_EVENTS
+        || request.visited.len() > MAX_EVENTS
+        || request.sites.len() > MAX_SITES
         || request.requests.len() > MAX_REQUESTS
         || request.open_requests.len() > MAX_OPEN_REQUESTS
     {
@@ -182,6 +188,30 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         event.reason = clean(&event.reason, 500);
         event.at = event.at.min(now);
     }
+    for (index, event) in request.browsed.iter_mut().enumerate() {
+        if web::host(&event.host).as_ref() != Some(&event.host) {
+            return Err(bad(format!("web event {index}: bad host")));
+        }
+        if !(1..=1_000_000).contains(&event.count) {
+            return Err(bad(format!("web event {index}: count out of range")));
+        }
+        event.program = clean(&event.program, 1024);
+        event.person = clean(&event.person, 255);
+        event.sid = clean(&event.sid, 200);
+        event.last_seen = event.last_seen.min(now);
+        event.first_seen = event.first_seen.min(event.last_seen);
+    }
+    for (index, visits) in request.visited.iter_mut().enumerate() {
+        if web::host(&visits.site).as_ref() != Some(&visits.site) {
+            return Err(bad(format!("visit {index}: bad site")));
+        }
+        if !(1..=1_000_000).contains(&visits.count) {
+            return Err(bad(format!("visit {index}: count out of range")));
+        }
+        visits.internal |= web::is_internal(&visits.site);
+        visits.last_seen = visits.last_seen.min(now);
+        visits.first_seen = visits.first_seen.min(visits.last_seen);
+    }
     for (index, event) in request.stored.iter_mut().enumerate() {
         if let Some(file) = &event.identity.file {
             file.validate()
@@ -206,6 +236,11 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         item.file
             .validate()
             .map_err(|error| bad(format!("request {index}: {error}")))?;
+        if let Some(wanted) = &item.elevate {
+            wanted
+                .validate(&item.file, &item.path)
+                .map_err(|error| bad(format!("request {index}: {error}")))?;
+        }
         item.file.name = clean(&item.file.name, 255);
         if !(8..=64).contains(&item.id.len()) {
             return Err(bad(format!("request {index}: bad ID")));
@@ -302,13 +337,17 @@ pub async fn checkin(
         && request.fenced.is_empty()
         && request.stored.is_empty()
         && request.connected.is_empty()
-        && request.elevated.is_empty();
+        && request.elevated.is_empty()
+        && request.browsed.is_empty()
+        && request.visited.is_empty();
     if !empty && request.batch_seq > last_batch {
         save_events(&mut tx, device, &client, &group, &request.events).await?;
         save_fenced(&mut tx, device, &group, &request.fenced).await?;
         save_stored(&mut tx, device, &group, &request.stored).await?;
         save_connected(&mut tx, device, &group, &request.connected).await?;
         save_elevated(&mut tx, device, &group, &request.elevated).await?;
+        sites::save_browsed(&mut tx, device, &group, &request.browsed).await?;
+        sites::save_visited(&mut tx, device, &group, &request.visited).await?;
         sqlx::query("UPDATE devices SET batch_seq=$2 WHERE id=$1")
             .bind(device)
             .bind(request.batch_seq)
@@ -317,8 +356,9 @@ pub async fn checkin(
     }
     for item in &request.requests {
         sqlx::query(
-            "INSERT INTO access_requests (device_id, id, group_id, file, path, username, reason)
-             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+            "INSERT INTO access_requests
+               (device_id, id, group_id, file, path, username, reason, elevate)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING",
         )
         .bind(device)
         .bind(&item.id)
@@ -327,6 +367,7 @@ pub async fn checkin(
         .bind(&item.path)
         .bind(&item.user)
         .bind(&item.reason)
+        .bind(item.elevate.as_ref().map(Db))
         .execute(&mut *tx)
         .await?;
     }
@@ -347,6 +388,14 @@ pub async fn checkin(
     }
     tx.commit().await?;
 
+    let sorted = sites::categories(
+        &app.store.db,
+        device,
+        &client,
+        &request.sites,
+        app.sites_per_client,
+    )
+    .await?;
     let policy = if request.applied_version == version {
         None
     } else {
@@ -355,6 +404,7 @@ pub async fn checkin(
     Ok(Json(CheckinResponse {
         policy,
         requests: decided,
+        sites: sorted,
         poll_seconds: app.poll_seconds,
     }))
 }

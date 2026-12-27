@@ -204,6 +204,7 @@ mod tests {
             storage: vec![],
             network: vec![],
             elevation: vec![],
+            web: vec![],
         })
         .unwrap()
     }

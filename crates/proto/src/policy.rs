@@ -9,6 +9,7 @@ use crate::{
     fence::{Fence, MAX_ADDRESSES, MAX_FENCES, plain_name},
     network::{self, NetworkRule},
     storage::{MAX_RULES, StorageRule},
+    web::{self, WebRule},
 };
 
 /// Ordered from mildest to strictest.
@@ -117,6 +118,9 @@ pub struct Bundle {
     /// Programs that people may start with administrator rights.
     #[serde(default)]
     pub elevation: Vec<ElevationRule>,
+    /// Which websites people may visit.
+    #[serde(default, deserialize_with = "web::from_newer")]
+    pub web: Vec<WebRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +228,15 @@ impl Bundle {
             "a group can have {} elevation rules",
             elevation::MAX_RULES
         );
+        for rule in &bundle.web {
+            rule.validate()
+                .with_context(|| format!("web rule {}", rule.name))?;
+        }
+        ensure!(
+            bundle.web.len() <= web::MAX_RULES,
+            "a group can have {} web rules",
+            web::MAX_RULES
+        );
         for rule in &bundle.storage {
             rule.validate()
                 .with_context(|| format!("storage rule {}", rule.name))?;
@@ -309,6 +322,7 @@ mod tests {
             storage: vec![],
             network: vec![],
             elevation: vec![],
+            web: vec![],
         }
     }
 

@@ -207,9 +207,91 @@ A rule against everything also stops Windows from setting its clock (port 123) a
 from getting updates. A wrong clock can break secure connections, so leave out
 `*:123`.
 
+## Administrator rights for single programs
+
+**No computer starts anything this way yet.** The rules, the requests, the server and
+the admin screen are there. The Windows part that starts the program is still to be
+built.
+
+An elevation rule lets people start one program with administrator rights, without
+having those rights themselves. A program is named by its SHA-256, or by its publisher
+and recorded name together. Rules exist only in lab groups. Only admins make them;
+approvers can remove them.
+
+**People can ask** for a program that no rule covers. An admin sees the program, its
+arguments, the account and the reason, and says yes for 24 hours or until somebody
+removes the rule. Approvers can only say no. A yes covers:
+
+- this exact file with these exact arguments,
+- the account that asked, on the computer that it asked from,
+- other programs that it starts only if the admin ticks that box.
+
+Nobody can ask for a program whose work is to run other files, such as `msiexec`,
+PowerShell, `cmd`, `rundll32` or Python (the list is in
+`crates/proto/src/elevation.rs`). The file it is told to run could change after the
+yes. Other programs can also open files that their arguments name, so the admin gets a
+warning. A request is refused as well if its path or arguments hold characters that
+hide or reorder text, or if the account is a built-in group such as Domain Users.
+Groups that somebody made themselves cannot be told from accounts here.
+
+The program must still be allowed to run. The computer reports who asks, so a computer
+that somebody has taken over could name the wrong person. The rights then still count
+on that computer only.
+
+**Before this leaves lab groups:** each yes takes one of the group's 200 rules, and
+every computer in the group gets all of them, so each can read who has rights where.
+Rules for one computer should then go to that computer only.
+
+## Which websites people may visit
+
+**Nothing on a computer enforces this yet.** The rules, the server and the admin
+screen are there, and the agent can judge a site. The part that catches the visits
+of browsers on Windows is still to be built.
+
+A web rule blocks or allows sites by name, by category, or both:
+
+- The most exact rule decides: `shop.example.com` before `example.com`, any name
+  before a category, and `*` last. Between equals, blocking wins. So an admin's own
+  rule for a site always wins over its category.
+- A site without a category stays open, unless a rule blocks "unsorted sites".
+  Computers and names inside the network never count as unsorted.
+- If a rule names a category that an older agent does not know, that agent goes by the
+  rest of the rule, treats such sites as unsorted and reports the problem. Everything
+  else in the policy still applies.
+- A new rule only watches. Blocking works only in lab groups, like all blocking.
+
+**Sorting sites into categories** is done by a Claude model, and only if the server
+is started with `--sort-sites-with MODEL` and a key in `ANTHROPIC_API_KEY`. That
+costs money. It has only been tested with a stand-in, so how good the categories are
+is not known.
+
+Three limits keep the cost down. `--sort-per-day` is the most sites that go out in a
+day (5,000 unless set, so about 150,000 a month). `--sort-per-client` is the most that
+one client may bring in on a day (1,000 unless set), and one computer may bring in 250.
+Sites beyond that wait for another day and stay unsorted until then. Large
+installations need higher limits.
+
+- Only the registered name goes out, such as `example.com`: no full address, no page
+  contents, nothing about the person, computer or client. Addresses and names that
+  only work inside a network are never sent.
+- Answers count only if they are on the fixed list in `crates/proto/src/web.rs`.
+- A name alone says little about small sites, and nothing about whether a site is
+  dangerous.
+
+**What is kept:** for a group with a web rule, which sites each computer visited and
+how often, without who did. For what a rule blocked or would have blocked, also the
+person and the program. Both go after 30 days. A group without web rules reports no
+visits.
+
+The sorted list is shared by all clients. Each client waits 15 minutes for the
+category of a site that is new to it, whether the list has it or not. So nobody can
+tell from it what another client visits, unless sorting is off or takes longer than
+that.
+
 ## Try it without a driver
 
-This works on Linux with PostgreSQL installed. `exec` stands in for the driver.
+This works on Linux with PostgreSQL installed. `exec`, `visit` and `elevate`
+stand in for the driver.
 
 ```sh
 export DATABASE_URL=$(scripts/test-db.sh start)
@@ -226,6 +308,8 @@ group, and create an enrollment token. Then, in another terminal:
 allowlist-agent --dir /tmp/agent enroll --server http://127.0.0.1:8080 --lab --token TOKEN
 allowlist-agent --dir /tmp/agent sync
 allowlist-agent --dir /tmp/agent exec /usr/bin/true
+allowlist-agent --dir /tmp/agent visit example.com   # needs a web rule
+allowlist-agent --dir /tmp/agent elevate /usr/bin/true --sid S-1-5-21-1 --reason "a test"
 ```
 
 ## Install on a Windows test computer

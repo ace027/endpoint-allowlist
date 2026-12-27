@@ -16,6 +16,7 @@ use proto::{
     policy::{File, Mode, Rule, Signer},
     sign::Purpose,
     storage::{Kind, StorageRule, Use},
+    web::{self, Category, WebRule},
     wire::Drive,
 };
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,7 @@ use crate::{
     device_api::clean,
     error::{Error, Result, bad, forbidden, missing, unauthorized},
     rule_sets,
+    sites::WAIT,
     store::{Access, Role, Scope, hash_secret, new_secret},
 };
 
@@ -49,6 +51,7 @@ enum Thing {
     StorageRule,
     NetworkRule,
     ElevationRule,
+    WebRule,
     Computer,
 }
 
@@ -83,6 +86,7 @@ impl Actor {
             Thing::StorageRule => ("storage_rules", "storage rule"),
             Thing::NetworkRule => ("network_rules", "network rule"),
             Thing::ElevationRule => ("elevation_rules", "elevation rule"),
+            Thing::WebRule => ("web_rules", "web rule"),
             Thing::Computer => ("devices", "computer"),
         };
         let sql = match thing {
@@ -197,6 +201,11 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/elevation/{id}/events", get(list_elevation_events))
         .route("/elevation/{id}/revoke", post(revoke_elevation_rule))
+        .route("/web/categories", get(list_categories))
+        .route("/groups/{id}/web", get(list_web_rules).post(save_web_rule))
+        .route("/groups/{id}/sites", get(list_sites))
+        .route("/web/{id}/events", get(list_web_events))
+        .route("/web/{id}/revoke", post(revoke_web_rule))
         .route("/groups/{id}/versions", get(list_versions))
         .route("/groups/{id}/unapproved", get(list_unapproved))
         .route("/groups/{id}/mode", post(set_mode))
@@ -352,6 +361,7 @@ async fn list_groups(
            (SELECT count(*) FROM storage_rules s WHERE s.group_id = g.id AND s.revoked_at IS NULL) AS storage_rules,
            (SELECT count(*) FROM network_rules n WHERE n.group_id = g.id AND n.revoked_at IS NULL) AS network_rules,
            (SELECT count(*) FROM elevation_rules e WHERE e.group_id = g.id AND e.revoked_at IS NULL) AS elevation_rules,
+           (SELECT count(*) FROM web_rules w WHERE w.group_id = g.id AND w.revoked_at IS NULL) AS web_rules,
            count(d.id) AS devices,
            count(d.id) FILTER (WHERE d.applied_version = g.current_version) AS up_to_date,
            count(d.id) FILTER (WHERE d.last_seen IS NULL OR d.last_seen < now() - interval '1 day') AS silent
@@ -625,6 +635,94 @@ async fn list_elevation_events(
          WHERE e.rule_id = $1 ORDER BY e.last_seen DESC, e.id LIMIT 1000",
         id
     )
+}
+
+async fn list_categories(_: Actor) -> Json<Value> {
+    let all = Category::ALL.iter();
+    let all = all.map(|one| json!({"id": one, "about": one.about()}));
+    Json(all.collect())
+}
+
+async fn list_web_rules(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
+    list!(
+        app,
+        "SELECT id, body, created_by, created_at FROM web_rules
+         WHERE group_id = $1 AND revoked_at IS NULL ORDER BY body->>'name', id",
+        group
+    )
+}
+
+/// The sites that this group's computers visited. A category that this client has
+/// to wait for looks the same as one that nobody knows.
+async fn list_sites(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
+    list!(
+        app,
+        "SELECT v.site, bool_or(v.internal) AS internal, min(s.category) AS category,
+           count(*) AS devices, sum(v.count)::bigint AS count, max(v.last_seen) AS last_seen
+         FROM web_visits v JOIN groups g ON g.id = v.group_id
+         LEFT JOIN client_sites c ON c.client_id = g.client_id AND c.site = v.site
+           AND c.added_at < now() - $2::text::interval
+         LEFT JOIN sites s ON s.name = c.site
+         WHERE v.group_id = $1 GROUP BY v.site
+         ORDER BY devices DESC, count DESC, v.site LIMIT 2000",
+        group,
+        WAIT
+    )
+}
+
+#[derive(FromRow, Serialize)]
+struct RefusedSite {
+    host: String,
+    category: Option<String>,
+    person: String,
+    program: String,
+    blocked: bool,
+    devices: i64,
+    count: i64,
+    last_seen: DateTime<Utc>,
+}
+
+/// What a web rule refused, or would have refused, and still would.
+async fn list_web_events(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<RefusedSite>>> {
+    actor.on(&app, Thing::WebRule, &id, Role::Viewer).await?;
+    let row: Option<(Db<WebRule>,)> = sqlx::query_as("SELECT body FROM web_rules WHERE id=$1")
+        .bind(&id)
+        .fetch_optional(&app.store.db)
+        .await?;
+    let (rule,) = row.ok_or_else(|| missing("no such web rule"))?;
+    let mut refused: Vec<RefusedSite> = sqlx::query_as(
+        "SELECT host, max(category) AS category, max(person) AS person, program,
+           bool_or(outcome = 'blocked') AS blocked, count(DISTINCT device_id) AS devices,
+           sum(count)::bigint AS count, max(last_seen) AS last_seen
+         FROM web_events WHERE rule_id = $1 GROUP BY host, sid, program
+         ORDER BY devices DESC, count DESC, host, person LIMIT 2000",
+    )
+    .bind(&id)
+    .fetch_all(&app.store.db)
+    .await?;
+    // Nothing inside the network has a category or is refused for the lack of one.
+    refused.retain(|row| {
+        rule.is_about(&web::Visit {
+            host: &row.host,
+            category: row.category.as_deref().and_then(|text| text.parse().ok()),
+            internal: web::is_internal(&row.host),
+        })
+    });
+    Ok(Json(refused))
 }
 
 async fn list_versions(
@@ -1080,6 +1178,27 @@ async fn save_elevation_rule(
     Ok(Json(json!({"id": id})))
 }
 
+#[derive(Deserialize)]
+struct NewWebRule {
+    rule: WebRule,
+    /// The rule that this one takes the place of.
+    replaces: Option<String>,
+}
+
+async fn save_web_rule(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+    Json(input): Json<NewWebRule>,
+) -> Result<Json<Value>> {
+    let actor = actor.on(&app, Thing::Group, &group, Role::Approver).await?;
+    let id = app
+        .store
+        .save_limit(actor, &group, input.rule, input.replaces.as_deref())
+        .await?;
+    Ok(Json(json!({"id": id})))
+}
+
 async fn revoke_fence(
     State(app): Shared,
     actor: Actor,
@@ -1123,6 +1242,16 @@ async fn revoke_elevation_rule(
         .on(&app, Thing::ElevationRule, &id, Role::Approver)
         .await?;
     app.store.revoke_limit::<ElevationRule>(actor, &id).await?;
+    Ok(done())
+}
+
+async fn revoke_web_rule(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let actor = actor.on(&app, Thing::WebRule, &id, Role::Approver).await?;
+    app.store.revoke_limit::<WebRule>(actor, &id).await?;
     Ok(done())
 }
 
@@ -1180,6 +1309,9 @@ async fn code(
 struct Decision {
     /// Leave out to deny.
     approve: Option<Scope>,
+    /// Whether a program that gets administrator rights may start others with them.
+    #[serde(default)]
+    children: bool,
     #[serde(default)]
     note: String,
 }
@@ -1190,11 +1322,15 @@ async fn decide(
     Path((device, id)): Path<(String, String)>,
     Json(input): Json<Decision>,
 ) -> Result<Json<Value>> {
-    let actor = actor
-        .on(&app, Thing::Computer, &device, Role::Approver)
-        .await?;
+    // Only admins hand out administrator rights. Approvers can still say no.
+    let role = match input.approve {
+        Some(scope) if scope.gives_rights() => Role::Admin,
+        _ => Role::Approver,
+    };
+    let actor = actor.on(&app, Thing::Computer, &device, role).await?;
+    let note = clean(&input.note, 500);
     app.store
-        .decide(actor, &device, &id, input.approve, &clean(&input.note, 500))
+        .decide(actor, &device, &id, input.approve, input.children, &note)
         .await?;
     Ok(done())
 }

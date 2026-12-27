@@ -7,6 +7,8 @@ pub mod audit;
 mod device_api;
 mod error;
 pub mod rule_sets;
+mod sites;
+pub mod sorter;
 pub mod store;
 
 use std::{sync::Arc, time::Duration};
@@ -34,6 +36,8 @@ pub struct App {
     pub poll_seconds: u64,
     /// Off only for plain HTTP on the same computer.
     pub secure_cookies: bool,
+    /// The most sites one client may bring in for sorting in a day.
+    pub sites_per_client: i64,
 }
 
 const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \

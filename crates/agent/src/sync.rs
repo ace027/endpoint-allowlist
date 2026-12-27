@@ -9,7 +9,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use chrono::Utc;
 use proto::{
+    elevation::Wanted,
     random_hex,
     sign::{PrivateKey, PublicKey},
     wire::*,
@@ -21,6 +23,7 @@ use crate::{
     events::Batch,
     os,
     state::{Agent, State, VERSION, lock, read_json, write_json},
+    web::Sites,
 };
 
 const MAX_ANSWER: u64 = 64 << 20;
@@ -165,19 +168,32 @@ pub fn enroll(dir: &Path, options: Enrollment) -> Result<()> {
     )
 }
 
-/// Queues an access request for the next check-in and returns its ID.
-pub fn request_access(dir: &Path, path: &Path, reason: &str, user: &str) -> Result<String> {
+/// Queues an access request for the next check-in and returns its ID. With `elevate`
+/// it is about administrator rights.
+pub fn request_access(
+    dir: &Path,
+    path: &Path,
+    reason: &str,
+    user: &str,
+    elevate: Option<Wanted>,
+) -> Result<String> {
     ensure!(
         !reason.trim().is_empty(),
         "give a reason, so the approver can decide"
     );
     Agent::load(dir)?;
+    let file = os::inspect(path)?;
+    let path = path.to_string_lossy().into_owned();
+    if let Some(wanted) = &elevate {
+        wanted.validate(&file, &path)?;
+    }
     let request = AccessRequest {
         id: random_hex(12),
-        file: os::inspect(path)?,
-        path: path.to_string_lossy().into_owned(),
+        file,
+        path,
         user: user.into(),
         reason: reason.into(),
+        elevate,
     };
     let folder = dir.join("requests");
     fs::create_dir_all(&folder)?;
@@ -233,7 +249,24 @@ impl Agent {
             // The server sends a fresh copy, because the version below is zero.
             error = format!("{problem:#} {error}").trim().into();
         }
+        let web = policy.as_ref().map_or(&[][..], |policy| &policy.web);
+        if let Some(rule) = web.iter().find(|rule| !rule.unknown.is_empty()) {
+            let problem = format!(
+                "this version does not know the category {} in the web rule {}; update the agent",
+                rule.unknown[0], rule.name
+            );
+            error = format!("{problem} {error}").trim().into();
+        }
         let batch = Batch::next(self)?;
+        let mut sites = Sites::load(&self.dir).unwrap_or_default();
+        let had_sites = !sites.is_empty();
+        sites.note(&batch.visited, Utc::now());
+        let watches = policy.as_ref().is_ok_and(|policy| !policy.web.is_empty());
+        let asked = if watches {
+            sites.due(Utc::now())
+        } else {
+            vec![]
+        };
         let folder = self.dir.join("requests");
         let requests = waiting_requests(&folder)?;
         let request = CheckinRequest {
@@ -249,6 +282,9 @@ impl Agent {
             stored: batch.stored.clone(),
             connected: batch.connected.clone(),
             elevated: batch.elevated.clone(),
+            browsed: batch.browsed.clone(),
+            visited: batch.visited.clone(),
+            sites: asked.clone(),
             open_requests: self
                 .state
                 .requests
@@ -290,6 +326,10 @@ impl Agent {
             self.state.proven_network.clone_from(&report.network);
         }
         batch.confirm(self)?;
+        if had_sites || !sites.is_empty() {
+            sites.learn(&asked, &answer.sites, Utc::now());
+            sites.save(&self.dir)?;
+        }
         for sent in &request.requests {
             self.state
                 .requests
