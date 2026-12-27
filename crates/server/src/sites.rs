@@ -16,9 +16,10 @@ use crate::error::Result;
 /// How long a client waits for the category of a site that is new to it. Sorting a
 /// site takes less than that, unless the sorting is off or far behind.
 pub const WAIT: &str = "15 minutes";
-/// How many sites that are new to its client one computer may bring in a day, so
-/// that a single one cannot use up what sorting may cost.
-const NEW_PER_COMPUTER: i64 = 1_000;
+/// How many sites that are new to its client one computer may bring in a day. The
+/// client has a limit too, so that no client uses up what sorting may cost in a day,
+/// and no computer what its client may bring.
+const NEW_PER_COMPUTER: i64 = 250;
 
 /// Reports about a web rule that this group does not have are dropped.
 pub async fn save_browsed(
@@ -123,6 +124,7 @@ pub async fn categories(
     device: &str,
     client: &str,
     asked: &[String],
+    per_client: i64,
 ) -> Result<Vec<SortedSite>> {
     // Nothing but names that somebody registered gets on the list, whatever the
     // computer says. In order, so that two check-ins never wait for each other.
@@ -147,21 +149,43 @@ pub async fn categories(
     .bind(&asked)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "INSERT INTO client_sites (client_id, site, device_id)
-         SELECT $1, t.site, $3 FROM unnest($2::text[]) AS t(site)
-         WHERE NOT EXISTS (SELECT 1 FROM client_sites c WHERE c.client_id = $1 AND c.site = t.site)
-         ORDER BY t.site
-         LIMIT greatest(0, $4 - (SELECT count(*) FROM client_sites
-           WHERE device_id = $3 AND added_at > now() - interval '1 day'))
-         ON CONFLICT DO NOTHING",
+    let new: Vec<(String,)> = sqlx::query_as(
+        "SELECT t.site FROM unnest($2::text[]) AS t(site)
+         WHERE NOT EXISTS (SELECT 1 FROM client_sites c WHERE c.client_id = $1 AND c.site = t.site)",
     )
     .bind(client)
     .bind(&asked)
-    .bind(device)
-    .bind(NEW_PER_COMPUTER)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    if !new.is_empty() {
+        // One computer of a client at a time, or together they would go over its limit.
+        sqlx::query("SELECT 1 FROM clients WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(client)
+            .execute(&mut *tx)
+            .await?;
+        // Sites that are sorted already count as well. Otherwise the limit would show
+        // which ones other clients visit.
+        sqlx::query(
+            "INSERT INTO client_sites (client_id, site, device_id)
+             SELECT $1, t.site, $3 FROM unnest($2::text[]) AS t(site)
+             WHERE NOT EXISTS
+               (SELECT 1 FROM client_sites c WHERE c.client_id = $1 AND c.site = t.site)
+             ORDER BY t.site
+             LIMIT greatest(0, least(
+               $4 - (SELECT count(*) FROM client_sites
+                 WHERE device_id = $3 AND added_at > now() - interval '1 day'),
+               $5 - (SELECT count(*) FROM client_sites
+                 WHERE client_id = $1 AND added_at > now() - interval '1 day')))
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(client)
+        .bind(new.into_iter().map(|(site,)| site).collect::<Vec<_>>())
+        .bind(device)
+        .bind(NEW_PER_COMPUTER)
+        .bind(per_client)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "INSERT INTO sites (name) SELECT c.site FROM client_sites c
          WHERE c.client_id = $1 AND c.site = ANY($2)
@@ -184,13 +208,12 @@ pub async fn categories(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    known
-        .into_iter()
-        .map(|(site, category)| {
-            let category = category.parse()?;
-            Ok(SortedSite { site, category })
-        })
-        .collect()
+    // A newer server may have sorted some into categories that this one does not know.
+    let known = known.into_iter().filter_map(|(site, category)| {
+        let category = category.parse().ok()?;
+        Some(SortedSite { site, category })
+    });
+    Ok(known.collect())
 }
 
 /// Visits are kept as long as other events. The shared list drops what nobody has

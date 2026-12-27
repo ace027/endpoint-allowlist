@@ -348,7 +348,7 @@ async fn answers_are_not_trusted() {
 async fn costs_have_a_limit() {
     let server = Server::start().await;
     let admin = server.sign_in("ann", "admin").await;
-    let (_, computer) = computer(&server, &admin, "North").await;
+    let (group, computer) = computer(&server, &admin, "North").await;
     let ai = StandIn::start(|_| json!("news")).await;
     let many = |from: usize| -> CheckinRequest {
         let names = (from..from + 500).map(|number| format!("site{number}.com"));
@@ -367,14 +367,35 @@ async fn costs_have_a_limit() {
     for round in 0..3 {
         sorted(&computer, round + 1, &many(round as usize * 500)).await;
     }
-    assert_eq!(waiting().await, 1000, "one computer cannot bring more");
+    assert_eq!(waiting().await, 250, "one computer cannot bring more");
+    let token = admin.token(&group, 5).await;
+    let mut others = vec![];
+    for _ in 0..5 {
+        others.push(server.raw_computer(&token, true).await);
+    }
+    let requests: Vec<_> = (1..6).map(|from| many(from * 1000)).collect();
+    let ask_all = |at: usize| sorted(&others[at], 1, &requests[at]);
+    tokio::join!(ask_all(0), ask_all(1), ask_all(2), ask_all(3), ask_all(4));
+    assert_eq!(waiting().await, 1000, "nor can all of a client's together");
+    // Whether another client has a site on the list makes no difference to the limit.
+    let (_, south) = self::computer(&server, &admin, "South").await;
+    sorted(&south, 1, &ask(&["south.com"])).await;
+    an_hour_later(&server).await;
+    sqlx::query("UPDATE sites SET category = 'news' WHERE name = 'south.com'")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(sorted(&others[0], 2, &ask(&["south.com"])).await, json!([]));
+    an_hour_later(&server).await;
+    assert_eq!(sorted(&others[0], 3, &ask(&["south.com"])).await, json!([]));
+    assert_eq!(waiting().await, 1001);
     let sorter = ai.sorter(&server, 120);
     let mut sizes = vec![];
     for _ in 0..5 {
         sizes.push(sorter.sort_some().await.unwrap());
     }
     assert_eq!(sizes, [50, 50, 20, 0, 0], "no more on this day");
-    assert_eq!(waiting().await, 880);
+    assert_eq!(waiting().await, 881);
 }
 
 #[tokio::test]
@@ -463,4 +484,58 @@ async fn from_first_visit_to_a_blocked_category() {
     let events = admin.get(&format!("web/{games}/events")).await;
     assert_eq!(events[0]["host"], "www.chess.com");
     assert_eq!(events[0]["blocked"], true);
+}
+
+/// Computers are updated later than the server, and must keep getting policies.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_agent_and_a_new_category() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Lab", true).await;
+    let agent = server.computer(&admin.token(&group, 1).await, true).await;
+    admin.mode(&group, "enforce").await;
+    let rule =
+        json!({"name": "Play", "action": "deny", "categories": ["games"], "sites": ["a.com"]});
+    let path = format!("groups/{group}/web");
+    admin.post(&path, json!({ "rule": rule })).await;
+
+    // The policy as a newer server would have signed it.
+    let latest = "FROM policies WHERE group_id = $1 ORDER BY version DESC LIMIT 1";
+    let (version, envelope): (i64, sqlx::types::Json<proto::sign::Envelope>) =
+        sqlx::query_as(&format!("SELECT version, envelope {latest}"))
+            .bind(&group)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    let mut policy: Value = serde_json::from_slice(&envelope.0.payload).unwrap();
+    policy["web"][0]["categories"] = json!(["quantum"]);
+    let key = &server.app.store.key;
+    let newer = key.sign_policy(policy.to_string().into()).unwrap();
+    sqlx::query("UPDATE policies SET envelope = $3 WHERE group_id = $1 AND version = $2")
+        .bind(&group)
+        .bind(version)
+        .bind(sqlx::types::Json(newer))
+        .execute(&server.db)
+        .await
+        .unwrap();
+    agent.ok(&["sync"]).await;
+    let visit = agent.run(&["visit", "www.a.com"]).await;
+    assert_eq!(visit.status.code(), Some(126), "the rest of it works");
+    let visit = agent.run(&["visit", "b.com"]).await;
+    assert_eq!(visit.status.code(), Some(0));
+
+    // An admin gets to see it.
+    agent.ok(&["sync"]).await;
+    let (version_there, error): (i64, String) =
+        sqlx::query_as("SELECT applied_version, last_error FROM devices WHERE group_id = $1")
+            .bind(&group)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(version_there, version);
+    assert!(
+        error.contains("quantum") && error.contains("Play"),
+        "{error}"
+    );
 }

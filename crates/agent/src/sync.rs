@@ -235,6 +235,14 @@ impl Agent {
             // The server sends a fresh copy, because the version below is zero.
             error = format!("{problem:#} {error}").trim().into();
         }
+        let web = policy.as_ref().map_or(&[][..], |policy| &policy.web);
+        if let Some(rule) = web.iter().find(|rule| !rule.unknown.is_empty()) {
+            let problem = format!(
+                "this version does not know the category {} in the web rule {}; update the agent",
+                rule.unknown[0], rule.name
+            );
+            error = format!("{problem} {error}").trim().into();
+        }
         let batch = Batch::next(self)?;
         let mut sites = Sites::load(&self.dir).unwrap_or_default();
         let had_sites = !sites.is_empty();

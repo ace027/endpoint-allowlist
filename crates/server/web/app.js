@@ -619,9 +619,9 @@ async function editWeb(base, old, sites = []) {
   let categories;
   try { categories = await api("web/categories"); } catch (error) { return notify(error.message, "bad"); }
   const answer = await ask(old ? "Change the web rule" : "New web rule",
-    "A rule for a site always wins over a rule for a category. Sites are sorted into categories by AI from their name alone, so some will be wrong. Let a rule only watch at first, and see what it would block.",
+    "A rule for a site always wins over a rule for a category. Between equals, blocking wins. Sites are sorted into categories by AI from their name alone, so some will be wrong. Let a rule only watch at first, and see what it would block.",
     [["name", "Name", { maxLength: 100, value: body.name }],
-      ["action", "It", { value: body.action, options: [["deny", "Blocks these sites"], ["allow", "Allows these sites, whatever other rules say"]] }],
+      ["action", "It", { value: body.action, options: [["deny", "Blocks these sites"], ["allow", "Allows these sites, even if a less exact rule blocks them"]] }],
       ["sites", "Sites, such as example.com, one per line. Everything under a site counts too. A star stands for every site", { rows: 3, required: false, value: body.sites.join("\n") }],
       ["category", "Categories", { boxes: [...categories.map((c) => [c.id, categoryName(c.id), body.categories.includes(c.id), c.about]),
         ["unsorted", "Unsorted sites", body.unsorted, "Sites that nobody has sorted yet, or that nothing could be told about"]] }],

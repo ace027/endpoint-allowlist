@@ -300,6 +300,7 @@ CREATE TABLE IF NOT EXISTS client_sites (
 );
 CREATE INDEX IF NOT EXISTS client_sites_site ON client_sites (site);
 CREATE INDEX IF NOT EXISTS client_sites_device ON client_sites (device_id, added_at);
+CREATE INDEX IF NOT EXISTS client_sites_new ON client_sites (client_id, added_at);
 CREATE INDEX IF NOT EXISTS client_sites_age ON client_sites (last_seen);
 
 -- How many sites were sent out for sorting on each day, to keep to a limit.

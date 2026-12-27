@@ -36,6 +36,8 @@ pub struct App {
     pub poll_seconds: u64,
     /// Off only for plain HTTP on the same computer.
     pub secure_cookies: bool,
+    /// The most sites one client may bring in for sorting in a day.
+    pub sites_per_client: i64,
 }
 
 const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \

@@ -66,6 +66,9 @@ enum Command {
         /// Most sites to send out for sorting in a day.
         #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(i64).range(1..))]
         sort_per_day: i64,
+        /// Most sites that one client may bring in for sorting in a day.
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(i64).range(1..))]
+        sort_per_client: i64,
     },
 }
 
@@ -110,6 +113,7 @@ async fn main() -> Result<()> {
             connections,
             sort_sites_with,
             sort_per_day,
+            sort_per_client,
         } => {
             let tls = tls_cert.zip(tls_key);
             if tls.is_none() && !listen.ip().is_loopback() {
@@ -121,6 +125,7 @@ async fn main() -> Result<()> {
                 store: open(&common, connections).await?,
                 poll_seconds: poll,
                 secure_cookies: tls.is_some(),
+                sites_per_client: sort_per_client,
             });
             let cleaner = app.clone();
             tokio::spawn(async move {

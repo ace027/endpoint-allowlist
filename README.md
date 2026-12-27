@@ -220,13 +220,21 @@ A web rule blocks or allows sites by name, by category, or both:
   rule for a site always wins over its category.
 - A site without a category stays open, unless a rule blocks "unsorted sites".
   Computers and names inside the network never count as unsorted.
+- If a rule names a category that an older agent does not know, that agent goes by the
+  rest of the rule, treats such sites as unsorted and reports the problem. Everything
+  else in the policy still applies.
 - A new rule only watches. Blocking works only in lab groups, like all blocking.
 
 **Sorting sites into categories** is done by a Claude model, and only if the server
 is started with `--sort-sites-with MODEL` and a key in `ANTHROPIC_API_KEY`. That
-costs money. `--sort-per-day` limits how many sites go out in a day (5,000 unless
-set). It has only been tested with a stand-in, so how good the categories are is not
-known.
+costs money. It has only been tested with a stand-in, so how good the categories are
+is not known.
+
+Three limits keep the cost down. `--sort-per-day` is the most sites that go out in a
+day (5,000 unless set, so about 150,000 a month). `--sort-per-client` is the most that
+one client may bring in on a day (1,000 unless set), and one computer may bring in 250.
+Sites beyond that wait for another day and stay unsorted until then. Large
+installations need higher limits.
 
 - Only the registered name goes out, such as `example.com`: no full address, no page
   contents, nothing about the person, computer or client. Addresses and names that
