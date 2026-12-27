@@ -130,7 +130,8 @@ impl Shared {
     pub fn cannot_check(&self, what: String) {
         const MAX: usize = 1000;
         let mut unreadable = lock(&self.unreadable);
-        if unreadable.len() < MAX {
+        // Some programs try again every second.
+        if unreadable.len() < MAX && !unreadable.contains(&what) {
             log(format!("cannot check {what}"));
             unreadable.push(what);
         }
