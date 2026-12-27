@@ -231,6 +231,13 @@ async fn web_rules_refuse_websites() {
         fenced(&["tls", "example.com", &com]) == REFUSED
     })
     .await;
+    // Windows' own services have session 0, where nobody sees anything.
+    let output = Command::new(FENCED).arg("session").output().unwrap();
+    let session = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    println!("  This is session {session}");
+    if session != "0" {
+        expect(&["window", "Website blocked: example.com"], WORKED);
+    }
     expect(&["tls", "www.example.com", &com], REFUSED);
     expect(&["tls-slow", "example.com", &com], REFUSED);
     expect(&["http", "example.com", &plain], REFUSED);
@@ -285,6 +292,30 @@ async fn web_rules_refuse_websites() {
     if has_quic {
         expect(&["quic", &google], WORKED);
     }
+
+    println!("On the list of dangerous sites");
+    sqlx::query("INSERT INTO dangers (mark, listed, generation) VALUES ($1, true, 1)")
+        .bind(proto::web::mark("example.org"))
+        .execute(&server.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE dangers_state SET generation = 1")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    expect(&["tls", "example.org", &org], WORKED);
+    let traps = json!({"name": "Traps", "action": "deny", "categories": ["dangerous"]});
+    let traps = save(&traps, None, "blocking").await;
+    until("the site is refused", Duration::from_secs(60), async || {
+        fenced(&["tls", "example.org", &org]) == REFUSED
+    })
+    .await;
+    assert!(!curl("https://www.example.org/"));
+    expect(&["tls", "example.com", &com], WORKED);
+    let seen = events(&traps).await;
+    assert_eq!(seen[0]["category"], "dangerous", "{seen:#?}");
+    revoke(&traps).await;
+    expect(&["tls", "example.org", &org], WORKED);
 
     println!("The driver goes away while connections are open");
     rule["watch"] = json!(false);

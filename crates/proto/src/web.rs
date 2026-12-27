@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::policy::Action;
 
@@ -17,6 +18,7 @@ use crate::policy::Action;
 pub const MAX_RULES: usize = 200;
 const MAX_SITES: usize = 2_000;
 const MAX_PEOPLE: usize = 500;
+const MAX_NOTE: usize = 300;
 
 macro_rules! categories {
     ($($name:ident $text:literal $about:literal,)*) => {
@@ -46,6 +48,7 @@ categories! {
     Anonymizers "anonymizers" "VPNs, proxies and other ways around filters",
     Business "business" "Companies, their products and their business services",
     Chat "chat" "Messaging, calls and online meetings",
+    Dangerous "dangerous" "Fake sign-in pages and other traps. From downloaded lists, never from AI",
     Dating "dating" "Dating and meeting partners",
     Developer "developer" "Code, packages and documentation for software developers",
     Drugs "drugs" "Alcohol, tobacco, cannabis and other drugs",
@@ -70,6 +73,15 @@ categories! {
     Travel "travel" "Transport, hotels, maps and restaurants",
     Video "video" "Video, music and live streams",
     Weapons "weapons" "Guns, knives, explosives and violence",
+}
+
+impl Category {
+    /// Those that sorting can give a site. Whether one is dangerous is not something to
+    /// guess from its name.
+    pub fn sortable() -> impl Iterator<Item = Self> {
+        let all = Self::ALL.iter().copied();
+        all.filter(|category| *category != Self::Dangerous)
+    }
 }
 
 impl std::str::FromStr for Category {
@@ -133,6 +145,30 @@ pub fn site(host: &str) -> Option<&str> {
     }
 }
 
+/// How a host is written on the list of dangerous ones: the start of its SHA-256. That
+/// keeps the list small on every computer.
+pub fn mark(host: &str) -> i64 {
+    let digest = Sha256::digest(host);
+    i64::from_le_bytes(digest[..8].try_into().expect("a SHA-256 has 32 bytes"))
+}
+
+/// The names that have to be on the list of dangerous ones for this host to be
+/// dangerous: its own, and all those above it down to the registered one.
+pub fn covered_by(host: &str) -> impl Iterator<Item = &str> {
+    let last = site(host);
+    let first = last.map(|_| host);
+    std::iter::successors(first, move |name| {
+        let above = name.split_once('.')?.1;
+        (Some(*name) != last).then_some(above)
+    })
+}
+
+/// Whether other people's sites are under this name, as with `github.io`. A list that
+/// has it by mistake would block them all.
+pub fn is_shared(host: &str) -> bool {
+    psl::suffix(host.as_bytes()).is_some_and(|suffix| suffix.as_bytes() == host.as_bytes())
+}
+
 /// Whether an address belongs to a private network, or to the computer itself.
 pub fn is_private(address: IpAddr) -> bool {
     match address.to_canonical() {
@@ -185,6 +221,13 @@ pub struct WebRule {
     /// Records what it would refuse, and refuses nothing.
     #[serde(default)]
     pub watch: bool,
+    /// Blocks without a message to the person. Agents from before there were messages
+    /// refuse rules with this or the next one, so both are left out when not used.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
+    /// What the message says about what to do now, instead of the usual text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
     /// Categories that only a newer version knows. See [`from_newer`].
     #[serde(skip)]
     pub unknown: Vec<String>,
@@ -212,12 +255,18 @@ pub fn from_newer<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<WebRule>, D
     Vec::deserialize(input)?.into_iter().map(read).collect()
 }
 
+/// How exact a rule for a category is. `*` comes before it and names come after.
+const BY_CATEGORY: usize = 1;
+
 /// What is known about a visit.
 #[derive(Clone, Copy, Debug)]
 pub struct Visit<'a> {
     /// As [`host`] writes it.
     pub host: &'a str,
     pub category: Option<Category>,
+    /// Whether it is on the list of dangerous sites. It has its other category as well,
+    /// so that being on the list never opens a site that is blocked anyway.
+    pub dangerous: bool,
     /// Whether it is inside the network.
     pub internal: bool,
 }
@@ -269,6 +318,14 @@ impl WebRule {
             self.action == Action::Deny || !self.watch,
             "a rule that allows sites has nothing to watch for"
         );
+        ensure!(
+            self.action == Action::Deny || !self.quiet && self.note.is_empty(),
+            "a rule that allows sites has nothing to tell"
+        );
+        ensure!(
+            self.note.chars().count() <= MAX_NOTE && !self.note.chars().any(char::is_control),
+            "the text for people is longer than {MAX_NOTE} characters or has a line break"
+        );
         Ok(())
     }
 
@@ -285,10 +342,28 @@ impl WebRule {
         });
         let by_category = match visit.category {
             _ if visit.internal => false,
+            _ if self.goes_by_danger(visit) => true,
             Some(category) => self.categories.contains(&category),
             None => self.unsorted,
         };
-        by_site.chain(by_category.then_some(1)).max()
+        by_site.chain(by_category.then_some(BY_CATEGORY)).max()
+    }
+
+    fn goes_by_danger(&self, visit: &Visit) -> bool {
+        visit.dangerous && self.categories.contains(&Category::Dangerous)
+    }
+
+    /// The site's category as far as this rule is concerned.
+    pub fn category_of(&self, visit: &Visit) -> Option<Category> {
+        if self.goes_by_danger(visit) {
+            return Some(Category::Dangerous);
+        }
+        visit.category
+    }
+
+    /// Whether the site's category is why this rule is about the visit.
+    pub fn goes_by_category(&self, visit: &Visit) -> bool {
+        self.fits(visit) == Some(BY_CATEGORY)
     }
 
     /// Whether the rule says anything about such a visit, whoever makes it.
@@ -346,6 +421,7 @@ mod tests {
         Visit {
             host,
             category,
+            dangerous: false,
             internal: is_internal(host),
         }
     }
@@ -369,6 +445,43 @@ mod tests {
         ] {
             assert_eq!(host(text).as_deref(), wanted, "{text}");
         }
+    }
+
+    #[test]
+    fn dangerous_sites() {
+        let names = |host| covered_by(host).collect::<Vec<_>>();
+        assert_eq!(names("a.b.co.uk"), ["a.b.co.uk", "b.co.uk"]);
+        assert_eq!(names("b.co.uk"), ["b.co.uk"]);
+        assert_eq!(names("x.github.io"), ["x.github.io", "github.io"]);
+        assert!(names("intranet").is_empty() && names("8.8.8.8").is_empty());
+        assert!(is_shared("github.io") && is_shared("com") && !is_shared("x.github.io"));
+
+        let on_list = |host| Visit {
+            dangerous: true,
+            ..visit(host, Some(Category::Games))
+        };
+        let refused = |rules: &[WebRule], visit: &Visit| {
+            matches!(judge(rules, visit, |_| None), Verdict::Refused(_))
+        };
+        let dangerous = rule("d", json!({"categories": ["dangerous"]}));
+        let games = rule("g", json!({"categories": ["games"]}));
+        let play = rule("p", json!({"categories": ["games"], "action": "allow"}));
+        let site = rule("s", json!({"sites": ["a.com"], "action": "allow"}));
+        let rules = [dangerous.clone()];
+        assert!(refused(&rules, &on_list("a.com")));
+        assert!(!refused(&rules, &visit("a.com", Some(Category::Games))));
+        assert!(!refused(&rules, &on_list("intranet")));
+        assert_eq!(
+            dangerous.category_of(&on_list("a.com")),
+            Some(Category::Dangerous)
+        );
+        // Being on the list takes nothing away from the other category.
+        assert!(refused(std::slice::from_ref(&games), &on_list("a.com")));
+        assert_eq!(games.category_of(&on_list("a.com")), Some(Category::Games));
+        // A category that is allowed does not open it, but an admin's word does.
+        assert!(refused(&[dangerous.clone(), play], &on_list("a.com")));
+        assert!(!refused(&[dangerous, site], &on_list("a.com")));
+        assert!(!Category::sortable().any(|one| one == Category::Dangerous));
     }
 
     #[test]

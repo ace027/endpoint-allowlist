@@ -13,7 +13,9 @@ use proto::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    dangers::Dangers,
     judge::Judge,
+    notice::Notice,
     state::{read_json, write_json},
 };
 
@@ -140,6 +142,8 @@ pub struct Place {
 /// What comes of a visit.
 pub struct Outcome {
     pub open: bool,
+    /// What to tell the person, if the site is blocked.
+    pub notice: Option<Notice>,
     visits: SiteVisits,
     event: Option<WebEvent>,
 }
@@ -171,6 +175,7 @@ impl Judge {
     pub fn visit(
         &self,
         sites: &Sites,
+        dangers: &Dangers,
         place: &Place,
         may_refuse: bool,
         is: impl Fn(&str) -> Option<bool>,
@@ -187,6 +192,7 @@ impl Judge {
         let visit = Visit {
             host,
             category,
+            dangerous: dangers.has(host),
             internal,
         };
         let now = Utc::now();
@@ -198,6 +204,9 @@ impl Judge {
                 (!refused, Some(rule))
             }
         };
+        let notice = rule
+            .filter(|_| !open)
+            .and_then(|rule| Notice::new(rule, &visit));
         let event = rule.map(|rule| WebEvent {
             rule_id: rule.id.clone(),
             outcome: if open {
@@ -206,7 +215,7 @@ impl Judge {
                 Mode::Enforce.into()
             },
             host: host.into(),
-            category,
+            category: rule.category_of(&visit),
             program: String::new(),
             person: String::new(),
             sid: String::new(),
@@ -216,6 +225,7 @@ impl Judge {
         });
         Some(Outcome {
             open,
+            notice,
             visits: SiteVisits {
                 site: site.unwrap_or(host).into(),
                 internal,

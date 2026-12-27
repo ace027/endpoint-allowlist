@@ -1,6 +1,9 @@
 //! What the admin screen calls.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use axum::{
     Json, Router,
@@ -26,6 +29,7 @@ use sqlx::{FromRow, types::Json as Db};
 use crate::{
     App,
     audit::{self, SERVICE},
+    dangers,
     device_api::clean,
     error::{Error, Result, bad, forbidden, missing, unauthorized},
     rule_sets,
@@ -202,6 +206,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/elevation/{id}/events", get(list_elevation_events))
         .route("/elevation/{id}/revoke", post(revoke_elevation_rule))
         .route("/web/categories", get(list_categories))
+        .route("/dangers", get(list_dangers).post(allow_danger))
+        .route("/dangers/{name}/revoke", post(revoke_danger))
         .route("/groups/{id}/web", get(list_web_rules).post(save_web_rule))
         .route("/groups/{id}/sites", get(list_sites))
         .route("/web/{id}/events", get(list_web_events))
@@ -637,10 +643,51 @@ async fn list_elevation_events(
     )
 }
 
-async fn list_categories(_: Actor) -> Json<Value> {
-    let all = Category::ALL.iter();
-    let all = all.map(|one| json!({"id": one, "about": one.about()}));
-    Json(all.collect())
+async fn list_categories(State(app): Shared, _: Actor) -> Result<Json<Value>> {
+    let dangers = dangers::state(&app.store.db).await?;
+    let all = Category::ALL.iter().map(|one| {
+        let about = match one {
+            Category::Dangerous => format!("{}. {dangers}", one.about()),
+            _ => one.about().into(),
+        };
+        json!({"id": one, "about": about})
+    });
+    Ok(Json(all.collect()))
+}
+
+/// What was taken off the lists of dangerous sites. This is about all clients, so only
+/// staff for all of them get to see or change it.
+async fn list_dangers(State(app): Shared, actor: Actor) -> Result<Json<Value>> {
+    actor.everywhere(Role::Viewer)?;
+    let state = dangers::state(&app.store.db).await?;
+    let exceptions = dangers::list_exceptions(&app.store.db).await?;
+    Ok(Json(json!({"state": state, "exceptions": exceptions})))
+}
+
+#[derive(Deserialize)]
+struct AllowDanger {
+    name: String,
+    reason: String,
+}
+
+async fn allow_danger(
+    State(app): Shared,
+    actor: Actor,
+    Json(body): Json<AllowDanger>,
+) -> Result<Json<Value>> {
+    let actor = actor.everywhere(Role::Admin)?;
+    dangers::add_exception(&app.store.db, actor, &body.name, &body.reason).await?;
+    Ok(Json(json!({})))
+}
+
+async fn revoke_danger(
+    State(app): Shared,
+    actor: Actor,
+    Path(name): Path<String>,
+) -> Result<Json<Value>> {
+    let actor = actor.everywhere(Role::Admin)?;
+    dangers::remove_exception(&app.store.db, actor, &name).await?;
+    Ok(Json(json!({})))
 }
 
 async fn list_web_rules(
@@ -714,11 +761,20 @@ async fn list_web_events(
     .bind(&id)
     .fetch_all(&app.store.db)
     .await?;
+    let dangerous = |row: &&RefusedSite| row.category.as_deref() == Some("dangerous");
+    let hosts = refused
+        .iter()
+        .filter(dangerous)
+        .map(|row| row.host.as_str());
+    let opened = dangers::opened_since(&app.store.db, hosts).await?;
+    let opened: BTreeSet<String> = opened.into_iter().map(String::from).collect();
     // Nothing inside the network has a category or is refused for the lack of one.
     refused.retain(|row| {
+        let category = row.category.as_deref().and_then(|text| text.parse().ok());
         rule.is_about(&web::Visit {
             host: &row.host,
-            category: row.category.as_deref().and_then(|text| text.parse().ok()),
+            category: category.filter(|one| *one != Category::Dangerous),
+            dangerous: category == Some(Category::Dangerous) && !opened.contains(&row.host),
             internal: web::is_internal(&row.host),
         })
     });

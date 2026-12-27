@@ -115,6 +115,7 @@ const pages = {
   requests: { title: "Requests", draw: requests },
   groups: { title: "Groups", draw: groups },
   computers: { title: "Computers", draw: computers },
+  dangers: { title: "Dangerous sites", draw: dangers, shown: () => me.role },
   audit: { title: "Audit log", draw: auditLog },
   people: { title: "People", draw: people, shown: () => me.role === "admin" },
 };
@@ -634,7 +635,8 @@ function describeWeb(rule) {
   const sites = rule.sites.map((site) => site === "*" ? "every site" : site);
   return [rule.action === "allow" ? "Allows" : "Blocks", kinds.length > 0 && sub(kinds.join(", ")),
     sites.length > 0 && sub(sites.slice(0, 20).join(", ") + (sites.length > 20 ? ` and ${sites.length - 20} more` : "")),
-    rule.people.length > 0 && sub(`Only for ${rule.people.join(", ")}`)];
+    rule.people.length > 0 && sub(`Only for ${rule.people.join(", ")}`),
+    rule.quiet && sub("Without a message to people"), rule.note && sub(`Tells people: ${rule.note}`)];
 }
 
 async function editWeb(base, old, sites = []) {
@@ -642,13 +644,15 @@ async function editWeb(base, old, sites = []) {
   let categories;
   try { categories = await api("web/categories"); } catch (error) { return notify(error.message, "bad"); }
   const answer = await ask(old ? "Change the web rule" : "New web rule",
-    "A rule for a site always wins over a rule for a category. Between equals, blocking wins. Sites are sorted into categories by AI from their name alone, so some will be wrong. Let a rule only watch at first, and see what it would block.",
+    "A rule for a site always wins over a rule for a category. Between equals, blocking wins. Sites are sorted into categories by AI from their name alone, so some will be wrong. Only dangerous sites come from downloaded lists, which can be wrong too. Let a rule only watch at first, and see what it would block.",
     [["name", "Name", { maxLength: 100, value: body.name }],
       ["action", "It", { value: body.action, options: [["deny", "Blocks these sites"], ["allow", "Allows these sites, even if a less exact rule blocks them"]] }],
       ["sites", "Sites, such as example.com, one per line. Everything under a site counts too. A star stands for every site", { rows: 3, required: false, value: body.sites.join("\n") }],
       ["category", "Categories", { boxes: [...categories.map((c) => [c.id, categoryName(c.id), body.categories.includes(c.id), c.about]),
         ["unsorted", "Unsorted sites", body.unsorted, "Sites that nobody has sorted yet, or that nothing could be told about"]] }],
       ["people", "Only these users and groups, such as CORP\\Interns. Empty means everyone", { rows: 2, required: false, value: body.people.join("\n") }],
+      ["tell", "Show people a message when it blocks a site", { type: "checkbox", required: false, checked: !body.quiet }],
+      ["note", "What the message tells them to do. Empty means: If you need it for your work, ask your IT support.", { maxLength: 300, required: false, value: body.note ?? "" }],
       ["watch", "Only watch, block nothing", { type: "checkbox", required: false, checked: body.watch }]], old ? "Save changes" : "Add rule");
   if (!answer) return;
   act(async () => {
@@ -657,6 +661,8 @@ async function editWeb(base, old, sites = []) {
     const rule = { name: answer.name, action: answer.action, sites: lines(answer.sites).map(host), people: lines(answer.people),
       categories: categories.map((c) => c.id).filter((id) => answer[`category-${id}`]), unsorted: "category-unsorted" in answer,
       watch: answer.action === "deny" && answer.watch === "on" };
+    if (rule.action === "deny" && answer.tell !== "on") rule.quiet = true;
+    if (rule.action === "deny" && answer.note.trim()) rule.note = answer.note.trim();
     await api(`${base}/web`, { rule, replaces: old?.id });
   }, "Web rule saved. Computers get it at their next check-in.");
 }
@@ -666,11 +672,12 @@ async function webPage(group, rule) {
   return [
     button(group.name, () => go("groups", group.id), "quiet"),
     el("h1", {}, rule.body.name),
-    el("p", { className: "lead" }, rule.body.action === "allow" ? "This rule allows sites, so it has nothing to record." : "What this rule blocked, or would have blocked, in the last 30 days. Things that a later change allows are left out."),
-    table(["Site", "By", "Result", "Computers", "Times", "Last"], events.map((e) => [
+    el("p", { className: "lead" }, rule.body.action === "allow" ? "This rule allows sites, so it has nothing to record." : "What this rule blocked, or would have blocked, in the last 30 days. Things that a later change allows are left out. One visit can make several connections."),
+    table(["Site", "By", "Result", "Computers", "Connections", "Last", ""], events.map((e) => [
       [el("span", { className: "path" }, e.host), el("span", { className: "sub" }, e.category ? categoryName(e.category) : "Unsorted")],
       [e.person || "Unknown user", el("span", { className: "sub" }, e.program)],
-      e.blocked ? tag("Blocked", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen)]),
+      e.blocked ? tag("Blocked", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen),
+      e.category === "dangerous" && can("admin", "") && button("Allow for every client", () => allowDanger(e.host))]),
     "Nothing so far."),
   ];
 }
@@ -680,11 +687,36 @@ async function sitesPage(group) {
   return [
     button(group.name, () => go("groups", group.id), "quiet"),
     el("h1", {}, "Visited sites"),
-    el("p", { className: "lead" }, "Sites that these computers visited in the last 30 days, without who did. A new site gets its category after about 15 minutes, if sorting is on."),
-    table(["Site", "Category", "Computers", "Times", "Last", ""], sites.map((s) => [
+    el("p", { className: "lead" }, "Sites that these computers visited in the last 30 days, without who did. One visit can make several connections. A new site gets its category after about 15 minutes, if sorting is on."),
+    table(["Site", "Category", "Computers", "Connections", "Last", ""], sites.map((s) => [
       el("span", { className: "path" }, s.site), s.internal ? "Own network" : s.category ? categoryName(s.category) : tag("Unsorted", "warn"), s.devices, s.count, date(s.last_seen),
       can("approver") && button("New rule", () => editWeb(`groups/${group.id}`, null, [s.site]))]),
     "No visits so far. Computers report them only while the group has a web rule."),
+  ];
+}
+
+// ---- dangerous sites ----
+
+async function allowDanger(name = "") {
+  const answer = await ask("Allow a site for every client?",
+    "It then no longer counts as dangerous, for any client. Rules that block it by its name or another category still do. Other names under it that are on the list stay dangerous.",
+    [["name", "Site, such as example.com", { maxLength: 253, value: name }], ["reason", "Why it is safe", { maxLength: 300 }]], "Allow for every client");
+  if (!answer) return;
+  const host = answer.name.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/\/.*$/, "");
+  act(() => api("dangers", { name: host, reason: answer.reason }), "Allowed for every client. Computers get it at their next check-in.");
+}
+
+async function dangers() {
+  const { state, exceptions } = await api("dangers");
+  return [
+    el("div", { className: "bar" }, el("h1", {}, "Dangerous sites"), can("admin", "") && button("Allow a site", () => allowDanger())),
+    el("p", { className: "lead" }, `Fake sign-in pages and other traps, from downloaded lists. ${state}`),
+    el("p", { className: "lead" }, "Lists make mistakes. These sites do not count as dangerous for any client, whatever a list says."),
+    table(["Site", "Why", "Allowed by", "When", ""], exceptions.map((e) => [
+      [el("span", { className: "path" }, e.name), !e.on_a_list && el("span", { className: "sub" }, "Not on a list now")], e.reason, e.created_by, date(e.created_at),
+      can("admin", "") && button("Remove", async () => {
+        if (await ask(`Stop allowing ${e.name}?`, "If a list has it, it counts as dangerous again for every client.", [], "Remove")) act(() => api(`dangers/${encodeURIComponent(e.name)}/revoke`, {}), "Removed. Computers get it at their next check-in.");
+      })]), "No site is allowed here yet."),
   ];
 }
 

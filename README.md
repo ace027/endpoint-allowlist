@@ -279,8 +279,14 @@ each new connection. That names the site, also when the rest is encrypted. The s
 answer is held back until the agent has decided, and a refused connection is cut. This
 covers every program and every port, not only browsers.
 
-- People see their browser's own error page, such as "the connection was reset".
-  Nothing tells them yet that a rule did it.
+- People see their browser's own error page, such as "the connection was reset", and a
+  message from Windows that says which site is blocked, why, and what to do. A page of
+  our own in the browser would mean breaking into encrypted connections.
+- The message closes by itself after 30 seconds. There is one at a time, and at most one
+  in ten minutes for each site. A rule can have its own text or no message at all.
+- Nobody can tell a site that a person opened from one that a page brought along. So a
+  rule that names such a site can cause messages out of nowhere: turn them off there.
+  Rules for the categories advertising and infrastructure never show any.
 - What the program sends first does go out, which for a site without encryption can be
   a filled-in form. Only the answer never arrives.
 - While a rule refuses sites, HTTP/3 is stopped (QUIC, UDP port 443), because its
@@ -330,6 +336,51 @@ installations need higher limits.
 - Answers count only if they are on the fixed list in `crates/proto/src/web.rs`.
 - A name alone says little about small sites, and nothing about whether a site is
   dangerous.
+
+**Dangerous sites** are a category of their own. It comes from lists that others
+publish, never from AI, and only if the server is started with `--dangerous-sites`
+and the address of a list (more than one is fine). A list has one name on each line. A
+name stands for everything under it too.
+
+- The server downloads the whole list once an hour, or only asks whether it changed. So
+  the list's owner never learns what anybody visits.
+- Computers with a rule about dangerous sites get the list at their next check-in, and
+  then only what changed. They decide on their own, so the first visit is blocked too.
+  A list of 400,000 names takes about 3 MB on each.
+- A site can be on the list and have another category as well. Rules for either count,
+  and blocking wins. A rule that allows the site by its name still opens it.
+- To put a mistake in a list right for all clients at once, allow the site on the page
+  "Dangerous sites". Only staff who are admins for all clients can do that, and the
+  service's audit log keeps who did it and why. It takes just that name off the list,
+  with and without `www.`. Other names under it stay dangerous, and a client's own rule
+  that blocks the site still does.
+- Left out are addresses, and names that many others have their sites under, such as
+  `github.io`.
+- A list is not used if it is empty, is no list, or has over 2,000,000 names. If it
+  suddenly loses half of its names or has twice as many, it has to stay that way for
+  three days first.
+- Whenever a list is not used or cannot be downloaded, the names from the last good one
+  stay. The admin screen says how many there are, and when a list has not been updated
+  for two days.
+- A list only has what somebody found and reported. New traps are missing for hours or
+  days, so this does not replace the protection in browsers and email.
+
+Lists whose terms allowed use by a company for its clients in December 2026. Read them
+again before you start, because terms change:
+
+| List | Terms | Good to know |
+| --- | --- | --- |
+| [Phishing.Database](https://github.com/Phishing-Database/Phishing.Database), "domains, active" | MIT license, keep its notice | Large. Reports come from volunteers, so expect mistakes. |
+| [CERT Polska](https://cert.pl/en/warning-list/), `domains.txt` | Any purpose, also commercial | Checked by a national security team. Mostly traps for people in Poland. |
+
+Both have one name on each line. The server has downloaded Phishing.Database, but no
+computers have used it yet. On 2026-12-27 it had 387,704 usable names, and the server
+used about 60 MB of memory. Of the million most visited sites (Tranco's list) it had 326
+as a whole: none of the first 100, 4 of the first 1,000, 13 of the first 10,000 and 67 of
+the first 100,000. Some may be there for good reason, but `nflxvideo.net` (Netflix) and
+`amazon.ie` are plain mistakes, and it also has link shorteners such as `bit.ly`. So let a
+rule only watch at first, and allow such sites for all clients. The lists of abuse.ch (URLhaus, ThreatFox) are free only for
+uses that make no money.
 
 **What is kept:** for a group with a web rule, which sites each computer visited and
 how often, without who did. For what a rule blocked or would have blocked, also the

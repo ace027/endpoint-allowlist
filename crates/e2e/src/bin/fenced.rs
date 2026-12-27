@@ -53,6 +53,7 @@ mod windows {
         },
         System::{
             Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW},
+            RemoteDesktop::ProcessIdToSessionId,
             Threading::{
                 CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
                 InitializeProcThreadAttributeList, OpenProcess,
@@ -61,7 +62,11 @@ mod windows {
                 WaitForSingleObject,
             },
         },
+        UI::WindowsAndMessaging::FindWindowW,
     };
+
+    /// Access forbidden.
+    const WSAEACCES: i32 = 10013;
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
@@ -238,6 +243,24 @@ mod windows {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
+            // Whether a window with this title comes up on the same screen.
+            ["window", title] => {
+                let title = wide(title);
+                let started = Instant::now();
+                // SAFETY: the title ends in zero.
+                while unsafe { FindWindowW(null(), title.as_ptr()) }.is_null() {
+                    if started.elapsed() > Duration::from_secs(5) {
+                        return Ok(5);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            ["session"] => {
+                let mut session = 0;
+                // SAFETY: plain numbers.
+                check(unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } != 0)?;
+                println!("{session}");
+            }
             ["start", program, ref rest @ ..] => {
                 return Ok(Command::new(program).args(rest).status()?.code().unwrap() as u8);
             }
@@ -277,6 +300,11 @@ mod windows {
             Ok(_) => Ok(0),
             Err(error) => match error.kind() {
                 ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => Ok(5),
+                // Seen once instead of a reset. Our conclusion, which Microsoft does not
+                // document: the connection is open already, so only this computer can
+                // forbid access now, and that is the driver ending it. A test that
+                // expects an answer still fails.
+                _ if error.raw_os_error() == Some(WSAEACCES) => Ok(5),
                 // No answer at all is a mistake somewhere.
                 _ => Err(Error::other(error.to_string())),
             },

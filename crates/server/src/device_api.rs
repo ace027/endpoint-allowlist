@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, types::Json as Db};
 
 use crate::{
-    App, audit,
+    App, audit, dangers,
     error::{Error, Result, bad, unauthorized},
     sites,
     store::{hash_secret, new_id},
@@ -396,6 +396,10 @@ pub async fn checkin(
         app.sites_per_client,
     )
     .await?;
+    let dangers = match request.dangers {
+        Some(seen) => dangers::changes(&app.store.db, seen).await?,
+        None => None,
+    };
     let policy = if request.applied_version == version {
         None
     } else {
@@ -405,6 +409,7 @@ pub async fn checkin(
         policy,
         requests: decided,
         sites: sorted,
+        dangers,
         poll_seconds: app.poll_seconds,
     }))
 }

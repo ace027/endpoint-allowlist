@@ -210,7 +210,7 @@ fn watch_policy(shared: &Shared) {
     let mut seen = stamp(&shared.dir);
     let mut spooled = Instant::now();
     #[cfg(windows)]
-    let mut sites = None;
+    let (mut sites, mut dangers) = (None, None);
     loop {
         thread::sleep(Duration::from_millis(500));
         #[cfg(windows)]
@@ -222,6 +222,14 @@ fn watch_policy(shared: &Shared) {
                     Err(error) => log(format!("the sorted sites were not read: {error:#}")),
                 }
                 sites = now;
+            }
+            let now = changed_at(&shared.dir.join(crate::dangers::FILE));
+            if now != dangers {
+                match crate::dangers::Dangers::load(&shared.dir) {
+                    Ok(known) => shared.web.learn_dangers(known),
+                    Err(error) => log(format!("the dangerous sites were not read: {error:#}")),
+                }
+                dangers = now;
             }
         }
         let now = stamp(&shared.dir);
