@@ -331,6 +331,13 @@ CREATE TABLE IF NOT EXISTS dangers (
 );
 CREATE INDEX IF NOT EXISTS dangers_changes ON dangers (generation, mark);
 CREATE INDEX IF NOT EXISTS dangers_gone ON dangers (changed_at) WHERE NOT listed;
+-- Names that somebody took off the lists, for all clients.
+CREATE TABLE IF NOT EXISTS danger_exceptions (
+  name       text PRIMARY KEY,
+  reason     text NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS dangers_state (
   one        boolean PRIMARY KEY DEFAULT true CHECK (one),
   generation bigint NOT NULL DEFAULT 0,

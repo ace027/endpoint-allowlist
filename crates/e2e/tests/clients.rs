@@ -261,6 +261,7 @@ async fn no_route_reaches_another_client() {
         "people" => json!({"name": "x", "access": {"role": "admin"}}),
         "access" => json!({"role": "admin", "clients": {}}),
         "disable" => json!({"disabled": true}),
+        "dangers" => json!({"name": "x.com", "reason": "x"}),
         "token" | "revoke" => json!({}),
         other => panic!("say here what to send to {other}"),
     };
@@ -277,6 +278,7 @@ async fn no_route_reaches_another_client() {
             "web" => &whose.web,
             "devices" => &whose.computer.id,
             "people" => "ann",
+            "dangers" => "x.com",
             _ => "",
         };
         path.replace(
@@ -294,7 +296,8 @@ async fn no_route_reaches_another_client() {
         }
         let path = named(&route, &north);
         assert!(!path.contains('{'), "say here what {route} means");
-        let about_one = route.contains('{') && !route.starts_with("people");
+        let for_all = route.starts_with("people") || route.starts_with("dangers");
+        let about_one = route.contains('{') && !for_all;
         if method == "post" {
             let (status, answer) = sue.try_post(&path, body(&route)).await;
             let wanted = if about_one || route == "groups" {
