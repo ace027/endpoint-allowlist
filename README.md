@@ -56,6 +56,7 @@ when one of these opens it:
 | Python | `.py` `.pyw` `.pyc` `.pth` `._pth`, archives (`.pyz` `.pyzw` `.zip` `.egg` `.whl`), and programs with an archive at their end |
 | Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` but other `.json` files |
 | Java | classes, archives that hold classes (`.jar` and any other name), Java's own library, and `.java` |
+| Ruby, Perl, PHP, R, Lua, Tcl, Julia, Bun, Deno, AutoHotkey and AutoIt | the usual endings of each, such as `.rb` `.pl` `.pm` `.php` `.r` `.lua` `.ts` `.ahk` `.au3`, and `.ini` and `.toml` settings |
 | Windows Installer (`msiexec`) | packages and changes to packages (`.msi` `.msp` `.mst` and any other name) |
 | Management console (`mmc`) | console files (`.msc` and any other name) |
 
@@ -124,6 +125,17 @@ approval. Record them in learning first. Besides that:
 Programs that carry their own Node inside, such as Electron apps, count as programs. The
 scripts that they load are not checked.
 
+**The other languages** are checked more simply than Python, Node and Java:
+
+- `ruby FILE.rb` and the like need approval for the script only. Any other command line needs
+  approval as a whole, such as one with options or with a file of another ending.
+- A start is refused when a setting in the environment names something to run first, such as
+  `RUBYOPT` or `PERL5DB`.
+- A program counts as Ruby, Perl, PHP, Lua or R by the name inside it or by the library that
+  it loads. The others go by the name inside only.
+- An approved script can load a file with any name as code, and packages of R are not checked.
+- Lua, Tcl, Julia, AutoHotkey and AutoIt have never been tried on a real Windows.
+
 **Windows' own ways to run a script** without a script file:
 
 - An installer package can hold scripts, so it needs approval, by hash or by its signer.
@@ -142,7 +154,8 @@ them, because the computer itself often has none there. If the agent cannot open
 that way, for example because the program acts as yet another person, the file is refused
 while programs are blocked. For Python and Java that means every file, even plain data.
 
-**Not covered:** other languages (Ruby, Perl, PHP, Deno, Bun and so on), macros in Office one by
+**Not covered:** languages that are not in the table, scripts for `bash` and other shells that come with
+Git, macros in Office one by
 one (a group can turn them all off, see below), and approved programs that can
 run other code. The rules for Windows below refuse the best known of those. An
 approved script can also fetch and run other code.
