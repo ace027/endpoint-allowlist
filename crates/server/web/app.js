@@ -317,18 +317,18 @@ async function groupPage(group) {
           if (await ask(`Remove the network rule ${r.body.name}?`, "What it refuses will be possible again, unless another rule or a fence refuses it too.", [], "Remove")) act(() => api(`network/${r.id}/revoke`, {}), "Network rule removed.");
         })),
     ]), "No network rules. These computers can talk to every other computer."),
-    el("div", { className: "bar" }, el("h2", {}, "Administrator rights"), can("admin") && button("New elevation rule", () => editElevation(base))),
+    el("div", { className: "bar" }, el("h2", {}, "Administrator rights"), group.lab && can("admin") && button("New elevation rule", () => editElevation(base))),
     table(["Rule", "Program", "For", ""], elevation.map((r) => [
       button(r.body.name, () => go("groups", `${group.id}/${r.id}`), "quiet"), describeElevation(r.body), r.body.people.join(", ") || "Everyone",
       el("div", { className: "actions" }, can("admin") && button("Change", () => editElevation(base, r)),
         can("approver") && button("Remove", async () => {
           if (await ask(`Remove the elevation rule ${r.body.name}?`, "People will need an administrator's password for this program again. Copies that are running now keep their rights until they are closed.", [], "Remove")) act(() => api(`elevation/${r.id}/revoke`, {}), "Elevation rule removed.");
         })),
-    ]), "No elevation rules. Nobody gets administrator rights through this platform."),
+    ]), group.lab ? "No elevation rules. Nobody gets administrator rights through this platform." : "In this version only lab groups can have elevation rules."),
     el("h2", {}, "Policy versions"),
     table(["Version", "Change", "Published", ""], versions.map((v, i) => [v.version, v.reason, [date(v.created_at), el("span", { className: "sub" }, `by ${v.created_by}`)],
       i > 0 && can("admin") && button("Go back to this", async () => {
-        if (await ask(`Go back to version ${v.version}?`, "Its rules are published again as a new version. This never makes the group stricter.", [], "Go back")) act(() => api(`${base}/rollback`, { version: v.version }), "Rolled back.");
+        if (await ask(`Go back to version ${v.version}?`, "Its rules are published again as a new version. This never makes the group stricter. Elevation rules that were removed or changed since then do not come back.", [], "Go back")) act(() => api(`${base}/rollback`, { version: v.version }), "Rolled back.");
       })]), ""),
   ];
 }
@@ -581,7 +581,7 @@ async function elevationPage(group, rule) {
   return [
     button(group.name, () => go("groups", group.id), "quiet"),
     el("h1", {}, rule.body.name),
-    el("p", { className: "lead" }, "Who started this program with administrator rights in the last 30 days."),
+    el("p", { className: "lead" }, "Who started this program with administrator rights in the last year."),
     table(["Program", "By", "Reason", "Computer", "When"], events.map((e) => [
       [el("span", { className: "path" }, e.program), e.arguments && el("span", { className: "sub" }, `With: ${e.arguments}`)],
       e.person || e.sid, e.reason || "None asked for", e.hostname, date(e.at)]),

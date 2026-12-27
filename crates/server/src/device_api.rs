@@ -10,7 +10,7 @@ use axum::{
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use chrono::Utc;
-use proto::{fence::Identity, policy::Mode, sign::PublicKey, wire::*};
+use proto::{elevation::MAX_ARGUMENTS, fence::Identity, policy::Mode, sign::PublicKey, wire::*};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, types::Json as Db};
@@ -171,7 +171,12 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         }
         event.identity.name = clean(&event.identity.name, 255);
         event.program = clean(&event.program, 1024);
-        event.arguments = clean(&event.arguments, 2000);
+        // No honest agent starts a program with more than that.
+        let cut = event.arguments.len() > MAX_ARGUMENTS;
+        event.arguments = clean(&event.arguments, MAX_ARGUMENTS);
+        if cut {
+            event.arguments += " [cut off here]";
+        }
         event.person = clean(&event.person, 255);
         event.sid = clean(&event.sid, 200);
         event.reason = clean(&event.reason, 500);

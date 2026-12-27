@@ -13,7 +13,7 @@ use proto::{
     },
 };
 use reqwest::StatusCode;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn event(hash: char, count: i64) -> Event {
     Event {
@@ -540,9 +540,10 @@ async fn elevation_rules_and_who_used_them() {
     let server = Server::start().await;
     let admin = server.sign_in("ann", "admin").await;
     let approver = server.sign_in("bob", "approver").await;
-    let group = admin.group("Office", false).await;
+    let real = admin.group("Office", false).await;
+    let group = admin.group("Lab", true).await;
     let computer = server
-        .raw_computer(&admin.token(&group, 1).await, false)
+        .raw_computer(&admin.token(&group, 1).await, true)
         .await;
     let path = format!("groups/{group}/elevation");
     let rule = json!({"name": "Printer setup", "program": {"sha256": "a".repeat(64)}});
@@ -559,6 +560,9 @@ async fn elevation_rules_and_who_used_them() {
     }
     let (status, _) = approver.try_post(&path, json!({ "rule": rule })).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "only admins hand out rights");
+    let outside = format!("groups/{real}/elevation");
+    let (status, _) = admin.try_post(&outside, json!({ "rule": rule })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "only in a lab group");
     let id = admin.post(&path, json!({ "rule": rule })).await["id"].clone();
     let id = id.as_str().unwrap();
 
@@ -573,11 +577,13 @@ async fn elevation_rules_and_who_used_them() {
         reason: "new printer".into(),
         at: Utc::now(),
     };
+    let mut long = start("2", id);
+    long.arguments = " ".repeat(5000) + "/evil";
     let mut request = CheckinRequest {
         batch_seq: 1,
         elevated: vec![
             start("1", id),
-            start("2", id),
+            long,
             start("3", "elevation_of_someone_else"),
         ],
         ..Default::default()
@@ -593,10 +599,45 @@ async fn elevation_rules_and_who_used_them() {
     let events = events.as_array().unwrap();
     assert_eq!(events.len(), 2, "every start once: {events:#?}");
     assert_eq!(events[0]["reason"], "new printer");
+    let cut = |event: &Value| {
+        event["arguments"]
+            .as_str()
+            .unwrap()
+            .ends_with("[cut off here]")
+    };
+    assert_eq!(events.iter().filter(|event| cut(event)).count(), 1);
+
+    // They stay on record for a year.
+    for (id, age) in [("1", "360 days"), ("2", "370 days")] {
+        let sql =
+            format!("UPDATE elevation_events SET last_seen = now() - interval '{age}' WHERE id=$1");
+        sqlx::query(&sql)
+            .bind(id)
+            .execute(&server.db)
+            .await
+            .unwrap();
+    }
+    server.app.store.forget_old_events().await.unwrap();
+    let events = admin.get(&format!("elevation/{id}/events")).await;
+    assert_eq!(events.as_array().unwrap().len(), 1);
 
     // An approver can take rights away, though not give them.
     approver
         .post(&format!("elevation/{id}/revoke"), json!({}))
         .await;
+    assert_eq!(admin.get(&path).await, json!([]));
+
+    // Going back to when the rule was there does not bring it back, but going back
+    // to before a newer one takes that one away.
+    let kept = admin.post(&path, json!({ "rule": rule })).await["id"].clone();
+    admin.post(&path, json!({ "rule": rule })).await;
+    let versions = admin.get(&format!("groups/{group}/versions")).await;
+    let version = |at: usize| json!({"version": versions[at]["version"]});
+    let rollback = format!("groups/{group}/rollback");
+    admin.post(&rollback, version(1)).await;
+    let rules = admin.get(&path).await;
+    assert_eq!(rules.as_array().unwrap().len(), 1);
+    assert_eq!(rules[0]["id"], kept);
+    admin.post(&rollback, version(3)).await;
     assert_eq!(admin.get(&path).await, json!([]));
 }

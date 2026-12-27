@@ -13,8 +13,9 @@ use crate::{fence::Program, policy::File};
 pub const MAX_RULES: usize = 200;
 const MAX_ITEMS: usize = 500;
 const MAX_TEXT: usize = 500;
-/// The longest command line that Windows takes.
-pub const MAX_ARGUMENTS: usize = 32_767;
+/// In bytes. Windows takes more, but every start has to be on record as a whole,
+/// or padding could hide what comes last.
+pub const MAX_ARGUMENTS: usize = 2_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,7 +74,8 @@ impl ElevationRule {
     /// tells whether they are a certain person or in a certain group, with `None`
     /// for no telling.
     pub fn allows(&self, file: &File, arguments: &str, is: impl Fn(&str) -> Option<bool>) -> bool {
-        self.program.matches(&file.name, || Some(file))
+        arguments.len() <= MAX_ARGUMENTS
+            && self.program.matches(&file.name, || Some(file))
             && self
                 .arguments
                 .as_ref()
@@ -159,6 +161,8 @@ mod tests {
         assert!(allows(json!({"arguments": "/a /b"}), "a", " /a /b "));
         assert!(!allows(json!({"arguments": "/a /b"}), "a", "/a /b /c"));
         assert!(!allows(json!({"arguments": ""}), "a", "/a"));
+        let long = " ".repeat(MAX_ARGUMENTS) + "/evil";
+        assert!(!allows(json!({}), "a", &long), "not all of it is on record");
         assert!(allows(json!({"people": ["Bob", "Ann"]}), "a", ""));
         assert!(!allows(json!({"people": ["Bob", "Unknown"]}), "a", ""));
     }

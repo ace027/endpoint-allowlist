@@ -43,7 +43,7 @@ fn file(publisher: &str) -> File {
 async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client<'a> {
     let id = staff.client(name).await;
     // The same group name at both.
-    let group = staff.group_of(&id, "Office", false).await;
+    let group = staff.group_of(&id, "Office", true).await;
     let text = |answer: Value, key: &str| answer[key].as_str().unwrap().to_owned();
     let base = format!("groups/{group}");
     let rule = json!({"action": "deny", "kind": "name", "name": "bad.exe", "note": name});
@@ -73,7 +73,7 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
         .await;
     let elevation = text(elevation, "id");
     let computer = server
-        .raw_computer(&staff.token(&group, 1).await, false)
+        .raw_computer(&staff.token(&group, 1).await, true)
         .await;
     let request = format!("request-{}", name.to_lowercase());
     let now = Utc::now();

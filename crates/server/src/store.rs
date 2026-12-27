@@ -109,6 +109,9 @@ pub trait Limit: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
     const KIND: &str;
     /// What people call it.
     const WORD: &str;
+    /// How long to keep those events.
+    const KEEP: &str = "30 days";
+    const LAB_ONLY: bool = false;
 
     /// Checks it and gives it its id.
     fn prepare(&mut self, id: &str) -> anyhow::Result<()>;
@@ -168,6 +171,8 @@ impl Limit for ElevationRule {
     const EVENTS: (&str, &str) = ("elevation_events", "rule_id");
     const KIND: &str = "elevation";
     const WORD: &str = "elevation rule";
+    const KEEP: &str = "1 year";
+    const LAB_ONLY: bool = true;
 
     fn prepare(&mut self, id: &str) -> anyhow::Result<()> {
         self.id = id.into();
@@ -588,7 +593,13 @@ impl Store {
         let id = new_id(L::KIND);
         limit.prepare(&id).map_err(|error| bad(error.to_string()))?;
         let mut tx = self.db.begin().await?;
-        let client = lock_group(&mut tx, group).await?.client;
+        let Group { client, lab, .. } = lock_group(&mut tx, group).await?;
+        if L::LAB_ONLY && !lab {
+            return Err(bad(format!(
+                "in this version only a lab group can have an {}",
+                L::WORD
+            )));
+        }
         sqlx::query(&format!(
             "INSERT INTO {} (id, group_id, body, created_by) VALUES ($1,$2,$3,$4)",
             L::TABLE
@@ -682,14 +693,14 @@ impl Store {
     }
 
     pub async fn forget_old_events(&self) -> Result<()> {
-        for (events, _) in [
-            Fence::EVENTS,
-            StorageRule::EVENTS,
-            NetworkRule::EVENTS,
-            ElevationRule::EVENTS,
+        for ((events, _), keep) in [
+            (Fence::EVENTS, Fence::KEEP),
+            (StorageRule::EVENTS, StorageRule::KEEP),
+            (NetworkRule::EVENTS, NetworkRule::KEEP),
+            (ElevationRule::EVENTS, ElevationRule::KEEP),
         ] {
             sqlx::query(&format!(
-                "DELETE FROM {events} WHERE last_seen < now() - interval '30 days'"
+                "DELETE FROM {events} WHERE last_seen < now() - interval '{keep}'"
             ))
             .execute(&self.db)
             .await?;
@@ -700,6 +711,7 @@ impl Store {
     /// Republishes an older rule set under a new, higher version, because agents
     /// refuse to go back to a lower one. It never makes a group stricter than it
     /// is now: people roll back in a hurry, and that must not start blocking.
+    /// Nor does it give back administrator rights that were taken away.
     pub async fn rollback(&self, actor: &str, group: &str, version: i64) -> Result<()> {
         let mut tx = self.db.begin().await?;
         let now = lock_group(&mut tx, group).await?;
@@ -739,11 +751,19 @@ impl Store {
             old.network.iter().map(|rule| &rule.id).collect(),
         )
         .await?;
-        restore::<ElevationRule>(
-            &mut tx,
-            group,
-            old.elevation.iter().map(|rule| &rule.id).collect(),
+        // Administrator rights that somebody took away stay away.
+        sqlx::query(
+            "UPDATE elevation_rules SET revoked_at=now()
+             WHERE group_id=$1 AND revoked_at IS NULL AND id <> ALL($2)",
         )
+        .bind(group)
+        .bind(
+            old.elevation
+                .iter()
+                .map(|rule| &rule.id)
+                .collect::<Vec<_>>(),
+        )
+        .execute(&mut *tx)
         .await?;
         let mode = now.mode.min(old.mode);
         sqlx::query("UPDATE groups SET mode=$2 WHERE id=$1")
