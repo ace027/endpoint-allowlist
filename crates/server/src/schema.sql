@@ -287,7 +287,11 @@ CREATE TABLE IF NOT EXISTS remote_events (
   -- Made up by the computer that asks.
   device_id  text NOT NULL REFERENCES devices(id),
   id         text NOT NULL,
+  -- The rule that shows it. This follows when a rule is changed.
   rule_id    text NOT NULL REFERENCES remote_rules(id),
+  -- The rule that gave out the ticket. This never changes: the connection ends when
+  -- that rule does.
+  made_from  text NOT NULL REFERENCES remote_rules(id),
   gateway_id text NOT NULL REFERENCES devices(id),
   host       text NOT NULL,
   port       integer NOT NULL,
@@ -307,6 +311,7 @@ CREATE TABLE IF NOT EXISTS remote_events (
 );
 CREATE INDEX IF NOT EXISTS remote_events_rule ON remote_events (rule_id, asked_at);
 CREATE INDEX IF NOT EXISTS remote_events_open ON remote_events (device_id) WHERE ended_at IS NULL AND refused = '';
+CREATE INDEX IF NOT EXISTS remote_events_refused ON remote_events (device_id, asked_at) WHERE refused <> '';
 CREATE INDEX IF NOT EXISTS remote_events_age ON remote_events (last_seen);
 
 -- Which sites each computer visited, without saying who did.

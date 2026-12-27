@@ -26,6 +26,10 @@ use crate::{
 /// A gateway that cannot report closes everything before this is over.
 const STALE: &str = "5 minutes";
 
+/// How many refusals of one computer are written down in an hour. Port and person are
+/// whatever the computer says, so it could fill the database with them.
+const MAX_REFUSALS: i64 = 60;
+
 /// Whether some rule of the same client names this computer as a gateway.
 pub async fn is_gateway(db: &PgPool, device: &str, client: &str) -> Result<bool> {
     let (is,): (bool,) = sqlx::query_as(
@@ -111,8 +115,15 @@ pub async fn connect(
     if request.id.len() != 32 || !request.id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bad("the request has a bad ID"));
     }
+    let mut tx = app.store.db.begin().await?;
+    // One at a time for each computer, or many at once could get past the limits.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('remote ' || $1, 0))")
+        .bind(&caller.device)
+        .execute(&mut *tx)
+        .await?;
     // Only a rule of the computer's own group counts, and only a gateway of the same
-    // client, whatever the rule says.
+    // client, whatever the rule says. The rule cannot change until the ticket is written
+    // down.
     let way: Option<Way> = sqlx::query_as(
         "SELECT r.body, d.public_key AS key, (d.revoked_at IS NULL AND d.lab) AS good,
            CASE WHEN d.gateway_seen > now() - $4::text::interval THEN d.gateway_relays ELSE '{}' END AS relays,
@@ -123,14 +134,15 @@ pub async fn connect(
          FROM remote_rules r JOIN groups g ON g.id = r.group_id
            JOIN devices d ON d.id = r.body->>'gateway'
            JOIN groups h ON h.id = d.group_id AND h.client_id = g.client_id
-         WHERE r.id = $1 AND r.group_id = $2 AND r.revoked_at IS NULL AND g.lab AND d.id <> $3",
+         WHERE r.id = $1 AND r.group_id = $2 AND r.revoked_at IS NULL AND g.lab AND d.id <> $3
+         FOR SHARE OF r",
     )
     .bind(&request.rule)
     .bind(&caller.group)
     .bind(&caller.device)
     .bind(STALE)
     .bind(TICKET_LASTS as f64)
-    .fetch_optional(&app.store.db)
+    .fetch_optional(&mut *tx)
     .await?;
     let way = way.ok_or_else(|| forbidden("no rule allows this"))?;
     let rule = way.body.0;
@@ -149,11 +161,13 @@ pub async fn connect(
     // The same refusal once a minute is enough.
     let added = sqlx::query(
         "INSERT INTO remote_events
-           (device_id, id, rule_id, gateway_id, host, port, person, sid, program, refused)
-         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10
-         WHERE $10 = '' OR NOT EXISTS (SELECT 1 FROM remote_events e
-           WHERE e.rule_id=$3 AND e.device_id=$1 AND e.port=$6 AND e.sid=$8 AND e.refused=$10
-             AND e.asked_at > now() - interval '1 minute')
+           (device_id, id, rule_id, made_from, gateway_id, host, port, person, sid, program, refused)
+         SELECT $1,$2,$3,$3,$4,$5,$6,$7,$8,$9,$10
+         WHERE $10 = '' OR (NOT EXISTS (SELECT 1 FROM remote_events e
+             WHERE e.rule_id=$3 AND e.device_id=$1 AND e.port=$6 AND e.sid=$8 AND e.refused=$10
+               AND e.asked_at > now() - interval '1 minute')
+           AND (SELECT count(*) FROM remote_events e WHERE e.device_id=$1 AND e.refused <> ''
+               AND e.asked_at > now() - interval '1 hour') < $11)
          ON CONFLICT DO NOTHING",
     )
     .bind(&caller.device)
@@ -166,8 +180,10 @@ pub async fn connect(
     .bind(clean(&request.sid, 200))
     .bind(clean(&request.program, 1024))
     .bind(refused)
-    .execute(&app.store.db)
+    .bind(MAX_REFUSALS)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     let Some(relay) = relay.filter(|_| refused.is_empty()) else {
         return Err(forbidden(refused));
     };
@@ -244,10 +260,10 @@ pub async fn gateway(
                sent = greatest(e.sent, t.sent), received = greatest(e.received, t.received)
            FROM report t
            WHERE e.gateway_id = $1 AND e.id = t.id AND e.refused = '' AND e.ended_at IS NULL
-           RETURNING e.id, e.rule_id, e.device_id, e.port, e.asked_at)
+           RETURNING e.id, e.made_from, e.device_id)
          SELECT done.id FROM done
-           JOIN remote_rules r ON r.id = done.rule_id AND r.revoked_at IS NULL
-             AND r.body->>'gateway' = $1 AND r.created_at <= done.asked_at
+           JOIN remote_rules r ON r.id = done.made_from AND r.revoked_at IS NULL
+             AND r.body->>'gateway' = $1
            JOIN devices d ON d.id = done.device_id AND d.revoked_at IS NULL
              AND d.group_id = r.group_id",
     )

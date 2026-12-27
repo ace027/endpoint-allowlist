@@ -1,7 +1,9 @@
 //! Tickets for access without a VPN: who gets one, and what takes it away again.
 
+use std::time::Duration;
+
 use chrono::Utc;
-use e2e::{Admin, RawComputer, Server};
+use e2e::{Admin, RawComputer, Server, until};
 use proto::{
     random_hex,
     remote::{
@@ -264,6 +266,80 @@ async fn taking_access_away_ends_connections() {
     assert_eq!(answer.close, [fourth]);
     let (status, _) = caller.call(PATH_CONNECT, &ask(&id, 443)).await;
     assert_eq!(status, 401);
+}
+
+/// A ticket that is given out while its rule is being changed is still one of the old
+/// rule's.
+#[tokio::test]
+async fn a_change_ends_tickets_given_out_meanwhile() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Laptops", true).await;
+    let token = admin.token(&group, 2).await;
+    let caller = server.raw_computer(&token, true).await;
+    let gateway = server.raw_computer(&token, true).await;
+    let id = save(&admin, &group, rule(&gateway.id), None).await;
+    waits(&gateway, vec![]).await;
+
+    // The change has begun, and waits for its turn.
+    let mut turn = server.db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM groups WHERE id=$1 FOR UPDATE")
+        .bind(&group)
+        .execute(&mut *turn)
+        .await
+        .unwrap();
+    let mut other = rule(&gateway.id);
+    other["host"] = json!("other.corp.example");
+    other["people"] = json!(["CORP\\bob"]);
+    let change = save(&admin, &group, other, Some(&id));
+    let meanwhile = async {
+        until("the change waits", Duration::from_secs(10), async || {
+            let (waits,): (bool,) = sqlx::query_as(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock')",
+            )
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+            waits
+        })
+        .await;
+        let answer = ticket(&caller, &id).await;
+        turn.commit().await.unwrap();
+        let key = server.app.store.key.public();
+        key.open_paper::<Ticket>(&answer.ticket).unwrap().id
+    };
+    let (new, old) = tokio::join!(change, meanwhile);
+    for _ in 0..2 {
+        let answer = waits(&gateway, vec![report(&old, false)]).await;
+        assert_eq!(answer.close, std::slice::from_ref(&old));
+    }
+    // The new rule's page still shows it.
+    let events = admin.get(&format!("remote/{new}/events")).await;
+    assert_eq!(events[0]["host"], "files.corp.example");
+}
+
+#[tokio::test]
+async fn a_computer_cannot_fill_the_list_of_refusals() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Laptops", true).await;
+    let token = admin.token(&group, 2).await;
+    let caller = server.raw_computer(&token, true).await;
+    let gateway = server.raw_computer(&token, true).await;
+    let id = save(&admin, &group, rule(&gateway.id), None).await;
+    for port in 1000..1100 {
+        let mut request = ask(&id, port);
+        request.sid = format!("S-1-{port}");
+        refused(&caller, &request).await;
+    }
+    let events = admin.get(&format!("remote/{id}/events")).await;
+    assert_eq!(events.as_array().unwrap().len(), 60);
+    // What is allowed still works, and is written down.
+    waits(&gateway, vec![]).await;
+    ticket(&caller, &id).await;
+    let events = admin.get(&format!("remote/{id}/events")).await;
+    assert_eq!(events.as_array().unwrap().len(), 61);
 }
 
 #[tokio::test]
