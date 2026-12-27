@@ -204,6 +204,62 @@ async fn web_rules_refuse_websites() {
     let person = seen[0]["person"].as_str().unwrap();
     let me = std::env::var("USERNAME").unwrap();
     assert!(person.ends_with(&me), "{person}");
+    let count = async || {
+        let seen = events(&id).await;
+        let mut chrome = seen.iter().filter(|event| {
+            event["host"] == "example.com"
+                && event["program"].as_str().unwrap().ends_with("chrome.exe")
+        });
+        chrome
+            .next()
+            .map_or(0, |event| event["count"].as_u64().unwrap())
+    };
+    let mut before = count().await;
+    for options in [&["--disable-quic"][..], &[][..]] {
+        // Four at a time, each with its own profile and log.
+        let quic: Vec<bool> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..4)
+                .map(|n| {
+                    scope.spawn(move || {
+                        let log = std::env::temp_dir().join(format!("net{n}.json"));
+                        let _ = std::fs::remove_file(&log);
+                        let log_to = format!("--log-net-log={}", log.display());
+                        let mut options = options.to_vec();
+                        options.push(&log_to);
+                        let page = browse_with("https://example.com/", &options);
+                        assert!(page.contains("Example Domain"));
+                        let text = std::fs::read_to_string(&log).unwrap();
+                        let net: Value = serde_json::from_str(&text).unwrap();
+                        let kinds = &net["constants"]["logEventTypes"];
+                        let times = |kind: &str| {
+                            assert!(kinds[kind].is_number(), "{kind}");
+                            let all = net["events"].as_array().unwrap().iter();
+                            all.filter(|event| {
+                                event["type"] == kinds[kind]
+                                    && event["params"].to_string().contains("example.com")
+                            })
+                            .count()
+                        };
+                        let (quic, h2) = (times("QUIC_SESSION"), times("HTTP2_SESSION"));
+                        println!("  DIAG quic {quic} h2 {h2}");
+                        h2 == 0 && quic > 0
+                    })
+                })
+                .collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        let after = count().await;
+        let ordinary = quic.iter().filter(|quic| !**quic).count() as u64;
+        println!(
+            "  DIAG {options:?} ordinary {ordinary} seen {}",
+            after - before
+        );
+        assert!(
+            after - before >= ordinary,
+            "ordinary visits that nobody saw"
+        );
+        before = after;
+    }
     let sites = admin.get(&format!("groups/{}/sites", lab.group)).await;
     let mut all = sites.as_array().unwrap().iter();
     assert!(all.any(|site| site["site"] == "example.com"), "{sites}");
