@@ -7,6 +7,7 @@ pub mod audit;
 pub mod dangers;
 mod device_api;
 mod error;
+mod remote;
 pub mod rule_sets;
 mod sites;
 pub mod sorter;
@@ -21,7 +22,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use proto::wire;
+use proto::{remote as calls, wire};
 use serde_json::{Value, json};
 use tower_http::{
     compression::{CompressionLayer, CompressionLevel},
@@ -39,6 +40,8 @@ pub struct App {
     pub secure_cookies: bool,
     /// The most sites one client may bring in for sorting in a day.
     pub sites_per_client: i64,
+    /// The host and port of each relay for access without a VPN.
+    pub relays: Vec<String>,
 }
 
 const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
@@ -65,6 +68,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/healthz", get(health))
         .route(wire::PATH_ENROLL, post(device_api::enroll))
         .route(wire::PATH_CHECKIN, post(device_api::checkin))
+        .route(calls::PATH_CONNECT, post(remote::connect))
+        .route(calls::PATH_GATEWAY, post(remote::gateway))
         .nest("/admin/api", admin_api::routes())
         .route(
             "/",

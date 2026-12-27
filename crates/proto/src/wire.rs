@@ -345,6 +345,9 @@ pub struct CheckinResponse {
     /// Not there if the computer has everything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dangers: Option<DangersChange>,
+    /// Whether some rule makes this computer a gateway. See `remote`.
+    #[serde(default)]
+    pub gateway: bool,
     pub poll_seconds: u64,
 }
 
