@@ -487,7 +487,9 @@ the hosts file, so people use the same names as in the office.
   system which program and person is behind each connection, and refuses if it cannot
   tell. On Windows it needs the driver for this.
 - **Fences and network rules look at the service's real address**, not at the one inside
-  the computer. What they refuse is reported as usual. Rules for websites do not look at
+  the computer. What they refuse is reported as usual. A fence that allows only some
+  addresses has to list both: the service's, and the one inside the computer that `status`
+  shows. Rules for websites do not look at
   these connections again.
 - The names never lead away from the allowlist server or a relay. The agent takes its
   lines out of the hosts file when it stops, when it is removed, and first of all when it

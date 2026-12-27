@@ -177,10 +177,14 @@ async fn fences_and_network_rules_count_on_the_way_to_a_service() {
     let inner = one.to_str().unwrap();
     expect(&two, &["start", inner, "talk", talk[1]], REFUSED).await;
     fence["programs"] = json!([{"sha256": one_hash}]);
+    // The first step goes to the address inside, which is not for free.
     fence["network"] = json!({"only": [service.to_string()]});
-    save("fences", &fence, Some(&fenced)).await;
+    let fenced = save("fences", &fence, Some(&fenced)).await;
     turns(&two, talk, WORKED).await;
-    expect(&one, talk, WORKED).await;
+    expect(&one, talk, REFUSED).await;
+    fence["network"] = json!({"only": [service.to_string(), address]});
+    save("fences", &fence, Some(&fenced)).await;
+    turns(&one, talk, WORKED).await;
 
     println!("Gone with the rule");
     admin.post(&format!("remote/{id}/revoke"), json!({})).await;
