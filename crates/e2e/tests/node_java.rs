@@ -276,6 +276,8 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     assert_ne!(shell.run("node.exe loads.js"), RAN);
     assert_ne!(shell.run("node.exe dotted.js"), RAN);
     fs::rename(&elsewhere, &helper).unwrap();
+    // What npm opens makes for a long list, and the next one waits behind it.
+    everything_reported(&lab).await;
     lab.learn_postgres().await;
     for seen in ["\\good.js", "\\goodbin", "\\good.jar", "\\Good.java"] {
         lab.sees(seen).await;
