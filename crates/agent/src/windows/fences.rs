@@ -54,7 +54,7 @@ use super::{
     network, storage,
 };
 use crate::{
-    commands, java,
+    commands,
     judge::Judge,
     names::{self, Drives},
     os,
@@ -708,6 +708,12 @@ fn running() -> Vec<(u64, u64)> {
     found
 }
 
+/// Whether this library is Java itself. `recorded` is the name that its maker gave it.
+pub fn is_java(file: &str, recorded: &str) -> bool {
+    const LIBRARY: &str = "jvm.dll";
+    file.eq_ignore_ascii_case(LIBRARY) || recorded.eq_ignore_ascii_case(LIBRARY)
+}
+
 /// Whether the process has loaded Java's library.
 fn has_java(process: u64) -> bool {
     // SAFETY: the snapshot is owned here, and the entry knows its own size.
@@ -727,7 +733,7 @@ fn has_java(process: u64) -> bool {
         while more != 0 {
             let length = entry.szModule.iter().position(|unit| *unit == 0);
             let name = &entry.szModule[..length.unwrap_or(entry.szModule.len())];
-            if java::is_library(&String::from_utf16_lossy(name), "") {
+            if is_java(&String::from_utf16_lossy(name), "") {
                 return true;
             }
             more = Module32NextW(snapshot.as_raw_handle(), &mut entry);

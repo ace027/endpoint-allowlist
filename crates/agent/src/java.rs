@@ -125,12 +125,6 @@ fn class(name: &str) -> Command {
     )
 }
 
-/// Whether this library is Java itself. `recorded` is the name that its maker gave it.
-pub fn is_library(file: &str, recorded: &str) -> bool {
-    const LIBRARY: &str = "jvm.dll";
-    file.eq_ignore_ascii_case(LIBRARY) || recorded.eq_ignore_ascii_case(LIBRARY)
-}
-
 /// Programs with Java inside, such as the compiler, run nothing but classes, which get
 /// checked.
 pub fn read_tool(arguments: Option<&str>) -> Command {

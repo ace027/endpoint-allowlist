@@ -411,7 +411,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         && path
             .as_ref()
             .and_then(|path| path.file_name())
-            .is_some_and(|name| java::is_library(&name.to_string_lossy(), recorded));
+            .is_some_and(|name| fences::is_java(&name.to_string_lossy(), recorded));
     let (may_go_on, about) = if is_java {
         answer_java(shared, &judge, question)
     } else {

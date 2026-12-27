@@ -119,11 +119,13 @@ pub fn becomes(host: u32) {
     }
     // SAFETY: always safe to call.
     let process = unsafe { PsGetCurrentProcessId() } as usize;
-    // Fails when the entry goes to another process. Then the agent is asked again, and
-    // it knows.
-    let _ = slot(process).process.fetch_update(SeqCst, SeqCst, |entry| {
-        (entry >> 32 == process as u64).then_some(entry | u64::from(host))
-    });
+    let slot = &slot(process).process;
+    let entry = slot.load(SeqCst);
+    if entry >> 32 == process as u64 {
+        // Fails when somebody else changes the entry. What the agent says from now on has
+        // this host in it already.
+        let _ = slot.compare_exchange(entry, entry | u64::from(host), SeqCst, SeqCst);
+    }
 }
 
 /// The same for the process that is running now. If it started while no agent
