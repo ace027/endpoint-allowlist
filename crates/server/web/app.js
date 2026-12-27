@@ -115,6 +115,7 @@ const pages = {
   requests: { title: "Requests", draw: requests },
   groups: { title: "Groups", draw: groups },
   computers: { title: "Computers", draw: computers },
+  dangers: { title: "Dangerous sites", draw: dangers, shown: () => me.role },
   audit: { title: "Audit log", draw: auditLog },
   people: { title: "People", draw: people, shown: () => me.role === "admin" },
 };
@@ -672,10 +673,11 @@ async function webPage(group, rule) {
     button(group.name, () => go("groups", group.id), "quiet"),
     el("h1", {}, rule.body.name),
     el("p", { className: "lead" }, rule.body.action === "allow" ? "This rule allows sites, so it has nothing to record." : "What this rule blocked, or would have blocked, in the last 30 days. Things that a later change allows are left out. One visit can make several connections."),
-    table(["Site", "By", "Result", "Computers", "Connections", "Last"], events.map((e) => [
+    table(["Site", "By", "Result", "Computers", "Connections", "Last", ""], events.map((e) => [
       [el("span", { className: "path" }, e.host), el("span", { className: "sub" }, e.category ? categoryName(e.category) : "Unsorted")],
       [e.person || "Unknown user", el("span", { className: "sub" }, e.program)],
-      e.blocked ? tag("Blocked", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen)]),
+      e.blocked ? tag("Blocked", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen),
+      e.category === "dangerous" && can("admin", "") && button("Allow for every client", () => allowDanger(e.host))]),
     "Nothing so far."),
   ];
 }
@@ -690,6 +692,31 @@ async function sitesPage(group) {
       el("span", { className: "path" }, s.site), s.internal ? "Own network" : s.category ? categoryName(s.category) : tag("Unsorted", "warn"), s.devices, s.count, date(s.last_seen),
       can("approver") && button("New rule", () => editWeb(`groups/${group.id}`, null, [s.site]))]),
     "No visits so far. Computers report them only while the group has a web rule."),
+  ];
+}
+
+// ---- dangerous sites ----
+
+async function allowDanger(name = "") {
+  const answer = await ask("Allow a site for every client?",
+    "It then no longer counts as dangerous, for any client. Rules that block it by its name or another category still do. Other names under it that are on the list stay dangerous.",
+    [["name", "Site, such as example.com", { maxLength: 253, value: name }], ["reason", "Why it is safe", { maxLength: 300 }]], "Allow for every client");
+  if (!answer) return;
+  const host = answer.name.trim().toLowerCase().replace(/^[a-z]+:\/\//, "").replace(/\/.*$/, "");
+  act(() => api("dangers", { name: host, reason: answer.reason }), "Allowed for every client. Computers get it at their next check-in.");
+}
+
+async function dangers() {
+  const { state, exceptions } = await api("dangers");
+  return [
+    el("div", { className: "bar" }, el("h1", {}, "Dangerous sites"), can("admin", "") && button("Allow a site", () => allowDanger())),
+    el("p", { className: "lead" }, `Fake sign-in pages and other traps, from downloaded lists. ${state}`),
+    el("p", { className: "lead" }, "Lists make mistakes. These sites do not count as dangerous for any client, whatever a list says."),
+    table(["Site", "Why", "Allowed by", "When", ""], exceptions.map((e) => [
+      [el("span", { className: "path" }, e.name), !e.on_a_list && el("span", { className: "sub" }, "Not on a list now")], e.reason, e.created_by, date(e.created_at),
+      can("admin", "") && button("Remove", async () => {
+        if (await ask(`Stop allowing ${e.name}?`, "If a list has it, it counts as dangerous again for every client.", [], "Remove")) act(() => api(`dangers/${encodeURIComponent(e.name)}/revoke`, {}), "Removed. Computers get it at their next check-in.");
+      })]), "No site is allowed here yet."),
   ];
 }
 

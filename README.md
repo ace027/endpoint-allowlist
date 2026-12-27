@@ -348,8 +348,12 @@ name stands for everything under it too.
   then only what changed. They decide on their own, so the first visit is blocked too.
   A list of 400,000 names takes about 3 MB on each.
 - A site can be on the list and have another category as well. Rules for either count,
-  and blocking wins. A rule that allows the site by its name still opens it, which is
-  how to put a mistake in a list right.
+  and blocking wins. A rule that allows the site by its name still opens it.
+- To put a mistake in a list right for all clients at once, allow the site on the page
+  "Dangerous sites". Only staff who are admins for all clients can do that, and the
+  service's audit log keeps who did it and why. It takes just that name off the list,
+  with and without `www.`. Other names under it stay dangerous, and a client's own rule
+  that blocks the site still does.
 - Left out are addresses, and names that many others have their sites under, such as
   `github.io`.
 - A list is not used if it is empty, is no list, or has over 2,000,000 names. If it
@@ -375,7 +379,7 @@ used about 60 MB of memory. Of the million most visited sites (Tranco's list) it
 as a whole: none of the first 100, 4 of the first 1,000, 13 of the first 10,000 and 67 of
 the first 100,000. Some may be there for good reason, but `nflxvideo.net` (Netflix) and
 `amazon.ie` are plain mistakes, and it also has link shorteners such as `bit.ly`. So let a
-rule only watch at first, and allow such sites by name. The lists of abuse.ch (URLhaus, ThreatFox) are free only for
+rule only watch at first, and allow such sites for all clients. The lists of abuse.ch (URLhaus, ThreatFox) are free only for
 uses that make no money.
 
 **What is kept:** for a group with a web rule, which sites each computer visited and

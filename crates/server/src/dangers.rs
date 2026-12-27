@@ -13,7 +13,14 @@ use proto::{
     wire::{DangersChange, DangersSeen},
 };
 use reqwest::{Client, StatusCode, header};
-use sqlx::{PgConnection, PgPool};
+use serde::Serialize;
+use serde_json::json;
+use sqlx::{PgConnection, PgExecutor, PgPool};
+
+use crate::{
+    audit::{self, SERVICE},
+    error::{bad, missing},
+};
 
 /// How many changes a computer gets at once.
 const PAGE: usize = 50_000;
@@ -210,6 +217,28 @@ impl Dangers {
     }
 }
 
+/// What an exception for a name takes off the lists. Lists often have a site once more
+/// with `www.` in front. Other names under it stay, because a site that everybody may
+/// use can still have traps under it.
+fn taken_off(name: &str) -> [i64; 2] {
+    [web::mark(name), web::mark(&format!("www.{name}"))]
+}
+
+async fn exceptions(db: impl PgExecutor<'_>) -> sqlx::Result<BTreeSet<i64>> {
+    let names: Vec<(String,)> = sqlx::query_as("SELECT name FROM danger_exceptions")
+        .fetch_all(db)
+        .await?;
+    Ok(names.iter().flat_map(|(name,)| taken_off(name)).collect())
+}
+
+/// What the lists have, whatever was taken off here.
+async fn published(db: impl PgExecutor<'_>) -> sqlx::Result<BTreeSet<i64>> {
+    let lists: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT marks FROM danger_sources")
+        .fetch_all(db)
+        .await?;
+    Ok(lists.iter().flat_map(|(raw,)| unpack(raw)).collect())
+}
+
 /// Puts all lists together, and notes what is new and what is gone.
 async fn merge(db: &mut PgConnection) -> Result<()> {
     // One at a time, so that a higher generation never shows before a lower one.
@@ -217,11 +246,9 @@ async fn merge(db: &mut PgConnection) -> Result<()> {
         sqlx::query_as("SELECT generation + 1 FROM dangers_state FOR UPDATE")
             .fetch_one(&mut *db)
             .await?;
-    let lists: Vec<(Vec<u8>,)> = sqlx::query_as("SELECT marks FROM danger_sources")
-        .fetch_all(&mut *db)
-        .await?;
-    let all: BTreeSet<i64> = lists.iter().flat_map(|(raw,)| unpack(raw)).collect();
-    let all: Vec<i64> = all.into_iter().collect();
+    let published = published(&mut *db).await?;
+    let exceptions = exceptions(&mut *db).await?;
+    let all: Vec<i64> = published.difference(&exceptions).copied().collect();
     let gone = sqlx::query(
         "UPDATE dangers d SET listed = false, generation = $2, changed_at = now()
          WHERE listed AND NOT EXISTS
@@ -332,6 +359,129 @@ pub async fn forget_old(db: &PgPool) -> crate::error::Result<()> {
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[derive(Serialize)]
+pub struct Exception {
+    name: String,
+    reason: String,
+    created_by: String,
+    created_at: DateTime<Utc>,
+    /// Whether it still makes a difference.
+    on_a_list: bool,
+}
+
+pub async fn list_exceptions(db: &PgPool) -> crate::error::Result<Vec<Exception>> {
+    let published = published(db).await?;
+    let rows: Vec<(String, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT name, reason, created_by, created_at FROM danger_exceptions ORDER BY name",
+    )
+    .fetch_all(db)
+    .await?;
+    let rows = rows.into_iter();
+    let all = rows.map(|(name, reason, created_by, created_at)| Exception {
+        on_a_list: taken_off(&name).iter().any(|mark| published.contains(mark)),
+        name,
+        reason,
+        created_by,
+        created_at,
+    });
+    Ok(all.collect())
+}
+
+/// Takes a name off the lists for all clients. A client's own rules about the site still
+/// count.
+pub async fn add_exception(
+    db: &PgPool,
+    actor: &str,
+    name: &str,
+    reason: &str,
+) -> crate::error::Result<()> {
+    let name = web::host(name.trim())
+        .filter(|name| web::site(name).is_some())
+        .ok_or_else(|| bad("write a site such as example.com, without https://"))?;
+    let reason = reason.trim();
+    if reason.is_empty() || reason.chars().count() > 300 || reason.chars().any(char::is_control) {
+        return Err(bad("say why, in at most 300 characters and on one line"));
+    }
+    let mut tx = db.begin().await?;
+    let published = published(&mut *tx).await?;
+    let is_on = |name: &str| published.contains(&web::mark(name));
+    if !taken_off(&name).iter().any(|mark| published.contains(mark))
+        && let Some(above) = web::covered_by(&name).skip(1).find(|above| is_on(above))
+    {
+        return Err(bad(format!(
+            "the list has {above}, which stands for {name} as well. Allow {above} here, or only \
+             {name} with a rule in the group"
+        )));
+    }
+    let added = sqlx::query(
+        "INSERT INTO danger_exceptions (name, reason, created_by) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&name)
+    .bind(reason)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await?;
+    if added.rows_affected() == 0 {
+        return Err(bad("that site is allowed already"));
+    }
+    merge(&mut tx).await?;
+    let detail = json!({ "reason": reason });
+    audit::record(&mut tx, SERVICE, actor, "dangerous.allow", &name, detail).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn remove_exception(db: &PgPool, actor: &str, name: &str) -> crate::error::Result<()> {
+    let mut tx = db.begin().await?;
+    let gone = sqlx::query("DELETE FROM danger_exceptions WHERE name = $1")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    if gone.rows_affected() == 0 {
+        return Err(missing("that site is not allowed here"));
+    }
+    merge(&mut tx).await?;
+    let detail = json!({});
+    audit::record(
+        &mut tx,
+        SERVICE,
+        actor,
+        "dangerous.allow.remove",
+        name,
+        detail,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Those of the hosts that an exception opened since. A name that only left the lists
+/// does not count, because the visit was to a dangerous site at the time.
+pub async fn opened_since<'a>(
+    db: &PgPool,
+    hosts: impl Iterator<Item = &'a str> + Clone,
+) -> crate::error::Result<BTreeSet<&'a str>> {
+    let exceptions = exceptions(db).await?;
+    let marks: Vec<i64> = hosts
+        .clone()
+        .flat_map(|host| web::covered_by(host).map(web::mark))
+        .collect();
+    let listed: Vec<(i64,)> =
+        sqlx::query_as("SELECT mark FROM dangers WHERE listed AND mark = ANY($1)")
+            .bind(marks)
+            .fetch_all(db)
+            .await?;
+    let listed: BTreeSet<i64> = listed.into_iter().map(|(mark,)| mark).collect();
+    let is_in = |host, set: &BTreeSet<i64>| {
+        let mut names = web::covered_by(host);
+        names.any(|name| set.contains(&web::mark(name)))
+    };
+    Ok(hosts
+        .filter(|host| is_in(host, &exceptions) && !is_in(host, &listed))
+        .collect())
 }
 
 /// Tells an admin what the list is worth now.
