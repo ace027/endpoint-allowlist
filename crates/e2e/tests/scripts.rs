@@ -7,91 +7,18 @@
 use std::{
     fs,
     io::Write,
-    path::Path,
-    process::{Child, Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
-use e2e::{Lab, Server, until};
+use e2e::{
+    Lab, Server,
+    shell::{PATIENCE, RAN, Shell, wait},
+    until,
+};
 
-const PATIENCE: Duration = Duration::from_secs(60);
 const POWERSHELLS: [&str; 2] = ["powershell.exe", "pwsh.exe"];
 const PLAIN: &str = "-NoProfile -ExecutionPolicy Bypass";
-/// What every script here exits with when it runs.
-const RAN: Option<i32> = Some(7);
-
-/// Works inside one folder, so that scripts can be named without a path.
-struct Shell<'a>(&'a Path);
-
-impl Shell<'_> {
-    fn command(&self, line: &str) -> Command {
-        use std::os::windows::process::CommandExt;
-        let (program, arguments) = line.split_once(' ').unwrap_or((line, ""));
-        let local = self.0.join(program);
-        let program = if local.is_file() {
-            local
-        } else {
-            program.into()
-        };
-        let mut command = Command::new(program);
-        command.raw_arg(arguments).current_dir(self.0);
-        // Set by PowerShell 7 for itself, and wrong for the older one.
-        command.env_remove("PSModulePath").stdin(Stdio::null());
-        command
-    }
-
-    /// The exit code, or `None` when Windows refused to start the program.
-    fn run(&self, line: &str) -> Option<i32> {
-        let started = self.command(line).stdout(Stdio::null()).spawn();
-        let mut child = match started {
-            Ok(child) => child,
-            Err(error) if error.raw_os_error() == Some(5) => return None,
-            Err(error) => panic!("{line}: {error}"),
-        };
-        wait(&mut child, line)
-    }
-
-    fn must_run(&self, line: &str) {
-        assert_eq!(self.run(line), RAN, "{line}");
-        println!("  ran: {}", &line[..line.len().min(100)]);
-    }
-
-    fn must_not_run(&self, line: &str) {
-        let code = self.run(line);
-        assert_ne!(code, RAN, "{line}");
-        println!("  refused with {code:?}: {}", &line[..line.len().min(100)]);
-    }
-
-    fn write(&self, name: &str, contents: &str) {
-        fs::write(self.0.join(name), contents).unwrap();
-    }
-
-    fn works(&self, line: &str) -> String {
-        let output = self.command(line).output().unwrap();
-        let shown = String::from_utf8_lossy(&output.stdout).into_owned();
-        let errors = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{line}: {shown}{errors}");
-        shown
-    }
-}
-
-/// A program that shows a window instead of ending is stopped after a while.
-fn wait(child: &mut Child, line: &str) -> Option<i32> {
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            return status.code();
-        }
-        if started.elapsed() > PATIENCE {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            println!("  still open after a minute: {line}");
-            return Some(-1);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// An HTA cannot set an exit code, so it leaves a file behind.
 fn hta(name: &str) -> String {
     format!(

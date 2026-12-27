@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 8;
+pub const ABI_VERSION: u32 = 9;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -130,12 +130,13 @@ pub const HOST_COMMAND_PROMPT: u32 = 1;
 pub const HOST_POWERSHELL: u32 = 2;
 pub const HOST_SCRIPT_HOST: u32 = 4;
 pub const HOST_HTML_APPLICATION: u32 = 8;
+pub const HOST_PYTHON: u32 = 16;
 
 const HTML: u32 = HOST_HTML_APPLICATION;
 const SCRIPT: u32 = HOST_SCRIPT_HOST | HOST_HTML_APPLICATION;
 
 /// The endings of the files that each host runs, in lower case.
-const SCRIPTS: [(&str, u32); 20] = [
+const SCRIPTS: [(&str, u32); 31] = [
     ("bat", HOST_COMMAND_PROMPT),
     ("cmd", HOST_COMMAND_PROMPT),
     ("ps1", HOST_POWERSHELL),
@@ -157,6 +158,20 @@ const SCRIPTS: [(&str, u32); 20] = [
     ("hta", HTML),
     ("htm", HTML),
     ("html", HTML),
+    ("py", HOST_PYTHON),
+    ("pyw", HOST_PYTHON),
+    ("pyc", HOST_PYTHON),
+    ("pyz", HOST_PYTHON),
+    ("pyzw", HOST_PYTHON),
+    // Python runs the lines that begin with "import" in the first, and takes the places
+    // to look for modules from both.
+    ("pth", HOST_PYTHON),
+    ("_pth", HOST_PYTHON),
+    // Archives with modules. The last one is a program with such an archive at its end.
+    ("zip", HOST_PYTHON),
+    ("egg", HOST_PYTHON),
+    ("whl", HOST_PYTHON),
+    ("exe", HOST_PYTHON),
 ];
 
 /// The hosts that would run a file with this name. A name can hold a second one
@@ -444,6 +459,8 @@ mod tests {
             (r"\a\b.ps1:zone", HOST_POWERSHELL),
             (r"\a\b.ps1::$DATA", HOST_POWERSHELL),
             (r"\a\b.vbs", HOST_SCRIPT_HOST | HOST_HTML_APPLICATION),
+            (r"\a\pip.EXE", HOST_PYTHON),
+            (r"\a\python313._pth", HOST_PYTHON),
             (r"\a.bat\b.txt", 0),
             (r"\a\bat", 0),
             (r"\a\b.ps1x", 0),
