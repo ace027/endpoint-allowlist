@@ -22,7 +22,7 @@ use windows_sys::{
     core::PWSTR,
 };
 
-use super::{install, pipe};
+use super::{install, pipe, rights};
 use crate::{
     os::wide,
     run::{Shared, keep_checking_in, log, log_to, start},
@@ -76,6 +76,12 @@ unsafe extern "system" fn main(_count: u32, _arguments: *mut PWSTR) {
     thread::spawn(move || {
         if let Err(error) = pipe::serve(&listening) {
             log(format!("commands are not available: {error:#}"));
+        }
+    });
+    let listening = shared.clone();
+    thread::spawn(move || {
+        if let Err(error) = rights::serve(&listening) {
+            log(format!("nobody can get administrator rights: {error:#}"));
         }
     });
     wait_for_stop(&shared);

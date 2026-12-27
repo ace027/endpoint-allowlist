@@ -10,5 +10,7 @@ pub mod known;
 pub mod network;
 mod people;
 pub mod pipe;
+pub mod rights;
 pub mod service;
 pub mod storage;
+mod temporary;

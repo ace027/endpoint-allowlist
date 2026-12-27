@@ -209,9 +209,23 @@ from getting updates. A wrong clock can break secure connections, so leave out
 
 ## Administrator rights for single programs
 
-**No computer starts anything this way yet.** The rules, the requests, the server and
-the admin screen are there. The Windows part that starts the program is still to be
-built.
+On Windows, anyone who is signed in can type:
+
+```
+"C:\Program Files\EndpointAllowlist\allowlist-agent.exe" admin "C:\path\setup.exe" --arguments "/quiet" --reason "new printer"
+```
+
+If a rule covers it, the program starts. If not, and there is a reason, an admin gets a
+request. There is no button or menu for this yet.
+
+- **The person's own account never gets the rights.** The program runs as an account
+  that is made for this one start and removed afterwards, with its own empty profile.
+  So it does not see the person's settings, mapped drives or saved passwords.
+- **It cannot start other programs** unless the rule says so.
+- **It runs from a place that the person cannot change.** If the person could change
+  the program or its folder, a copy of the program alone runs instead. A program that
+  needs the files next to it then fails, and has to be installed properly first.
+- Programs on network shares have to be copied to the computer first.
 
 An elevation rule lets people start one program with administrator rights, without
 having those rights themselves. A program is named by its SHA-256, or by its publisher

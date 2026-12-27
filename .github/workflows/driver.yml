@@ -65,7 +65,7 @@ jobs:
           cargo test --workspace --locked --test driver -- --ignored --nocapture; $tests = $LASTEXITCODE
           verifier.exe /query
           if ($scripts -or $fences -or $storage -or $network -or $rules -or $tests) { exit 1 }
-      # The last test installs the driver itself, so the hand-made service goes.
+      # These two install the driver themselves, so the hand-made service goes.
       - name: Test the installer and tamper protection
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
         run: |
@@ -73,5 +73,6 @@ jobs:
           Move-Item "$env:SystemRoot\System32\drivers\allowlist.sys" $env:ALLOWLIST_SIGNED_DRIVER
           sc.exe delete allowlist; if ($LASTEXITCODE) { exit 1 }
           cargo test --workspace --locked --test protection -- --ignored --nocapture; $tests = $LASTEXITCODE
+          cargo test --workspace --locked --test rights -- --ignored --nocapture; $rights = $LASTEXITCODE
           Get-Content "$env:ProgramFiles\EndpointAllowlist\data\agent.log" -ErrorAction SilentlyContinue
-          exit $tests
+          if ($tests -or $rights) { exit 1 }

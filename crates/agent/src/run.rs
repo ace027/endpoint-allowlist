@@ -39,6 +39,8 @@ pub struct Shared {
     pub storage: crate::windows::storage::Storage,
     #[cfg(windows)]
     pub network: crate::windows::network::Network,
+    #[cfg(windows)]
+    pub rights: crate::windows::rights::Rights,
     /// When an unlock code runs out. Kept in memory only, so a restart always
     /// ends it.
     unlocked: Mutex<Option<Instant>>,
@@ -244,6 +246,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
         storage: Default::default(),
         #[cfg(windows)]
         network: Default::default(),
+        #[cfg(windows)]
+        rights: Default::default(),
         unlocked: Mutex::default(),
     });
     let watcher = shared.clone();
