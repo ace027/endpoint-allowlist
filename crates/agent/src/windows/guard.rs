@@ -121,6 +121,7 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
             connected: true,
             blocking: wants_blocking(&judge),
             protecting: shared.wants_protection(&judge),
+            version,
         };
         // Signers can decide who a fence is for, and are not known at first.
         let state = Some((version, wanted, shared.known.can_search()));

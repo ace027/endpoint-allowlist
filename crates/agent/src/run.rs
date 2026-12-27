@@ -57,6 +57,8 @@ pub struct Driver {
     pub connected: bool,
     pub blocking: bool,
     pub protecting: bool,
+    /// Of the policy that it has.
+    pub version: i64,
 }
 
 #[cfg(windows)]
@@ -174,8 +176,15 @@ impl Shared {
         } else {
             ("", "")
         };
+        // It can take a while until the driver knows every program that runs.
+        let policy = self
+            .judge()
+            .policy
+            .as_ref()
+            .map_or(0, |policy| policy.version);
+        let changing = driver.connected && driver.version != policy;
         Report {
-            driver: state.into(),
+            driver: format!("{state}{}", if changing { ", changing" } else { "" }),
             protection: protection.into(),
             error,
             #[cfg(windows)]
