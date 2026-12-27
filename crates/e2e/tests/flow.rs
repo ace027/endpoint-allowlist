@@ -144,11 +144,17 @@ async fn the_agent_refuses_changed_and_old_policies() {
     // The next check-in reports it and fetches a good copy.
     agent.ok(&["sync"]).await;
     assert_eq!(agent.exec(&game).await, BLOCKED);
+    let told = |computers: &serde_json::Value, which: &str| {
+        let text = computers[0][which].as_str().unwrap();
+        text.contains("not valid")
+    };
     let computers = admin.get("devices").await;
-    assert!(
-        computers[0]["last_error"]
-            .as_str()
-            .unwrap()
-            .contains("not valid")
-    );
+    assert!(told(&computers, "last_error") && told(&computers, "problem"));
+
+    // It says so only once, and the server keeps it.
+    agent.ok(&["sync"]).await;
+    let later = admin.get("devices").await;
+    assert_eq!(later[0]["last_error"], "");
+    assert!(told(&later, "problem"));
+    assert_eq!(later[0]["problem_at"], computers[0]["problem_at"]);
 }
