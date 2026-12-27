@@ -50,11 +50,16 @@ fn curl(address: &str) -> bool {
 
 /// The page as a real browser sees it.
 fn browse(address: &str) -> String {
+    browse_with(address, &[])
+}
+
+fn browse_with(address: &str, options: &[&str]) -> String {
     let profile = tempfile::tempdir().unwrap();
     let started = Instant::now();
     let mut browser = Command::new(CHROME)
         .args(["--headless=new", "--disable-gpu", "--no-first-run"])
         .args(["--timeout=20000", "--dump-dom"])
+        .args(options)
         .arg(format!("--user-data-dir={}", profile.path().display()))
         .arg(address)
         .stdout(Stdio::piped())
@@ -185,7 +190,9 @@ async fn web_rules_refuse_websites() {
     println!("A rule before blocking is on");
     let mut rule = json!({"name": "One site", "action": "deny", "sites": ["example.com"]});
     let id = save(&rule, None, "watching").await;
-    assert!(browse("https://example.com/").contains("Example Domain"));
+    // Rules that only watch miss visits over HTTP/3, and Chrome chooses freely.
+    let page = browse_with("https://example.com/", &["--disable-quic"]);
+    assert!(page.contains("Example Domain"));
     assert!(curl("https://www.example.com/"));
     expect(&["tls-slow", "example.com", &com], WORKED);
     expect(&["http", "example.com", &plain], WORKED);
