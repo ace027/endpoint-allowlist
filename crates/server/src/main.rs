@@ -1,4 +1,9 @@
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum_server::{Handle, tls_rustls::RustlsConfig};
@@ -77,6 +82,27 @@ async fn open(common: &Common, connections: u32) -> Result<Store> {
     Store::open(&common.database, key, connections).await
 }
 
+/// The same, but gives a database that starts together with the computer ten minutes to
+/// answer.
+async fn open_patiently(common: &Common, connections: u32) -> Result<Store> {
+    let started = Instant::now();
+    loop {
+        let error = match open(common, connections).await {
+            Ok(store) => return Ok(store),
+            Err(error) => error,
+        };
+        let silent = matches!(
+            error.downcast_ref(),
+            Some(sqlx::Error::PoolTimedOut | sqlx::Error::Io(_))
+        );
+        if !silent || started.elapsed() > Duration::from_secs(600) {
+            return Err(error);
+        }
+        tracing::warn!("no answer from the database yet: {error:#}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -122,7 +148,7 @@ async fn main() -> Result<()> {
                 );
             }
             let app = Arc::new(App {
-                store: open(&common, connections).await?,
+                store: open_patiently(&common, connections).await?,
                 poll_seconds: poll,
                 secure_cookies: tls.is_some(),
                 sites_per_client: sort_per_client,

@@ -16,12 +16,19 @@ if ("$($machine.Manufacturer) $($machine.Model)" -notmatch 'Virtual|VMware|KVM|Q
 }
 if (Test-Path $home_) { Stop-Here "$home_ is already there. Run Remove.cmd first." }
 
+# First, because Windows can ask for BitLocker's recovery key after any of the later
+# changes. Microsoft does not document these numbers: 1 is on, 3 and 4 are on the way there
+# and back, 5 is paused and 6 is locked.
+$locked = (New-Object -ComObject Shell.Application).NameSpace('C:').Self.ExtendedProperty('System.Volume.BitLockerProtection')
+if ($locked -in 1, 3, 4, 5, 6) {
+    Stop-Here 'Drive C: is encrypted with BitLocker or device encryption, or is still being decrypted. Turn that off in Settings, wait until it is done, and run Setup.cmd again. Do this BEFORE you turn off Secure Boot, or Windows can ask for a recovery key.'
+}
 $control = 'HKLM:\SYSTEM\CurrentControlSet\Control'
 if ((Get-ItemProperty "$control\SecureBoot\State" -ErrorAction SilentlyContinue).UEFISecureBootEnabled) {
     Stop-Here "Secure Boot is on, and Windows then refuses this test driver.`nShut the VM down, turn Secure Boot off in its settings, start it and run Setup.cmd again."
 }
-if ((Get-ItemProperty "$control\CI\Policy" -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState -eq 1) {
-    Stop-Here 'Smart App Control is on and would refuse these files. Turn it off in Windows Security, under App & browser control, and run Setup.cmd again.'
+if ((Get-ItemProperty "$control\CI\Policy" -ErrorAction SilentlyContinue).VerifiedAndReputablePolicyState -in 1, 2) {
+    Stop-Here 'Smart App Control is on, or is watching and can switch itself on later. It would refuse these files. Turn it off in Windows Security, under App & browser control, and run Setup.cmd again.'
 }
 $guard = Get-CimInstance Win32_DeviceGuard -Namespace root\Microsoft\Windows\DeviceGuard -ErrorAction SilentlyContinue
 if ($guard.SecurityServicesRunning -contains 2) {
@@ -41,10 +48,6 @@ Only go on if you can throw this machine away, and if you have a SNAPSHOT of it.
 }
 
 if ((Get-ItemProperty $control).SystemStartOptions -notmatch 'TESTSIGNING') {
-    $locked = (New-Object -ComObject Shell.Application).NameSpace('C:').Self.ExtendedProperty('System.Volume.BitLockerProtection')
-    if ($locked -in 1, 3, 5) {
-        Stop-Here 'Drive C: is encrypted with BitLocker, and the next step can make Windows ask for its recovery key. Turn off BitLocker or device encryption in Settings, wait until it is done, and run Setup.cmd again.'
-    }
     Invoke-Program bcdedit.exe /set testsigning on
     Stop-Here 'Test signing is on now. RESTART the virtual machine, and run Setup.cmd once more.'
 }

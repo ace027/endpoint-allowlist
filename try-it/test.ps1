@@ -40,6 +40,15 @@ for ($at = 0; $at -lt $rules.Count; $at += 500) {
     Send-Server "groups/$group/rules" @{ rules = @($rules[$at..[Math]::Min($at + 499, $rules.Count - 1)]) } | Out-Null
 }
 
+Write-Host 'A start of the computer where the database is slow'
+Stop-ScheduledTask $task
+Stop-Process -Name allowlist-server -ErrorAction SilentlyContinue
+Stop-Service $database -Force
+Start-ScheduledTask $task
+Start-Sleep 30
+Start-Service $database
+Wait-For 'the server to come back' 60 { try { Read-Server 'groups' | Out-Null; $true } catch { $false } }
+
 Write-Host 'Blocking'
 Send-Server "groups/$group/mode" @{ mode = 'enforce' } | Out-Null
 Wait-For 'the driver to block' 60 { (Get-Driver) -eq 'blocking' }
