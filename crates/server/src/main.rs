@@ -36,6 +36,11 @@ enum Command {
         #[arg(long, default_value = "policy-signing.key")]
         key: PathBuf,
     },
+    /// Print the public half of the signing key, which a relay needs.
+    ShowKey {
+        #[arg(long, default_value = "policy-signing.key")]
+        key: PathBuf,
+    },
     /// Create an admin, or replace their access token.
     SetAdmin {
         #[command(flatten)]
@@ -147,6 +152,11 @@ async fn main() -> Result<()> {
                 key.public().id()?,
                 path.display()
             );
+            Ok(())
+        }
+        Command::ShowKey { key } => {
+            let key = PrivateKey::load(&key).context("load the signing key")?;
+            println!("{}", hex::encode(key.public().to_der()?));
             Ok(())
         }
         Command::SetAdmin { common, name, role } => {
