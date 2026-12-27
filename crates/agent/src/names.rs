@@ -164,6 +164,11 @@ mod tests {
         ] {
             assert_eq!(is_pipe(name), expected, "{name}");
         }
+        assert!(is_on_share(r"\Device\Mup\server\share\a"));
+        assert!(is_on_share(
+            r"\device\mup\;LanmanRedirector\;Q:1\server\share\a"
+        ));
+        assert!(!is_on_share(r"\Device\MupA\server\share\a"));
     }
 
     #[test]

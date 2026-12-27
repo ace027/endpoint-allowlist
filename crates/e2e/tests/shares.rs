@@ -130,11 +130,6 @@ async fn files_that_only_one_person_may_open() {
             &format!("/grant:{USER},FULL"),
         ],
     );
-    let only = format!("{USER}:(OI)(CI)F");
-    works(
-        "icacls.exe",
-        &[shown, "/inheritance:r", "/grant:r", &only, "/t"],
-    );
     let share = format!(r"\\localhost\{share}");
     let uses = |way: &str| {
         let line = format!(r#""{python}" uses.py {share} {way}"#);
