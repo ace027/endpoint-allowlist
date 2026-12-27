@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 9;
+pub const ABI_VERSION: u32 = 10;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -62,8 +62,8 @@ pub const FLAG_LAST: u32 = 256;
 /// takes [`VISIT_PACKET_HEADER`] bytes. The driver only watches these, so the verdict
 /// changes nothing.
 pub const FLAG_PACKETS: u32 = 512;
-/// For [`ASK_SCRIPT`]: the name is not one of a script. Python runs an archive with any
-/// name, so only the contents tell.
+/// For [`ASK_SCRIPT`]: the name is not one of a script. Python and Java run archives
+/// with any name, so only the contents tell.
 pub const FLAG_ANY_NAME: u32 = 1024;
 
 /// A file is about to be mapped as executable code.
@@ -134,12 +134,20 @@ pub const HOST_POWERSHELL: u32 = 2;
 pub const HOST_SCRIPT_HOST: u32 = 4;
 pub const HOST_HTML_APPLICATION: u32 = 8;
 pub const HOST_PYTHON: u32 = 16;
+pub const HOST_NODE: u32 = 32;
+pub const HOST_JAVA: u32 = 64;
+/// Java's tools that load classes from places somebody names, such as the compiler.
+pub const HOST_JAVA_TOOL: u32 = 128;
+/// Java's own programs that run what somebody types.
+pub const HOST_JAVA_CONSOLE: u32 = 256;
+/// These also run files whose name does not tell.
+pub const HOSTS_ANY_NAME: u32 = HOST_PYTHON | HOST_JAVA | HOST_JAVA_TOOL | HOST_JAVA_CONSOLE;
 
 const HTML: u32 = HOST_HTML_APPLICATION;
 const SCRIPT: u32 = HOST_SCRIPT_HOST | HOST_HTML_APPLICATION;
 
 /// The endings of the files that each host runs, in lower case.
-const SCRIPTS: [(&str, u32); 31] = [
+const SCRIPTS: [(&str, u32); 38] = [
     ("bat", HOST_COMMAND_PROMPT),
     ("cmd", HOST_COMMAND_PROMPT),
     ("ps1", HOST_POWERSHELL),
@@ -152,7 +160,7 @@ const SCRIPTS: [(&str, u32); 31] = [
     ("psrc", HOST_POWERSHELL),
     ("vbs", SCRIPT),
     ("vbe", SCRIPT),
-    ("js", SCRIPT),
+    ("js", SCRIPT | HOST_NODE),
     ("jse", SCRIPT),
     ("wsf", SCRIPT),
     ("wsh", SCRIPT),
@@ -175,10 +183,21 @@ const SCRIPTS: [(&str, u32); 31] = [
     ("egg", HOST_PYTHON),
     ("whl", HOST_PYTHON),
     ("exe", HOST_PYTHON),
+    ("mjs", HOST_NODE),
+    ("cjs", HOST_NODE),
+    ("ts", HOST_NODE),
+    ("mts", HOST_NODE),
+    ("cts", HOST_NODE),
+    ("wasm", HOST_NODE),
+    // Java compiles these on the spot.
+    ("java", HOST_JAVA | HOST_JAVA_CONSOLE),
 ];
 
 /// The hosts that would run a file with this name. A name can hold a second one
 /// after a colon, for an extra data stream, and either one counts.
+///
+/// Node runs files without an ending too, and `package.json` tells it which file to run,
+/// whatever that one is called.
 pub fn hosts_of(name: &[u16]) -> u32 {
     const DOT: u16 = b'.' as u16;
     let is = |ending: &[u16], text: &str| {
@@ -190,10 +209,16 @@ pub fn hosts_of(name: &[u16]) -> u32 {
     let file = name.rsplit(|unit| *unit == u16::from(b'\\')).next();
     file.unwrap_or(name)
         .split(|unit| *unit == u16::from(b':'))
-        .filter(|part| part.contains(&DOT))
-        .filter_map(|part| part.rsplit(|unit| *unit == DOT).next())
-        .flat_map(|ending| SCRIPTS.iter().filter(move |(text, _)| is(ending, text)))
-        .fold(0, |hosts, (_, more)| hosts | more)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            if !part.contains(&DOT) || is(part, "package.json") {
+                return HOST_NODE;
+            }
+            let ending = part.rsplit(|unit| *unit == DOT).next().unwrap_or(part);
+            let mut known = SCRIPTS.iter().filter(|(text, _)| is(ending, text));
+            known.next().map_or(0, |(_, hosts)| *hosts)
+        })
+        .fold(0, |hosts, more| hosts | more)
 }
 
 /// One question. [`ASK_START`] adds a command line after it.
@@ -459,13 +484,18 @@ mod tests {
             (r"\a\Setup.BAT", HOST_COMMAND_PROMPT),
             (r"\a\b.txt.ps1", HOST_POWERSHELL),
             (r"\a\b.txt:c.ps1", HOST_POWERSHELL),
-            (r"\a\b.ps1:zone", HOST_POWERSHELL),
-            (r"\a\b.ps1::$DATA", HOST_POWERSHELL),
+            (r"\a\b.ps1:zone", HOST_POWERSHELL | HOST_NODE),
+            (r"\a\b.ps1::$DATA", HOST_POWERSHELL | HOST_NODE),
             (r"\a\b.vbs", HOST_SCRIPT_HOST | HOST_HTML_APPLICATION),
             (r"\a\pip.EXE", HOST_PYTHON),
             (r"\a\python313._pth", HOST_PYTHON),
             (r"\a.bat\b.txt", 0),
-            (r"\a\bat", 0),
+            (r"\a\bat", HOST_NODE),
+            (r"\a\b.mJs", HOST_NODE),
+            (r"\a\Package.json", HOST_NODE),
+            (r"\a\other.json", 0),
+            (r"\a\", 0),
+            (r"\a\X.java", HOST_JAVA | HOST_JAVA_CONSOLE),
             (r"\a\b.ps1x", 0),
             ("", 0),
         ] {

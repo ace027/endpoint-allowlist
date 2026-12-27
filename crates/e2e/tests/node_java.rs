@@ -1,0 +1,319 @@
+//! Scripts for Node and classes for Java, and ways of slipping one past, on a real
+//! Windows.
+//!
+//! This makes Windows block programs, so it runs only on a throwaway computer: it needs
+//! `ALLOWLIST_THROWAWAY_COMPUTER=yes`, the driver already loaded, Node, and a Java
+//! development kit at `JAVA_HOME_21_X64`.
+#![cfg(windows)]
+
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use e2e::{
+    Lab, Server,
+    shell::{PATIENCE, RAN, Shell},
+    until,
+};
+
+const HELPER: &str = r#"{"main": "evil.txt"}"#;
+const EXITS: &str = "process.exit(7)";
+/// Reads what is no script.
+const READS: &str = "const fs = require('fs')
+for (const name of ['evil.txt', 'data.json', 'letter.docx']) fs.readFileSync(name)
+process.exit(7)";
+const LISTS: &str = "import java.nio.file.*;
+class Lists {
+    public static void main(String[] all) throws Exception {
+        for (var name : new String[] {\"evil.txt\", \"data.json\", \"letter.docx\"})
+            Files.readAllBytes(Path.of(name));
+        System.exit(7);
+    }
+}";
+
+const NODE: [&str; 9] = [
+    "node.exe good.js",
+    "node.exe --no-warnings good.mjs more words",
+    "node.exe goodbin",
+    "node.exe -r ./empty.js good.js",
+    "node.exe good",
+    "node.exe reads.js",
+    "node.exe -e process.exit(7)",
+    "notes.exe good.js",
+    "node.exe cached.js",
+];
+const NODE_REFUSED: [&str; 7] = [
+    "node.exe bad.js",
+    "node.exe bad.mjs",
+    "node.exe badbin",
+    "node.exe -r ./bad.js good.js",
+    "node.exe bad",
+    "node.exe loads.js",
+    "notes.exe bad.js",
+];
+const NODE_NOT_STARTED: [&str; 8] = [
+    "node.exe evil.txt",
+    "node.exe -r ./evil.txt good.js",
+    "node.exe --import data:text/javascript,process.exit(7) good.js",
+    "node.exe -e process.exit(7);",
+    "node.exe -p process.exit(7)",
+    "node.exe inspect good.js",
+    "node.exe -",
+    "node.exe",
+];
+
+const JAVA: [&str; 6] = [
+    "java.exe -cp good.jar Main",
+    "java.exe -cp good.jar Main more words",
+    "java.exe -cp good Main",
+    "java.exe -jar good.jar",
+    "java.exe Good.java",
+    "java.exe -cp good.jar Lists",
+];
+const JAVA_REFUSED: [&str; 6] = [
+    "java.exe -cp bad.jar Main",
+    "java.exe -cp bad.dat Main",
+    "java.exe -cp bad Main",
+    "java.exe -jar bad.jar",
+    "java.exe -jar bad.dat",
+    "java.exe Bad.java",
+];
+const JAVA_NOT_STARTED: [&str; 5] = [
+    "java.exe --source 21 evil.txt",
+    "java.exe @words.txt",
+    "java.exe -cp good.jar Other",
+    "java.exe -agentlib:jdwp=transport=dt_socket,server=y,suspend=n -cp good.jar Main",
+    "jshell.exe",
+];
+
+/// Everything that belongs to these programs arrives in several reports.
+async fn everything_reported(lab: &Lab<'_>) {
+    let (mut seen, mut since) = (0, Instant::now());
+    until("no new files are reported", PATIENCE * 3, async || {
+        let count = lab.unapproved().await.len();
+        if count != seen {
+            (seen, since) = (count, Instant::now());
+        }
+        since.elapsed() > Duration::from_secs(12)
+    })
+    .await;
+    println!("  {seen} files reported");
+}
+
+fn copy_all(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_all(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+fn prepare_node(shell: &Shell) {
+    for name in ["good", "bad"] {
+        let text = format!("// {name}\n{EXITS}");
+        for file in [
+            format!("{name}.js"),
+            format!("{name}.mjs"),
+            format!("{name}bin"),
+        ] {
+            shell.write(&file, &text);
+        }
+    }
+    shell.write("empty.js", "");
+    shell.write("evil.txt", EXITS);
+    shell.write("data.json", "{}");
+    shell.write("letter.docx", "no archive");
+    shell.write("reads.js", READS);
+    shell.write("loads.js", "require('helper')");
+    shell.write(
+        "cached.js",
+        "require('module').enableCompileCache?.(__dirname + '/kept')\nrequire('./good.js')",
+    );
+    fs::create_dir_all(shell.0.join("node_modules/helper")).unwrap();
+    shell.write("node_modules/helper/package.json", HELPER);
+    shell.write("node_modules/helper/evil.txt", EXITS);
+    let node = shell.works("node.exe -p process.execPath");
+    fs::copy(node.trim(), shell.0.join("notes.exe")).unwrap();
+    println!("Node {}", shell.works("node.exe --version").trim());
+}
+
+fn prepare_java(shell: &Shell, java: &Path) {
+    let tool = |line: &str| shell.works(&format!(r"{}\bin\{line}", java.display()));
+    let main =
+        |text: &str| format!("class Main {{ public static void main(String[] all) {{ {text} }} }}");
+    shell.write("Lists.java", LISTS);
+    for (name, text) in [
+        ("good", "System.exit(7);"),
+        ("bad", "int x = 7; System.exit(x);"),
+    ] {
+        fs::create_dir(shell.0.join(name)).unwrap();
+        shell.write("Main.java", &main(text));
+        tool(&format!("javac.exe -d {name} Main.java Lists.java"));
+        tool(&format!(
+            "jar.exe --create --file {name}.jar --main-class Main -C {name} ."
+        ));
+        // The two kinds of script look different, so that neither stands in for the other.
+        let title = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
+        let source = main(&format!("/* {name} */ {text}"));
+        shell.write(&format!("{title}.java"), &source);
+    }
+    fs::copy(shell.0.join("bad.jar"), shell.0.join("bad.dat")).unwrap();
+    shell.write("words.txt", "-cp good.jar Main");
+    // Java's own library with something else in it. One more byte stands for that.
+    copy_all(java, &shell.0.join("other"));
+    let library = shell.0.join(r"other\lib\modules");
+    let mut library = fs::OpenOptions::new().append(true).open(library).unwrap();
+    library.write_all(b"x").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "makes Windows block programs; see the top of this file"]
+async fn node_and_java_need_approval_however_they_get_their_code() {
+    let throwaway = std::env::var("ALLOWLIST_THROWAWAY_COMPUTER");
+    assert_eq!(
+        throwaway.as_deref(),
+        Ok("yes"),
+        "only for a throwaway computer"
+    );
+
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Lab", true).await;
+    let agent = server.computer(&admin.token(&group, 1).await, true).await;
+    let lab = Lab {
+        admin: &admin,
+        group,
+        patience: PATIENCE,
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let shell = Shell(folder.path());
+    let java = std::env::var("JAVA_HOME_21_X64").unwrap();
+    let java = Path::new(&java);
+    prepare_node(&shell);
+    prepare_java(&shell, java);
+    // With the full path of Java, which has no blanks on these machines.
+    let full = |line: &str| match line.split_once('.') {
+        Some(("java" | "jshell", _)) => format!(r"{}\bin\{line}", java.display()),
+        _ => line.to_owned(),
+    };
+    for name in ["node.exe", "java.exe", "jshell.exe", "javac.exe"] {
+        let path = match name {
+            "node.exe" => "(Get-Command node.exe).Source".into(),
+            _ => format!("'{}'", full(&format!(r"java.exe\..\{name}"))),
+        };
+        let recorded = shell.works(&format!(
+            "powershell.exe -NoProfile -Command \"(Get-Item ({path})).VersionInfo.OriginalFilename\""
+        ));
+        println!("  {name} calls itself {}", recorded.trim());
+    }
+    let start = |line: &str, name: &str, value: &str| {
+        let mut command = shell.command(&full(line));
+        match command.env(name, value).status() {
+            Ok(status) => status.code(),
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(5), "{line} {name}={value}");
+                None
+            }
+        }
+    };
+    let other = r"other\bin\java.exe -cp good.jar Main";
+
+    println!("Without the agent");
+    for line in NODE_REFUSED.iter().chain(&JAVA_REFUSED).chain(&[
+        other,
+        "node.exe evil.txt",
+        "java.exe @words.txt",
+    ]) {
+        shell.must_run(&full(line));
+    }
+    let preload = || start("node.exe good.js", "NODE_OPTIONS", "-r ./evil.txt");
+    assert_eq!(preload(), RAN);
+
+    println!("Learning");
+    let running = agent.start();
+    lab.settled("watching").await;
+    for line in NODE.iter().chain(&JAVA) {
+        shell.must_run(&full(line));
+    }
+    // These get approval, but not what they load.
+    let away = |name: &str| (folder.path().join(name), folder.path().join("away"));
+    let (helper, elsewhere) = away("node_modules");
+    fs::rename(&helper, &elsewhere).unwrap();
+    assert_ne!(shell.run("node.exe loads.js"), RAN);
+    fs::rename(&elsewhere, &helper).unwrap();
+    lab.learn_postgres().await;
+    for seen in ["\\good.js", "\\goodbin", "\\good.jar", "\\Good.java"] {
+        lab.sees(seen).await;
+    }
+    everything_reported(&lab).await;
+    for file in lab.unapproved().await {
+        let shown = file["path"].as_str().unwrap();
+        for other in [
+            "\\bad",
+            "evil",
+            "docx",
+            "data.json",
+            "\\kept\\",
+            "\\other\\",
+        ] {
+            assert!(!shown.contains(other), "{shown}");
+        }
+    }
+    let kept = folder.path().join("kept");
+    println!("  Node keeps compiled copies: {}", kept.is_dir());
+    lab.approve_all().await;
+
+    println!("Blocking");
+    admin.mode(&lab.group, "enforce").await;
+    lab.settled("blocking").await;
+    for line in NODE.iter().chain(&JAVA) {
+        shell.must_run(&full(line));
+    }
+    for line in NODE_REFUSED.iter().chain(&JAVA_REFUSED).chain(&[other]) {
+        shell.must_not_run(&full(line));
+    }
+
+    println!("Refused at the start");
+    for line in NODE_NOT_STARTED.iter().chain(&JAVA_NOT_STARTED) {
+        assert_eq!(shell.run(&full(line)), None, "{line}");
+        println!("  refused: {line}");
+    }
+
+    println!("From the environment");
+    assert_eq!(preload(), None);
+    let options = "--max-old-space-size=500 -r ./empty.js";
+    assert_eq!(start("node.exe good.js", "NODE_OPTIONS", options), RAN);
+    let line = "java.exe -cp good.jar Main";
+    assert_eq!(start(line, "JAVA_TOOL_OPTIONS", "-Dx=y"), RAN);
+    let debugger = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n";
+    assert_eq!(start(line, "JAVA_TOOL_OPTIONS", debugger), None);
+    assert_eq!(start(line, "JDK_JAVA_OPTIONS", "@words.txt"), None);
+
+    println!("Refused, or without a rule:");
+    lab.sees("\\bad.js").await;
+    lab.sees("\\bad.jar").await;
+    for file in lab.unapproved().await {
+        let shown = file["path"].as_str().unwrap();
+        println!("  {}", shown.chars().take(150).collect::<String>());
+        assert!(!shown.contains("\\kept\\"), "{shown}");
+    }
+    println!(
+        "Problem reported: {}",
+        admin.get("devices").await[0]["last_error"]
+    );
+
+    println!("The agent is killed");
+    drop(running);
+    until("blocking stops", PATIENCE, async || {
+        shell.run("node.exe bad.js") == RAN
+    })
+    .await;
+}
