@@ -26,6 +26,7 @@ use sqlx::{FromRow, types::Json as Db};
 use crate::{
     App,
     audit::{self, SERVICE},
+    dangers,
     device_api::clean,
     error::{Error, Result, bad, forbidden, missing, unauthorized},
     rule_sets,
@@ -637,10 +638,16 @@ async fn list_elevation_events(
     )
 }
 
-async fn list_categories(_: Actor) -> Json<Value> {
-    let all = Category::ALL.iter();
-    let all = all.map(|one| json!({"id": one, "about": one.about()}));
-    Json(all.collect())
+async fn list_categories(State(app): Shared, _: Actor) -> Result<Json<Value>> {
+    let dangers = dangers::state(&app.store.db).await?;
+    let all = Category::ALL.iter().map(|one| {
+        let about = match one {
+            Category::Dangerous => format!("{}. {dangers}", one.about()),
+            _ => one.about().into(),
+        };
+        json!({"id": one, "about": about})
+    });
+    Ok(Json(all.collect()))
 }
 
 async fn list_web_rules(
@@ -716,9 +723,11 @@ async fn list_web_events(
     .await?;
     // Nothing inside the network has a category or is refused for the lack of one.
     refused.retain(|row| {
+        let category = row.category.as_deref().and_then(|text| text.parse().ok());
         rule.is_about(&web::Visit {
             host: &row.host,
-            category: row.category.as_deref().and_then(|text| text.parse().ok()),
+            category,
+            dangerous: category == Some(Category::Dangerous),
             internal: web::is_internal(&row.host),
         })
     });

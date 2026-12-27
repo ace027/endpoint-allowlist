@@ -309,6 +309,37 @@ CREATE TABLE IF NOT EXISTS sorting_days (
   sites      bigint NOT NULL
 );
 
+-- The downloaded lists of dangerous sites, as they were the last time that worked.
+CREATE TABLE IF NOT EXISTS danger_sources (
+  url        text PRIMARY KEY,
+  -- The marks of the names, 8 bytes each. See `web::mark`.
+  marks      bytea NOT NULL DEFAULT '',
+  -- What the list's server calls this version.
+  version    text NOT NULL DEFAULT '',
+  -- When it was last known to be up to date.
+  fetched_at timestamptz,
+  next_try   timestamptz NOT NULL DEFAULT now(),
+  error      text NOT NULL DEFAULT ''
+);
+-- All of them together, and in which generation each name got on or off the list.
+-- So a computer only needs to get what has changed.
+CREATE TABLE IF NOT EXISTS dangers (
+  mark       bigint PRIMARY KEY,
+  listed     boolean NOT NULL,
+  generation bigint NOT NULL,
+  changed_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS dangers_changes ON dangers (generation, mark);
+CREATE INDEX IF NOT EXISTS dangers_gone ON dangers (changed_at) WHERE NOT listed;
+CREATE TABLE IF NOT EXISTS dangers_state (
+  one        boolean PRIMARY KEY DEFAULT true CHECK (one),
+  generation bigint NOT NULL DEFAULT 0,
+  -- Computers that have seen less than this may have missed something that is not kept
+  -- any more.
+  oldest     bigint NOT NULL DEFAULT 0
+);
+INSERT INTO dangers_state DEFAULT VALUES ON CONFLICT DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS access_requests (
   device_id  text NOT NULL REFERENCES devices(id),
   id         text NOT NULL,

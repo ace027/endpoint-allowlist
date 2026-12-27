@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use axum_server::{Handle, tls_rustls::RustlsConfig};
 use clap::{Args, Parser, Subcommand};
 use proto::sign::PrivateKey;
-use server::{App, sorter::Sorter, store::Store};
+use server::{App, dangers::Dangers, sorter::Sorter, store::Store};
 
 /// The central service for the endpoint allowlist.
 #[derive(Parser)]
@@ -74,7 +74,20 @@ enum Command {
         /// Most sites that one client may bring in for sorting in a day.
         #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(i64).range(1..))]
         sort_per_client: i64,
+        /// Address of a list of dangerous sites, with one name on each line. May be given
+        /// more than once. Read the list's terms first. Without any, no site counts as
+        /// dangerous. All servers on one database need the same ones.
+        #[arg(long, value_parser = list_address)]
+        dangerous_sites: Vec<String>,
     },
+}
+
+fn list_address(text: &str) -> Result<String, String> {
+    if text.starts_with("https://") {
+        Ok(text.into())
+    } else {
+        Err("it has to start with https://".into())
+    }
 }
 
 async fn open(common: &Common, connections: u32) -> Result<Store> {
@@ -140,6 +153,7 @@ async fn main() -> Result<()> {
             sort_sites_with,
             sort_per_day,
             sort_per_client,
+            dangerous_sites,
         } => {
             let tls = tls_cert.zip(tls_key);
             if tls.is_none() && !listen.ip().is_loopback() {
@@ -171,6 +185,8 @@ async fn main() -> Result<()> {
                 };
                 tokio::spawn(async move { sorter.run().await });
             }
+            let dangers = Dangers::new(app.store.db.clone(), dangerous_sites, true)?;
+            tokio::spawn(async move { dangers.run().await });
             let service = server::router(app).into_make_service();
             let handle = Handle::new();
             tokio::spawn(stop_on_signal(handle.clone()));

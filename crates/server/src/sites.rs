@@ -11,7 +11,7 @@ use proto::{web, wire::*};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 
-use crate::error::Result;
+use crate::{dangers, error::Result};
 
 /// How long a client waits for the category of a site that is new to it. Sorting a
 /// site takes less than that, unless the sorting is off or far behind.
@@ -227,5 +227,5 @@ pub async fn forget_old(db: &PgPool) -> Result<()> {
     ] {
         sqlx::query(sql).execute(db).await?;
     }
-    Ok(())
+    dangers::forget_old(db).await
 }

@@ -13,6 +13,7 @@ use proto::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    dangers::Dangers,
     judge::Judge,
     notice::Notice,
     state::{read_json, write_json},
@@ -174,6 +175,7 @@ impl Judge {
     pub fn visit(
         &self,
         sites: &Sites,
+        dangers: &Dangers,
         place: &Place,
         may_refuse: bool,
         is: impl Fn(&str) -> Option<bool>,
@@ -190,6 +192,7 @@ impl Judge {
         let visit = Visit {
             host,
             category,
+            dangerous: dangers.has(host),
             internal,
         };
         let now = Utc::now();
@@ -212,7 +215,7 @@ impl Judge {
                 Mode::Enforce.into()
             },
             host: host.into(),
-            category,
+            category: rule.category_of(&visit),
             program: String::new(),
             person: String::new(),
             sid: String::new(),

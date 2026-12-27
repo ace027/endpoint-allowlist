@@ -1,13 +1,19 @@
 //! Web rules, the shared list of sorted sites, and what leaves the server for it.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use chrono::Utc;
 use e2e::{Admin, RawComputer, Server};
-use proto::wire::{CheckinRequest, Outcome, SiteVisits, WebEvent};
+use proto::{
+    web::mark,
+    wire::{CheckinRequest, CheckinResponse, DangersSeen, Outcome, SiteVisits, WebEvent},
+};
 use serde_json::{Value, json};
-use server::sorter::Sorter;
+use server::{dangers::Dangers, sorter::Sorter};
 
 /// Stands in for the AI service. It keeps what it was sent, and answers with
 /// whatever the test wants for each site.
@@ -491,6 +497,207 @@ async fn from_first_visit_to_a_blocked_category() {
     let events = admin.get(&format!("web/{games}/events")).await;
     assert_eq!(events[0]["host"], "www.chess.com");
     assert_eq!(events[0]["blocked"], true);
+}
+
+/// Publishes a list of dangerous sites that the test can change.
+async fn publish(list: &Arc<Mutex<String>>) -> String {
+    let reply = async |State(list): State<Arc<Mutex<String>>>, headers: axum::http::HeaderMap| {
+        let text = list.lock().unwrap().clone();
+        let version = format!("\"{}\"", text.len());
+        if text.is_empty() {
+            return (StatusCode::NOT_FOUND, [("etag", version)], text);
+        }
+        if headers
+            .get("if-none-match")
+            .is_some_and(|had| *had == *version)
+        {
+            return (StatusCode::NOT_MODIFIED, [("etag", version)], String::new());
+        }
+        (StatusCode::OK, [("etag", version)], text)
+    };
+    let app = Router::new()
+        .route("/list.txt", axum::routing::get(reply))
+        .with_state(list.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/list.txt", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+/// Makes every list due, and downloads them.
+async fn update(server: &Server, dangers: &Dangers) {
+    sqlx::query("UPDATE danger_sources SET next_try = now()")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    while dangers.update_one().await.unwrap() {}
+}
+
+async fn problem(server: &Server) -> String {
+    let (error,): (String,) = sqlx::query_as("SELECT max(error) FROM danger_sources")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    error
+}
+
+#[tokio::test]
+async fn computers_follow_the_list_of_dangerous_sites() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let (_, computer) = computer(&server, &admin, "North").await;
+    let about = async || {
+        let all = admin.get("web/categories").await;
+        let mut all = all.as_array().unwrap().iter();
+        let one = all.find(|one| one["id"] == "dangerous").unwrap();
+        one["about"].as_str().unwrap().to_owned()
+    };
+    let sequence = std::cell::Cell::new(0);
+    // Checks in until there is nothing more, and returns what came.
+    let follow = async |mut seen: DangersSeen| {
+        let (mut has, mut gone, mut rounds) = (BTreeSet::new(), BTreeSet::new(), 0);
+        loop {
+            sequence.set(sequence.get() + 1);
+            let request = CheckinRequest {
+                dangers: Some(seen),
+                ..Default::default()
+            };
+            let (status, answer) = computer.check_in(sequence.get(), &request).await;
+            assert_eq!(status, 200, "{answer}");
+            let answer: CheckinResponse = serde_json::from_value(answer).unwrap();
+            let Some(change) = answer.dangers else {
+                return (seen, has, gone, rounds);
+            };
+            rounds += 1;
+            seen = change.seen;
+            has.extend(change.added);
+            gone.extend(change.removed);
+        }
+    };
+    assert!(about().await.contains("no such list"));
+
+    let names = |range: std::ops::Range<u32>| -> String {
+        range.map(|number| format!("bad{number}.com\n")).collect()
+    };
+    let marks = |range: std::ops::Range<u32>| -> BTreeSet<i64> {
+        range
+            .map(|number| mark(&format!("bad{number}.com")))
+            .collect()
+    };
+    let first = Arc::new(Mutex::new(names(0..120_000)));
+    let second = Arc::new(Mutex::new("bad0.com\nworse.com\n".to_owned()));
+    let sources = vec![publish(&first).await, publish(&second).await];
+    let start = |sources: &[String]| Dangers::new(server.db.clone(), sources.into(), false);
+    let dangers = start(&sources).unwrap();
+    dangers.only_these().await.unwrap();
+    assert!(about().await.contains("never downloaded"));
+    update(&server, &dangers).await;
+    assert!(about().await.contains("120001 names now."));
+    let (seen, has, gone, rounds) = follow(DangersSeen::default()).await;
+    let mut all = marks(0..120_000);
+    all.insert(mark("worse.com"));
+    assert!(has == all && gone.is_empty());
+    assert_eq!(rounds, 3, "in pages");
+
+    // Only what changed. The second list still has the first name.
+    update(&server, &dangers).await;
+    assert_eq!(follow(seen).await.3, 0, "nothing new");
+    *first.lock().unwrap() = names(2..120_001);
+    update(&server, &dangers).await;
+    let (seen, has, gone, _) = follow(seen).await;
+    assert!(has == marks(120_000..120_001) && gone == marks(1..2));
+
+    // Broken lists change nothing.
+    for (broken, why) in [
+        ("", "answered 404"),
+        ("<html>\n<p>Sorry</p>\n", "not a list"),
+        ("bad5.com\n", "from 119999 names to 1"),
+    ] {
+        *first.lock().unwrap() = broken.into();
+        update(&server, &dangers).await;
+        let problem = problem(&server).await;
+        assert!(problem.contains(why), "{problem}");
+        assert_eq!(follow(seen).await.3, 0, "{why}");
+    }
+    let days_ago = "UPDATE danger_sources SET fetched_at = now() - interval '4 days'";
+    sqlx::query(days_ago).execute(&server.db).await.unwrap();
+    assert!(about().await.contains("last updated on"));
+    update(&server, &dangers).await;
+    assert_eq!(problem(&server).await, "", "it stayed that short");
+    let (_, _, gone, _) = follow(seen).await;
+    assert_eq!(gone.len(), 119_998);
+
+    // A list that is not used any more goes at once.
+    start(&sources[1..]).unwrap().only_these().await.unwrap();
+    assert!(about().await.contains(". 2 names now."));
+
+    // Who missed what is not kept any more starts over, as does who is ahead.
+    sqlx::query("UPDATE dangers SET changed_at = now() - interval '31 days'")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    server.app.store.forget_old_events().await.unwrap();
+    let ahead = DangersSeen {
+        generation: 1000,
+        mark: 0,
+    };
+    for old in [seen, ahead] {
+        let (_, has, gone, rounds) = follow(old).await;
+        assert_eq!((has.len(), gone.len(), rounds), (2, 0, 1));
+    }
+}
+
+/// With the real agent program, which has to know a site on its first visit.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_visit_to_a_dangerous_site() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Lab", true).await;
+    let agent = server.computer(&admin.token(&group, 1).await, true).await;
+    admin.mode(&group, "enforce").await;
+    let list = Arc::new(Mutex::new("trap.com\nlogin.github.io\nfine.com\n".into()));
+    let sources = vec![publish(&list).await];
+    let dangers = Dangers::new(server.db.clone(), sources, false).unwrap();
+    dangers.only_these().await.unwrap();
+    update(&server, &dangers).await;
+    let path = format!("groups/{group}/web");
+    let save = async |rule: Value| {
+        let id = admin.post(&path, json!({ "rule": rule })).await["id"].clone();
+        // Once for the rule, and once for the list.
+        agent.ok(&["sync"]).await;
+        agent.ok(&["sync"]).await;
+        id.as_str().unwrap().to_owned()
+    };
+    let visit = async |host: &str| agent.run(&["visit", host]).await;
+    let file = agent.folder.path().join("dangers.bin");
+    save(json!({"name": "Fine", "action": "allow", "sites": ["fine.com"]})).await;
+    assert_eq!(visit("www.trap.com").await.status.code(), Some(0));
+    assert!(!file.exists(), "no rule needs it");
+
+    let rule = json!({"name": "Traps", "action": "deny", "categories": ["dangerous"]});
+    let id = save(rule).await;
+    let blocked = visit("www.trap.com").await;
+    assert_eq!(blocked.status.code(), Some(126));
+    let told = String::from_utf8_lossy(&blocked.stdout).into_owned();
+    assert!(told.contains("list of dangerous sites"), "{told}");
+    assert_eq!(visit("login.github.io").await.status.code(), Some(126));
+    for open in ["other.github.io", "fine.com", "example.com"] {
+        assert_eq!(visit(open).await.status.code(), Some(0), "{open}");
+    }
+    agent.ok(&["sync"]).await;
+    let events = admin.get(&format!("web/{id}/events")).await;
+    assert_eq!(events.as_array().unwrap().len(), 2, "{events}");
+    assert_eq!(events[0]["category"], "dangerous");
+
+    *list.lock().unwrap() = "login.github.io\nfine.com\n".into();
+    update(&server, &dangers).await;
+    agent.ok(&["sync"]).await;
+    assert_eq!(visit("www.trap.com").await.status.code(), Some(0));
+    admin.post(&format!("web/{id}/revoke"), json!({})).await;
+    agent.ok(&["sync"]).await;
+    agent.ok(&["sync"]).await;
+    assert!(!file.exists());
 }
 
 /// Computers are updated later than the server, and must keep getting policies.

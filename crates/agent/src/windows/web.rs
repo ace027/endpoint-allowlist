@@ -11,6 +11,7 @@ use super::{
     people::{self, Accounts},
 };
 use crate::{
+    dangers::Dangers,
     first::{self, First},
     judge::Judge,
     notice::Seen,
@@ -27,6 +28,7 @@ fn rules(judge: &Judge) -> &[WebRule] {
 pub struct Web {
     /// As of the last check-in.
     sites: RwLock<Arc<Sites>>,
+    dangers: RwLock<Arc<Dangers>>,
     accounts: Accounts,
     /// The messages that people got.
     seen: Arc<Mutex<Seen>>,
@@ -35,6 +37,10 @@ pub struct Web {
 impl Web {
     pub fn learn(&self, sites: Sites) {
         *self.sites.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(sites);
+    }
+
+    pub fn learn_dangers(&self, dangers: Dangers) {
+        *self.dangers.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(dangers);
     }
 
     /// Finds out who the people are that the rules name.
@@ -85,8 +91,10 @@ impl Web {
         let session = notice::session_of(request.process_id);
         let sites = self.sites.read().unwrap_or_else(PoisonError::into_inner);
         let sites = sites.clone();
+        let dangers = self.dangers.read().unwrap_or_else(PoisonError::into_inner);
+        let dangers = dangers.clone();
         let may_refuse = !packets && shared.network.trial().refusing;
-        let outcome = judge.visit(&sites, &place, may_refuse, |name| {
+        let outcome = judge.visit(&sites, &dangers, &place, may_refuse, |name| {
             self.accounts.is(person.as_ref(), name)
         });
         let open = outcome.as_ref().is_none_or(|outcome| outcome.open);
