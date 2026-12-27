@@ -3,12 +3,12 @@
 //! PowerShell, the command prompt and the others are approved programs, and to
 //! Windows a script is just a file they read. So the driver keeps track of which
 //! processes are script hosts, and has a file checked when a host opens one with
-//! a name that it would run. Python runs archives with any name, so everything it
-//! reads gets looked at.
+//! a name that it would run. Python and Java run archives with any name, so
+//! everything they read gets looked at.
 
 use core::sync::atomic::Ordering::SeqCst;
 
-use driver_abi::{FLAG_LINK, HOST_PYTHON, MODE_ENFORCE, MODE_OFF, hosts_of};
+use driver_abi::{FLAG_LINK, HOST_NODE, HOSTS_ANY_NAME, MODE_ENFORCE, MODE_OFF, hosts_of};
 
 use crate::{
     MODE,
@@ -23,13 +23,14 @@ use crate::{
 fn runs(name: &[u16]) -> Option<Use> {
     let hosts = hosts_of(name);
     let about = processes::current();
-    // Without an answer it counts as a host, so that the file gets checked.
-    if hosts != 0 && about.is_none_or(|about| hosts & about.host != 0) {
+    // Without an answer it counts as a host, so that the file gets checked. Names for
+    // Node alone do not count then, because so many files have no ending.
+    if about.map_or(hosts & !HOST_NODE, |about| hosts & about.host) != 0 {
         return Some(Use::Script);
     }
-    // Python also runs archives, and those can have any name.
+    // Archives can have any name.
     about
-        .is_some_and(|about| about.host & HOST_PYTHON != 0)
+        .is_some_and(|about| about.host & HOSTS_ANY_NAME != 0)
         .then_some(Use::AnyName)
 }
 

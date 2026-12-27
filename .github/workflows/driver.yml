@@ -45,6 +45,7 @@ jobs:
         run: |
           cargo test --workspace --locked --test scripts -- --ignored --nocapture; $scripts = $LASTEXITCODE
           cargo test --workspace --locked --test python -- --ignored --nocapture; $python = $LASTEXITCODE
+          cargo test --workspace --locked --test node_java -- --ignored --nocapture; $others = $LASTEXITCODE
           cargo test --workspace --locked --test macros -- --ignored --nocapture; $macros = $LASTEXITCODE
           cargo test --workspace --locked --test fences -- --ignored --nocapture; $fences = $LASTEXITCODE
           cargo test --workspace --locked --test storage -- --ignored --nocapture; $storage = $LASTEXITCODE
@@ -52,7 +53,7 @@ jobs:
           cargo test --workspace --locked --test ways -- --ignored --nocapture; $ways = $LASTEXITCODE
           cargo test --workspace --locked --test visits -- --ignored --nocapture; $visits = $LASTEXITCODE
           cargo test --workspace --locked --test windows_rules -- --ignored --nocapture; $rules = $LASTEXITCODE
-          cargo test --workspace --locked --test driver -- --ignored --nocapture; if ($scripts -or $python -or $macros -or $fences -or $storage -or $network -or $ways -or $visits -or $rules -or $LASTEXITCODE) { exit 1 }
+          cargo test --workspace --locked --test driver -- --ignored --nocapture; if ($scripts -or $python -or $others -or $macros -or $fences -or $storage -or $network -or $ways -or $visits -or $rules -or $LASTEXITCODE) { exit 1 }
       # Driver Verifier makes Windows check the driver's memory, locks and calls,
       # and stops the machine at the first mistake.
       - name: Test again under Driver Verifier
@@ -63,6 +64,7 @@ jobs:
           fltmc.exe load allowlist; if ($LASTEXITCODE) { exit 1 }
           cargo test --workspace --locked --test scripts -- --ignored --nocapture; $scripts = $LASTEXITCODE
           cargo test --workspace --locked --test python -- --ignored --nocapture; $python = $LASTEXITCODE
+          cargo test --workspace --locked --test node_java -- --ignored --nocapture; $others = $LASTEXITCODE
           cargo test --workspace --locked --test macros -- --ignored --nocapture; $macros = $LASTEXITCODE
           cargo test --workspace --locked --test fences -- --ignored --nocapture; $fences = $LASTEXITCODE
           cargo test --workspace --locked --test storage -- --ignored --nocapture; $storage = $LASTEXITCODE
@@ -72,7 +74,7 @@ jobs:
           cargo test --workspace --locked --test windows_rules -- --ignored --nocapture; $rules = $LASTEXITCODE
           cargo test --workspace --locked --test driver -- --ignored --nocapture; $tests = $LASTEXITCODE
           verifier.exe /query
-          if ($scripts -or $python -or $macros -or $fences -or $storage -or $network -or $ways -or $visits -or $rules -or $tests) { exit 1 }
+          if ($scripts -or $python -or $others -or $macros -or $fences -or $storage -or $network -or $ways -or $visits -or $rules -or $tests) { exit 1 }
       # These install the driver themselves, so the hand-made service goes.
       - name: Test the installer and tamper protection
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }

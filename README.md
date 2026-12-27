@@ -55,6 +55,8 @@ when one of these opens it:
 | Windows Script Host | `.vbs` `.vbe` `.js` `.jse` `.wsf` `.wsh` `.wsc` `.sct` |
 | HTML applications (`mshta`) | the same, and `.hta` `.htm` `.html` |
 | Python | `.py` `.pyw` `.pyc` `.pth` `._pth`, archives (`.pyz` `.pyzw` `.zip` `.egg` `.whl`), and programs with an archive at their end |
+| Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` (also `.node_modules`, `.node_libraries` and `lib\node`) but other `.json` files |
+| Java | classes, archives that hold classes (`.jar` and any other name), Java's own library, and `.java` |
 
 Copying or renaming one of these programs does not help, because the agent goes
 by the name inside the program.
@@ -87,12 +89,51 @@ approval. Record them in learning first. Besides that:
 - A program that carries its own Python inside counts as a program, and scripts
   that it loads are not checked.
 
+**Node:**
+
+- `-e`, `-p`, `-i` and an open prompt need approval like PowerShell without a script. So
+  does every option that the agent does not know, together with the rest of the line.
+- `node FILE` and `-r FILE` are refused when the file has another ending, such as `.txt`.
+- Compiled copies (`node-compile-cache`) and what `npm` keeps in `_cacache` differ on
+  every computer, so they are refused while programs are blocked. Node then uses the
+  original. `npm install` does not work while programs are blocked.
+- A start is refused when `NODE_OPTIONS` holds an option that the agent does not know.
+- A start is refused when `NODE_PATH` is set. Some package managers, such as `pnpm`, set
+  it for the programs that they start, and those do not run then.
+- **A known way around this:** the agent goes by the names in the table, and Node runs a
+  file with any name. So an approved script that asks for a module with a dot in its name,
+  as in the common `require("socket.io")`, can be made to run unchecked code by anyone who
+  can start it. They copy the script into a folder of their own and make `node_modules`
+  there a link to another folder. Node then opens the file under that folder's name. The
+  same goes for a script that loads a file with an unusual ending.
+
+**Java:**
+
+- The agent looks into every file that Java opens, whatever its name.
+- `java CLASS` needs approval once for each class, whatever comes after its name, because
+  some of Java's own classes run other code.
+- `jshell`, `jrunscript` and `jcmd` need approval for the whole command line, because
+  `jcmd` can open a running Java to others. Commands in a file (`-f FILE`) are refused.
+- Options in a file (`@FILE`), and options in the environment that open Java to a
+  debugger or to management from outside, are refused. On the command line of `java`,
+  those two need approval.
+- Every program that loads Java's library (`jvm.dll`) counts as Java from then on, such as
+  `jar`, `jps` and the compiler, and also programs that bring their own Java. Such a
+  program cannot load the library when it passes on one of the options above. An approved
+  program with Java inside that keeps classes of its own on each computer needs those
+  approved too.
+- `jar` cannot list or unpack an archive with classes that has no approval.
+- Developers compile new classes all the time, and each would need approval.
+
+Programs that carry their own Node inside, such as Electron apps, count as programs. The
+scripts that they load are not checked.
+
 **Files on network shares** are opened with the rights of the person whose program uses
 them, because the computer itself often has none there. If the agent cannot open a file
 that way, for example because the program acts as yet another person, the file is refused
-while programs are blocked. For Python that means every file, even plain data.
+while programs are blocked. For Python and Java that means every file, even plain data.
 
-**Not covered:** other languages (Node, Java and so on), macros in Office one by
+**Not covered:** other languages (Ruby, Perl, PHP, Deno, Bun and so on), macros in Office one by
 one (a group can turn them all off, see below), and approved programs that can
 run other code. The rules for Windows below refuse the best known of those. An
 approved script can also fetch and run other code.
@@ -313,9 +354,8 @@ The program must still be allowed to run. The computer reports who asks, so a co
 that somebody has taken over could name the wrong person. The rights then still count
 on that computer only.
 
-**Before this leaves lab groups:** each yes takes one of the group's 200 rules, and
-every computer in the group gets all of them, so each can read who has rights where.
-Rules for one computer should then go to that computer only.
+Each yes makes a rule for that computer, and only that computer gets it. A computer can
+have 200 of these rules, together with the ones for its whole group.
 
 ## Which websites people may visit
 
@@ -616,6 +656,12 @@ The `Restart` workflow starts Microsoft's evaluation copy of Windows Server 2022
 in a virtual machine (`scripts/vm`), installs everything there, and restarts it
 while it blocks, cuts its power, plugs in virtual USB drives, refuses all websites,
 and removes everything from Safe Mode.
+
+Started with `test: update`, it installs the newest cumulative updates for Windows and .NET
+there instead, while programs are blocked. Allowed are the ready-made Windows rules, and what
+the agent saw while Windows only looked for updates. That takes about an hour. During an update the agent logs driver files
+"opened inside a transaction", which it cannot check and refuses. The updates went in all the
+same.
 
 The `Windows 11` workflow installs Microsoft's trial copy of Windows 11 in a virtual
 machine, and tests administrator rights at its desktop. It takes about an hour.

@@ -31,6 +31,8 @@ use tempfile::TempDir;
 
 #[cfg(windows)]
 pub mod shell;
+#[cfg(target_os = "linux")]
+pub mod vm;
 
 pub struct Server {
     pub url: String,
@@ -440,8 +442,17 @@ impl Lab<'_> {
         }
     }
 
-    /// Approves everything seen so far, by publisher where there is one.
+    /// Approves everything seen so far, by publisher where there is one. The server shows
+    /// only so many at a time.
     pub async fn approve_all(&self) {
+        const SHOWN: usize = 1000;
+        while self.unapproved().await.len() >= SHOWN {
+            self.approve_shown().await;
+        }
+        self.approve_shown().await;
+    }
+
+    async fn approve_shown(&self) {
         let mut rules: Vec<Value> = vec![];
         for file in self.unapproved().await {
             if file["denied"] == true {
