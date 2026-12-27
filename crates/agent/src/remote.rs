@@ -343,14 +343,7 @@ impl Callers {
         if !base.shared.installed {
             return;
         }
-        let there = lock(&base.there);
-        let mut entries: Vec<_> = wanted
-            .iter()
-            .filter(|way| there.contains(way))
-            .map(|way| (*way.address.ip(), way.host.clone()))
-            .collect();
-        drop(there);
-        entries.dedup();
+        let entries = names(wanted, &lock(&base.there));
         let problem = match crate::hosts::set(&entries) {
             Ok(()) => String::new(),
             Err(error) => format!("names do not lead to their services: {error:#}"),
@@ -381,6 +374,24 @@ impl Callers {
             });
         }
     }
+}
+
+/// The names that can lead to their addresses now. All of a name's ports have to be taken,
+/// or another program could be listening on the one that is missing.
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+fn names(wanted: &[Way], there: &HashSet<Way>) -> Vec<(Ipv4Addr, String)> {
+    let missing: HashSet<_> = wanted
+        .iter()
+        .filter(|way| !there.contains(way))
+        .map(|way| &way.host)
+        .collect();
+    let mut names: Vec<_> = wanted
+        .iter()
+        .filter(|way| !missing.contains(&way.host))
+        .map(|way| (*way.address.ip(), way.host.clone()))
+        .collect();
+    names.dedup();
+    names
 }
 
 // ---- the gateway ----
@@ -796,6 +807,27 @@ mod tests {
         let relays = ["Relay.example.com:443".into(), "10.0.0.1:443".into()];
         assert!(is_relay(&relays, "relay.example.com"));
         assert!(!is_relay(&relays, "example.com"));
+    }
+
+    #[test]
+    fn a_name_waits_for_all_of_its_ports() {
+        let way = |host: &str, ip: [u8; 4], port| Way {
+            host: host.into(),
+            port,
+            address: SocketAddrV4::new(ip.into(), port),
+        };
+        let files = [443, 3389].map(|port| way("files.example", [127, 80, 1, 2], port));
+        let desk = way("desk.example", [127, 80, 3, 4], 3389);
+        let wanted = [files[0].clone(), files[1].clone(), desk.clone()];
+        let desk_leads = (*desk.address.ip(), desk.host.clone());
+        // Somebody else has the second port.
+        let mut there = HashSet::from([files[0].clone(), desk]);
+        assert_eq!(names(&wanted, &there), std::slice::from_ref(&desk_leads));
+        there.insert(files[1].clone());
+        let files_lead = (*files[0].address.ip(), files[0].host.clone());
+        assert_eq!(names(&wanted, &there), [files_lead, desk_leads]);
+        there.clear();
+        assert_eq!(names(&wanted, &there), []);
     }
 
     #[test]

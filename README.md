@@ -496,6 +496,9 @@ the hosts file, so people use the same names as in the office.
   starts again after a crash. Until then such a name leads nowhere, or to another program
   on that computer that has taken the address. A line that somebody else added for the
   same name stays.
+- A name leads to its address only while the agent listens on all of the rule's ports for
+  it. Other ports there are not protected: another program on that computer can listen on
+  a port that no rule has, and people who open it by that name reach that program.
 - A service that Windows does for programs, such as file shares, connects as the system.
   So a rule for certain people does not let them open shares.
 - The computer says who asks. One that somebody has taken over could name the wrong
