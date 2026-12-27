@@ -26,7 +26,9 @@ try {
     $ErrorActionPreference = 'Continue'
     & "$bin\initdb.exe" -D "$files\db" -U postgres -E UTF8 --locale=C --auth=trust | Out-Null
     if ($LASTEXITCODE) { throw 'no database was made' }
-    & "$bin\pg_ctl.exe" start -w -D "$files\db" -l "$files\postgres.log" -o '-h 127.0.0.1' | Out-Host
+    # PostgreSQL keeps whatever its output goes to, so waiting for that would not end.
+    $start = Start-Process "$bin\pg_ctl.exe" "start -w -D $files\db -l $files\postgres.log -o `"-h 127.0.0.1`"" -WindowStyle Hidden -PassThru
+    $start.WaitForExit()
     $env:DATABASE_URL = 'postgres://postgres@127.0.0.1:5432/postgres'
     $env:ALLOWLIST_THROWAWAY_COMPUTER = 'yes'
     $env:ALLOWLIST_SIGNED_DRIVER = "$files\allowlist.sys"
