@@ -90,7 +90,7 @@ function ask(title, text, fields, confirm) {
         dialog.close();
       },
     },
-    el("h1", {}, title), text && el("p", { className: "lead" }, text),
+    el("h1", {}, title), text && el("div", { className: "lead" }, text),
     fields.map(([name, label, { options, boxes, ...props } = {}]) => boxes ? el("fieldset", {}, el("legend", {}, label),
       boxes.map(([value, text, checked, title]) => el("label", { title }, text, el("input", { type: "checkbox", name: `${name}-${value}`, checked })))) : el("label", {}, label,
       options ? el("select", { name }, options.map(([value, text]) => el("option", { value, selected: value === props.value }, text)))
@@ -184,8 +184,8 @@ async function people() {
 
 async function requests() {
   const [pending, decided] = await Promise.all([api(ofClient("requests")), api(ofClient("requests?status=decided"))]);
-  const file = (r) => [r.elevate && el("div", {}, tag("Administrator rights", "warn")), el("div", { className: "path" }, r.path),
-    r.elevate && el("div", { className: "path" }, r.elevate.arguments ? `With: ${r.elevate.arguments}` : "Without arguments"),
+  const file = (r) => [r.elevate && el("div", {}, tag("Administrator rights", "warn")), el("div", { className: r.elevate ? "exact" : "path" }, r.path),
+    r.elevate && el("div", { className: r.elevate.arguments && "exact" }, r.elevate.arguments || "Without arguments"),
     el("span", { className: "sub" }, publisher(r.file.signers) ? `Signed by ${publisher(r.file.signers)}` : "Not signed"),
     el("span", { className: "sub" }, `SHA-256 ${r.file.sha256}`)];
   const who = (r) => [r.hostname, el("span", { className: "sub" }, [r.username, !client && r.client_name, r.group_name].filter(Boolean).join(", "))];
@@ -200,7 +200,14 @@ async function requests() {
   // Whoever approves this hands out an administrator's rights, so it says all of it.
   const giveRights = (r) => async () => {
     const answer = await ask("Give administrator rights?",
-      `${r.username || "Somebody"} (${r.elevate.sid}) will be able to start this exact file on ${r.hostname} with full administrator rights. The file must still be allowed to run. ${r.elevate.arguments ? `It gets only these arguments: ${r.elevate.arguments}` : "It gets no arguments."}`,
+      [el("div", {}, `${r.username || "Somebody"} (${r.elevate.sid}) will be able to start this file on ${r.hostname} with full administrator rights:`),
+        el("div", { className: "exact" }, r.path),
+        el("div", {}, publisher(r.file.signers) ? `Signed by ${publisher(r.file.signers)}` : "Not signed"),
+        el("div", { className: "path" }, `SHA-256 ${r.file.sha256}`),
+        ...(r.elevate.arguments ? [el("div", {}, "Only with exactly these arguments:"), el("div", { className: "exact" }, r.elevate.arguments),
+          el("div", { className: "warn" }, "If the arguments name another file, that file can change after you say yes. Whoever can change it may then get administrator rights through this program.")]
+          : [el("div", {}, "Only without arguments.")]),
+        el("div", {}, "The file must still be allowed to run.")],
       [["approve", "For how long", { value: "day", options: [["day", "24 hours"], ["always", "Until somebody removes the rule"]] }],
         ["children", "It may start other programs with the same rights, as many installers need", { type: "checkbox", required: false }],
         ["note", "Note (optional)", { required: false, maxLength: 500 }]], "Give rights");
@@ -576,7 +583,7 @@ function describeElevation(rule) {
   const sub = (text) => el("span", { className: "sub" }, text);
   const { name, sha256, signer } = rule.program;
   return [name || "One file", signer && sub(`Signed by ${signer.publisher}`), sha256 && sub(`SHA-256 ${sha256}`),
-    sub(rule.arguments === undefined ? "With any arguments" : rule.arguments ? `Only with: ${rule.arguments}` : "Only without arguments"),
+    ...(rule.arguments ? [sub("Only with:"), el("div", { className: "exact" }, rule.arguments)] : [sub(rule.arguments === undefined ? "With any arguments" : "Only without arguments")]),
     rule.children && sub("May start other programs with the same rights"), rule.ask_reason && sub("Asks for a reason"),
     rule.computer && sub("Only on the computer that asked for it"),
     rule.until && sub(new Date(rule.until) > new Date() ? `Until ${date(rule.until)}` : `Ended ${date(rule.until)}`)];

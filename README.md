@@ -226,9 +226,21 @@ removes the rule. Approvers can only say no. A yes covers:
 - the account that asked, on the computer that it asked from,
 - other programs that it starts only if the admin ticks that box.
 
+Nobody can ask for a program whose work is to run other files, such as `msiexec`,
+PowerShell, `cmd`, `rundll32` or Python (the list is in
+`crates/proto/src/elevation.rs`). The file it is told to run could change after the
+yes. Other programs can also open files that their arguments name, so the admin gets a
+warning. A request is refused as well if its path or arguments hold characters that
+hide or reorder text, or if the account is a built-in group such as Domain Users.
+Groups that somebody made themselves cannot be told from accounts here.
+
 The program must still be allowed to run. The computer reports who asks, so a computer
 that somebody has taken over could name the wrong person. The rights then still count
 on that computer only.
+
+**Before this leaves lab groups:** each yes takes one of the group's 200 rules, and
+every computer in the group gets all of them, so each can read who has rights where.
+Rules for one computer should then go to that computer only.
 
 ## Which websites people may visit
 

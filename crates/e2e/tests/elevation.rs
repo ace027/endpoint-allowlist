@@ -142,29 +142,51 @@ async fn what_cannot_be_asked_for() {
     agent.ok(&["sync"]).await;
     assert_eq!(admin.get("requests").await, json!([]));
 
+    let shell = ["--reason", "please", "--arguments", "/tmp/a.sh"];
+    assert_eq!(elevate(&agent, "/bin/bash", SUE, &shell).await, 1);
+    agent.ok(&["sync"]).await;
+    assert_eq!(admin.get("requests").await, json!([]));
+
     // The server does not count on the agent for that.
     let raw = server
         .raw_computer(&admin.token(&group, 1).await, true)
         .await;
-    let everyone = CheckinRequest {
-        requests: vec![AccessRequest {
-            id: "12345678".into(),
-            file: File {
-                sha256: "a".repeat(64),
-                name: String::new(),
-                signers: vec![],
-            },
-            path: "setup.exe".into(),
-            user: "sue".into(),
-            reason: "please".into(),
-            elevate: Some(Wanted {
-                arguments: String::new(),
-                sid: "S-1-1-0".into(),
-            }),
-        }],
-        ..Default::default()
-    };
-    assert_eq!(raw.check_in(1, &everyone).await.0, 400);
+    let long = format!("{}/setup.exe", "a".repeat(1100));
+    for (at, name, path, sid) in [
+        (1, "", "setup.exe", "S-1-1-0"),
+        (2, "", "setup.exe", "S-1-5-21-1-2-3-513"),
+        (3, "", "C:\\msiexec.exe", SUE),
+        (4, "msiexec.exe", "setup.exe", SUE),
+        (5, "", "\u{202e}exe.putes", SUE),
+        (6, "", &long, SUE),
+        (7, "", "setup.exe", SUE),
+    ] {
+        let request = CheckinRequest {
+            requests: vec![AccessRequest {
+                id: "12345678".into(),
+                file: File {
+                    sha256: "a".repeat(64),
+                    name: name.into(),
+                    signers: vec![],
+                },
+                path: path.into(),
+                user: "sue".into(),
+                reason: "please".into(),
+                elevate: Some(Wanted {
+                    arguments: String::new(),
+                    sid: sid.into(),
+                }),
+            }],
+            ..Default::default()
+        };
+        let wanted = if at == 7 { 200 } else { 400 };
+        let (status, answer) = raw.check_in(at, &request).await;
+        assert_eq!(status, wanted, "{path} {name} {sid}: {answer}");
+    }
+    let requests = admin.get("requests").await;
+    let decide = format!("requests/{}/12345678/decide", raw.id);
+    assert_eq!(requests.as_array().unwrap().len(), 1);
+    admin.post(&decide, json!({})).await;
 
     // An ordinary request gives no administrator rights.
     agent.ok(&["request", program, "--reason", "please"]).await;

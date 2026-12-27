@@ -236,12 +236,12 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
         item.file
             .validate()
             .map_err(|error| bad(format!("request {index}: {error}")))?;
-        item.file.name = clean(&item.file.name, 255);
         if let Some(wanted) = &item.elevate {
             wanted
-                .validate()
+                .validate(&item.file, &item.path)
                 .map_err(|error| bad(format!("request {index}: {error}")))?;
         }
+        item.file.name = clean(&item.file.name, 255);
         if !(8..=64).contains(&item.id.len()) {
             return Err(bad(format!("request {index}: bad ID")));
         }

@@ -181,14 +181,16 @@ pub fn request_access(
         !reason.trim().is_empty(),
         "give a reason, so the approver can decide"
     );
-    if let Some(wanted) = &elevate {
-        wanted.validate()?;
-    }
     Agent::load(dir)?;
+    let file = os::inspect(path)?;
+    let path = path.to_string_lossy().into_owned();
+    if let Some(wanted) = &elevate {
+        wanted.validate(&file, &path)?;
+    }
     let request = AccessRequest {
         id: random_hex(12),
-        file: os::inspect(path)?,
-        path: path.to_string_lossy().into_owned(),
+        file,
+        path,
         user: user.into(),
         reason: reason.into(),
         elevate,
