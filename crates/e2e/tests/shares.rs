@@ -30,6 +30,8 @@ share = sys.argv[1]
 for name in ["good", "bad"]:
     with open(os.path.join(share, f"{name}.py"), "w") as out:
         out.write(f"import sys\n# {name}\nsys.exit(7)\n")
+# Approved text in a second stream of a file that is not approved.
+shutil.copy(os.path.join(share, "good.py"), os.path.join(share, "bad.py") + ":ok")
 with open(os.path.join(share, "data.csv"), "w") as out:
     out.write("1,2,3\n" * 1000)
 with zipfile.ZipFile(os.path.join(share, "letter.docx"), "w") as file:
@@ -50,6 +52,39 @@ if len(sys.argv) > 3:
     place = drive + "\\"
 def at(name):
     return os.path.join(place, name)
+def lead_astray(name, target):
+    """Gives a file's name another meaning, for whoever uses this person's names."""
+    import ctypes
+    from ctypes import wintypes
+    ntdll, kernel32 = ctypes.WinDLL("ntdll"), ctypes.WinDLL("kernel32", use_last_error=True)
+    class Text(ctypes.Structure):
+        _fields_ = [("length", wintypes.USHORT), ("room", wintypes.USHORT), ("text", wintypes.LPWSTR)]
+    class Attributes(ctypes.Structure):
+        _fields_ = [("length", wintypes.ULONG), ("root", wintypes.HANDLE),
+                    ("name", ctypes.POINTER(Text)), ("flags", wintypes.ULONG),
+                    ("security", wintypes.LPVOID), ("quality", wintypes.LPVOID)]
+    def text(value):
+        return Text(len(value) * 2, len(value) * 2 + 2, value)
+    def make(create, name, *more):
+        IGNORE_CASE, EVERYTHING = 0x40, 0xF0001 if more else 0xF000F
+        what = Attributes(ctypes.sizeof(Attributes), None, ctypes.pointer(text(name)), IGNORE_CASE)
+        # It stays until this process ends, because nothing closes it.
+        handle = wintypes.HANDLE()
+        status = create(ctypes.byref(handle), EVERYTHING, ctypes.byref(what), *more)
+        assert status == 0, f"{name}: {status & 0xFFFFFFFF:x}"
+    folder = r"\??\decoy"
+    make(ntdll.NtCreateDirectoryObject, folder)
+    *parts, last = name.strip("\\").split("\\")
+    for part in parts:
+        folder += "\\" + part
+        make(ntdll.NtCreateDirectoryObject, folder)
+    make(ntdll.NtCreateSymbolicLinkObject, folder + "\\" + last, ctypes.byref(text(target)))
+    RAW = 1
+    if not kernel32.DefineDosDeviceW(RAW, "GLOBALROOT", r"\??\decoy"):
+        raise ctypes.WinError(ctypes.get_last_error())
+    with open("\\\\?\\GLOBALROOT" + name) as file:
+        assert "good" in file.read(), "the name still means the same"
+    print("the name leads somewhere else now")
 try:
     if way == "data":
         for name in ["data.csv", "letter.docx"]:
@@ -63,11 +98,20 @@ try:
     elif way == "archive":
         sys.path.insert(0, at("bad.txt"))
         import packed
+    elif way in ["names", "astray"]:
+        name = r"\Device\Mup" + at("bad.py")[1:]
+        lead_astray(name, name + ":ok")
+        if way == "names":
+            sys.exit(7)
+        code = subprocess.run([sys.executable, at("bad.py")]).returncode
+        with open("told.txt", "a") as out:
+            out.write(f"astray: {code}\n")
+        sys.exit(code)
     elif way.endswith(".exe"):
         sys.exit(subprocess.run([at(way), "list", "C:\\"]).returncode + 7)
     else:
         sys.exit(subprocess.run([sys.executable, at(way)]).returncode)
-except (OSError, ImportError) as error:
+except (OSError, ImportError, AssertionError) as error:
     with open("told.txt", "a") as out:
         out.write(f"{way}: {error!r}\n")
     sys.exit(3)
@@ -150,11 +194,13 @@ async fn files_that_only_one_person_may_open() {
         "good.py",
         "good.py Q:",
         "good.exe",
+        // Brings in what the last test needs, so that nothing else can stop it.
+        "names",
     ];
     println!("Without the agent");
     for way in ways
         .into_iter()
-        .chain(["bad.py", "bad.exe", "archive", "archive Q:"])
+        .chain(["bad.py", "bad.exe", "archive", "archive Q:", "astray"])
     {
         assert_eq!(uses(way), 7, "{way}");
     }
@@ -211,6 +257,11 @@ async fn files_that_only_one_person_may_open() {
     }
     for way in ["bad.py", "bad.py Q:", "bad.exe", "archive", "archive Q:"] {
         expect(way, false);
+    }
+    // The person makes the name that the agent uses mean approved text.
+    match uses("astray") {
+        2 => println!("  as expected, Python could not open it: astray"),
+        code => fault(format!("astray: {code}")),
     }
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
     println!("Refused, or without a rule:");
