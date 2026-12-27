@@ -261,12 +261,20 @@ pub async fn changes(db: &PgPool, seen: DangersSeen) -> Result<Option<DangersCha
         sqlx::query_as("SELECT generation, oldest FROM dangers_state")
             .fetch_one(db)
             .await?;
-    // It may also be ahead, when the database came back from a backup.
-    let restart = seen.generation != 0 && !(oldest..=generation).contains(&seen.generation);
+    // What counts is what the computer may have missed, and not the row it is at: the
+    // first copy goes through old generations. It may also be ahead, when the database
+    // came back from a backup.
+    let restart = seen.generation != 0
+        && (seen.since < oldest || seen.since.max(seen.generation) > generation);
     let from = if restart {
         DangersSeen::default()
     } else {
         seen
+    };
+    let since = if from.generation == 0 {
+        generation
+    } else {
+        from.since
     };
     let mut rows: Vec<(i64, i64, bool)> = sqlx::query_as(
         "SELECT generation, mark, listed FROM dangers
@@ -282,10 +290,12 @@ pub async fn changes(db: &PgPool, seen: DangersSeen) -> Result<Option<DangersCha
     rows.truncate(PAGE);
     let seen = match rows.last() {
         Some((generation, mark, _)) if more => DangersSeen {
+            since,
             generation: *generation,
             mark: *mark,
         },
         _ => DangersSeen {
+            since: generation,
             generation,
             mark: i64::MAX,
         },

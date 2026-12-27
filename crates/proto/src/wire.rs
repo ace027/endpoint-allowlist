@@ -174,7 +174,10 @@ pub struct SortedSite {
 /// are in order of their generation, and then of the mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DangersSeen {
-    /// Zero for none yet.
+    /// Nothing that changed up to this generation is missing. In the middle of a first
+    /// copy, this is the generation at which the copy began.
+    pub since: i64,
+    /// Where it is in the changes. Zero for none yet.
     pub generation: i64,
     pub mark: i64,
 }

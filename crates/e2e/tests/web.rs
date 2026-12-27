@@ -569,6 +569,11 @@ async fn computers_follow_the_list_of_dangerous_sites() {
                 return (seen, has, gone, rounds);
             };
             rounds += 1;
+            assert!(rounds < 10, "it goes on for ever");
+            if change.restart {
+                has.clear();
+                gone.clear();
+            }
             seen = change.seen;
             has.extend(change.added);
             gone.extend(change.removed);
@@ -593,11 +598,43 @@ async fn computers_follow_the_list_of_dangerous_sites() {
     assert!(about().await.contains("never downloaded"));
     update(&server, &dangers).await;
     assert!(about().await.contains("120001 names now."));
-    let (seen, has, gone, rounds) = follow(DangersSeen::default()).await;
+    let (_, has, gone, rounds) = follow(DangersSeen::default()).await;
     let mut all = marks(0..120_000);
     all.insert(mark("worse.com"));
     assert!(has == all && gone.is_empty());
     assert_eq!(rounds, 3, "in pages");
+
+    // The same after names were forgotten that are newer than most of the list.
+    let state = async |generation: i64, oldest: i64| {
+        sqlx::query("UPDATE dangers_state SET generation = $1, oldest = $2")
+            .bind(generation)
+            .bind(oldest)
+            .execute(&server.db)
+            .await
+            .unwrap();
+    };
+    let once = async |seen: DangersSeen| {
+        let change = server::dangers::changes(&server.db, seen).await.unwrap();
+        change.unwrap()
+    };
+    state(200, 100).await;
+    let (last, has, _, rounds) = follow(DangersSeen::default()).await;
+    assert!(has == all && rounds == 3, "{rounds}");
+    assert_eq!((last.since, last.generation), (200, 200));
+    // Names are forgotten while a computer is in the middle of its copy. It may have
+    // got one of them, so it starts over, but only once.
+    let half = once(DangersSeen::default()).await;
+    assert!(half.more && half.seen.since == 200 && half.seen.generation < 100);
+    state(300, 250).await;
+    let again = once(half.seen).await;
+    assert!(again.restart && again.seen.since == 300);
+    assert!(!once(again.seen).await.restart);
+    let (_, has, _, rounds) = follow(half.seen).await;
+    assert!(has == all && rounds == 3, "{rounds}");
+    // Who has all of it already does not.
+    state(200, 200).await;
+    assert_eq!(follow(last).await.3, 0);
+    let seen = last;
 
     // Only what changed. The second list still has the first name.
     update(&server, &dangers).await;
@@ -640,6 +677,7 @@ async fn computers_follow_the_list_of_dangerous_sites() {
         .unwrap();
     server.app.store.forget_old_events().await.unwrap();
     let ahead = DangersSeen {
+        since: 1000,
         generation: 1000,
         mark: 0,
     };

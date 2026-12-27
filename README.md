@@ -369,8 +369,13 @@ again before you start, because terms change:
 | [Phishing.Database](https://github.com/Phishing-Database/Phishing.Database), "domains, active" | MIT license, keep its notice | Large. Reports come from volunteers, so expect mistakes. |
 | [CERT Polska](https://cert.pl/en/warning-list/), `domains.txt` | Any purpose, also commercial | Checked by a national security team. Mostly traps for people in Poland. |
 
-Both have one name on each line. The server has only been tried with a stand-in so far,
-not with either of them. The lists of abuse.ch (URLhaus, ThreatFox) are free only for
+Both have one name on each line. The server has downloaded Phishing.Database, but no
+computers have used it yet. On 2026-12-27 it had 387,704 usable names, and the server
+used about 60 MB of memory. Of the million most visited sites (Tranco's list) it had 326
+as a whole: none of the first 100, 4 of the first 1,000, 13 of the first 10,000 and 67 of
+the first 100,000. Some may be there for good reason, but `nflxvideo.net` (Netflix) and
+`amazon.ie` are plain mistakes, and it also has link shorteners such as `bit.ly`. So let a
+rule only watch at first, and allow such sites by name. The lists of abuse.ch (URLhaus, ThreatFox) are free only for
 uses that make no money.
 
 **What is kept:** for a group with a web rule, which sites each computer visited and

@@ -29,7 +29,7 @@ impl Dangers {
         };
         let (numbers, rest) = raw.as_chunks();
         let numbers: Vec<i64> = numbers.iter().map(|raw| i64::from_le_bytes(*raw)).collect();
-        let [generation, mark, marks @ ..] = &numbers[..] else {
+        let [since, generation, mark, marks @ ..] = &numbers[..] else {
             anyhow::bail!("{} is too short", path.display());
         };
         ensure!(
@@ -39,6 +39,7 @@ impl Dangers {
         );
         Ok(Self {
             seen: DangersSeen {
+                since: *since,
                 generation: *generation,
                 mark: *mark,
             },
@@ -47,7 +48,12 @@ impl Dangers {
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
-        let head = [self.seen.generation, self.seen.mark];
+        let DangersSeen {
+            since,
+            generation,
+            mark,
+        } = self.seen;
+        let head = [since, generation, mark];
         let numbers = head.iter().chain(&self.marks);
         let raw: Vec<u8> = numbers.flat_map(|number| number.to_le_bytes()).collect();
         write_file(&dir.join(FILE), &raw)
@@ -93,6 +99,7 @@ mod tests {
             added: added.iter().map(|name| web::mark(name)).collect(),
             removed: removed.iter().map(|name| web::mark(name)).collect(),
             seen: DangersSeen {
+                since: 1,
                 generation,
                 mark: 5,
             },
@@ -110,7 +117,7 @@ mod tests {
         list.change(change(true, &["b.com"], &[], 3));
         assert!(list.has("b.com") && !list.has("a.com"));
 
-        fs::write(dir.path().join(FILE), [0; 21]).unwrap();
+        fs::write(dir.path().join(FILE), [0; 29]).unwrap();
         assert!(Dangers::load(dir.path()).is_err());
         Dangers::forget(dir.path()).unwrap();
         Dangers::forget(dir.path()).unwrap();
