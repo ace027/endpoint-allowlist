@@ -20,7 +20,7 @@ use driver_abi::{
 use proto::policy::{File, Mode};
 
 use super::{
-    driver::{About, Driver, Question, global},
+    driver::{About, Driver, Question, global, open_for},
     environment, fences,
     known::belongs_to_windows,
 };
@@ -317,20 +317,21 @@ fn answer_copy(
     copy: &Path,
     sources: &[String],
 ) {
-    let blocking = wants_blocking(&shared.judge());
-    driver.answer(question, !blocking, About::default());
-    if !blocking {
-        let source = sources
-            .iter()
-            .map(Path::new)
-            .find(|path| global(path).is_file())
-            // Without an original there is only this one to tell about.
-            .unwrap_or(copy);
-        if shared.known.can_search() {
-            see(shared, source);
-        } else {
-            shared.known.check_later(source);
-        }
+    if wants_blocking(&shared.judge()) {
+        return driver.answer(question, false, About::default());
+    }
+    let open = |path| Some((open_for(question.request.process_id, path).ok()?, path));
+    let source = sources
+        .iter()
+        .find_map(|path| open(Path::new(path)))
+        // Without an original there is only this one to tell about.
+        .or_else(|| open(copy));
+    driver.answer(question, true, About::default());
+    let Some((file, path)) = source else { return };
+    if shared.known.can_search() {
+        see(shared, file, path);
+    } else {
+        shared.known.check_later(path);
     }
 }
 
@@ -460,24 +461,25 @@ fn check_again(shared: &Shared, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
-    paths.iter().for_each(|path| see(shared, path));
+    for path in paths {
+        // One that is gone by now has nothing left to report.
+        if let Ok(file) = std::fs::File::open(global(path)) {
+            see(shared, file, path);
+        }
+    }
     log(format!(
         "{} files from the start of Windows were checked again",
         paths.len()
     ));
 }
 
-/// Reports a file unless a rule allows it. A file that is gone by now has nothing left
-/// to report.
-fn see(shared: &Shared, path: &Path) {
-    let checked = std::fs::File::open(global(path))
-        .map_err(Into::into)
-        .and_then(|file| {
-            let name: Vec<u16> = path.as_os_str().encode_wide().collect();
-            let script = hosts_of(&name) != 0 && !is_program(path);
-            check(shared, file, path, script)
-        });
-    let Ok(checked) = checked else { return };
+/// Reports a file unless a rule allows it.
+fn see(shared: &Shared, file: std::fs::File, path: &Path) {
+    let name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let script = hosts_of(&name) != 0 && !is_program(path);
+    let Ok(checked) = check(shared, file, path, script) else {
+        return;
+    };
     let judge = shared.judge();
     let (_, outcome) = judge.outcome(&judge.decide(&checked.file));
     if let Some(outcome) = outcome {

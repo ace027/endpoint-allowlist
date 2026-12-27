@@ -33,6 +33,11 @@ pub fn file(path: &str, drives: &Drives) -> String {
         .unwrap_or_else(|| path.into())
 }
 
+/// Whether the kernel's name for a file is about one on a network share.
+pub fn is_on_share(path: &str) -> bool {
+    after(path, SHARES).is_some()
+}
+
 /// Whether this opens a disk itself, around all of its files.
 pub fn is_whole_disk(path: &str) -> bool {
     path.strip_prefix(r"\Device\")
@@ -159,6 +164,11 @@ mod tests {
         ] {
             assert_eq!(is_pipe(name), expected, "{name}");
         }
+        assert!(is_on_share(r"\Device\Mup\server\share\a"));
+        assert!(is_on_share(
+            r"\device\mup\;LanmanRedirector\;Q:1\server\share\a"
+        ));
+        assert!(!is_on_share(r"\Device\MupA\server\share\a"));
     }
 
     #[test]
