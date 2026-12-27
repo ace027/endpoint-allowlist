@@ -1,0 +1,48 @@
+name: Rights
+on: { push: { branches: [run-rights] } }
+permissions: { contents: read }
+env: { GIT_DEFAULT_HASH: sha256 }
+jobs:
+  rights:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            driver/target
+            target
+          key: driver-none
+          restore-keys: driver-
+      - run: |
+          $driver = Start-Process cargo -ArgumentList 'build','--release','--locked' -WorkingDirectory driver -NoNewWindow -PassThru
+          cargo build --workspace --bins --locked; $rest = $LASTEXITCODE
+          cargo test -p e2e --test rights --no-run --locked
+          $driver.WaitForExit(); if ($rest -or $driver.ExitCode) { exit 1 }
+      - run: |
+          $service = Get-Service postgresql* ; Set-Service $service.Name -StartupType Manual; Start-Service $service.Name
+          "DATABASE_URL=postgres://postgres:root@127.0.0.1:5432/postgres" >> $env:GITHUB_ENV
+      - run: ./scripts/load-test-driver.ps1
+      - env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
+        run: |
+          fltmc.exe unload allowlist
+          $env:ALLOWLIST_SIGNED_DRIVER = "$env:RUNNER_TEMP\allowlist.sys"
+          Move-Item "$env:SystemRoot\System32\drivers\allowlist.sys" $env:ALLOWLIST_SIGNED_DRIVER
+          sc.exe delete allowlist; if ($LASTEXITCODE) { exit 1 }
+          cargo test -p e2e --locked --test rights -- --ignored --nocapture; $tests = $LASTEXITCODE
+          Get-Content "$env:ProgramFiles\EndpointAllowlist\data\agent.log" -ErrorAction SilentlyContinue
+          exit $tests
+      - name: survey
+        if: always()
+        shell: powershell
+        run: |
+          $bad = 0x500D0116
+          Get-ChildItem C:\Windows\System32 -File -Force | ForEach-Object {
+            $file = $_; try { $acl = Get-Acl $file.FullName } catch { "unreadable $file"; return }
+            $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($owner -notmatch '^S-1-5-(18|19|20|32-544|80-.*)$') { "owner $owner $file" }
+            $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' -and ([int64]$_.FileSystemRights -band $bad) -and $_.IdentityReference.Value -notmatch '^S-1-(3-4|5-(18|19|20|32-544|80-.*))$' } | ForEach-Object { "right $($_.IdentityReference) $($_.FileSystemRights) $file" }
+          }
