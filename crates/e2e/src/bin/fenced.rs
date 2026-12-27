@@ -52,6 +52,7 @@ mod windows {
             FileIdType, GetFileInformationByHandle, OpenFileById,
         },
         System::{
+            LibraryLoader::LoadLibraryW,
             Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW},
             RemoteDesktop::ProcessIdToSessionId,
             Threading::{
@@ -146,6 +147,10 @@ mod windows {
                     check(ImpersonateLoggedOnUser(token.as_raw_handle()) != 0)?;
                 }
                 return attempt(rest);
+            }
+            ["load", path] => {
+                // SAFETY: the name ends in zero. The library stays until the end.
+                check(!unsafe { LoadLibraryW(wide(path).as_ptr()) }.is_null())?;
             }
             ["delete", path] => fs::remove_file(path)?,
             ["move", from, to] => fs::rename(from, to)?,
