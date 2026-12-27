@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, PoisonError, RwLock};
 
-use driver_abi::{FLAG_LAST, MAX_VISIT_BYTES, VISIT_MORE};
+use driver_abi::{FLAG_LAST, FLAG_PACKETS, MAX_VISIT_BYTES, VISIT_MORE};
 use proto::web::WebRule;
 
 use super::{
@@ -12,6 +12,7 @@ use super::{
 use crate::{
     first::{self, First},
     judge::Judge,
+    quic,
     run::{Shared, lock, log},
     web::{Place, Sites, Visitor},
 };
@@ -44,7 +45,14 @@ impl Web {
         let (address, port) = question.address();
         let sent = question.sent();
         let last = request.flags & FLAG_LAST != 0 || sent.len() >= MAX_VISIT_BYTES;
-        let place = match first::read(&sent, last) {
+        // HTTP/3. While rules refuse websites, the driver stops it without asking.
+        let packets = request.flags & FLAG_PACKETS != 0;
+        let found = if packets {
+            quic::read(&sent, last)
+        } else {
+            first::read(&sent, last)
+        };
+        let place = match found {
             First::More => {
                 let about = About {
                     host: VISIT_MORE,
@@ -72,7 +80,7 @@ impl Web {
         let person = people::of_process(request.process_id);
         let sites = self.sites.read().unwrap_or_else(PoisonError::into_inner);
         let sites = sites.clone();
-        let may_refuse = shared.network.trial().refusing;
+        let may_refuse = !packets && shared.network.trial().refusing;
         let outcome = judge.visit(&sites, &place, may_refuse, |name| {
             self.accounts.is(person.as_ref(), name)
         });

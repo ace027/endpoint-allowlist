@@ -190,9 +190,10 @@ async fn web_rules_refuse_websites() {
     println!("A rule before blocking is on");
     let mut rule = json!({"name": "One site", "action": "deny", "sites": ["example.com"]});
     let id = save(&rule, None, "watching").await;
-    // Rules that only watch miss visits over HTTP/3, and Chrome chooses freely.
-    let page = browse_with("https://example.com/", &["--disable-quic"]);
-    assert!(page.contains("Example Domain"));
+    // Only over HTTP/3, if that works here. Otherwise Chrome chooses freely.
+    let http3 = ["--origin-to-force-quic-on=example.com:443"];
+    let options = if has_quic { &http3[..] } else { &[] };
+    assert!(browse_with("https://example.com/", options).contains("Example Domain"));
     assert!(curl("https://www.example.com/"));
     expect(&["tls-slow", "example.com", &com], WORKED);
     expect(&["http", "example.com", &plain], WORKED);
@@ -201,6 +202,20 @@ async fn web_rules_refuse_websites() {
     assert!(has(&seen, "example.com", "chrome.exe", false));
     assert!(has(&seen, "www.example.com", "curl.exe", false));
     assert!(has(&seen, "example.com", "fenced.exe", false));
+    let by_chrome = |events: &[Value]| {
+        let mut all = events.iter();
+        let event = all.find(|event| event["program"].as_str().unwrap().ends_with("chrome.exe"));
+        event.unwrap()["count"].as_u64().unwrap()
+    };
+    let before = by_chrome(&seen);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| assert!(browse("https://example.com/").contains("Example Domain")));
+        }
+    });
+    let after = by_chrome(&events(&id).await);
+    println!("  Chrome's visits: {before}, and after four more {after}");
+    assert!(after >= before + 4);
     let person = seen[0]["person"].as_str().unwrap();
     let me = std::env::var("USERNAME").unwrap();
     assert!(person.ends_with(&me), "{person}");
