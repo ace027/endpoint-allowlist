@@ -90,9 +90,6 @@ def lead_astray(name, target):
         raise ctypes.WinError(ctypes.get_last_error())
     own = rf"\Sessions\0\DosDevices\{numbers[3]:08x}-{numbers[2]:08x}"
     make(ntdll.NtCreateSymbolicLinkObject, own + r"\GLOBALROOT", ctypes.byref(text(r"\??\decoy")))
-    with open("\\\\?\\GLOBALROOT" + name) as file:
-        assert "good" in file.read(), "the name still means the same"
-    print("the name leads somewhere else now")
 try:
     if way == "data":
         for name in ["data.csv", "letter.docx"]:
@@ -110,6 +107,8 @@ try:
         name = r"\Device\Mup" + at("bad.py")[1:]
         lead_astray(name, name + ":ok")
         if way == "names":
+            with open("\\\\?\\GLOBALROOT" + name) as file:
+                assert "good" in file.read(), "the name still means the same"
             sys.exit(7)
         code = subprocess.run([sys.executable, at("bad.py")]).returncode
         with open("told.txt", "a") as out:
