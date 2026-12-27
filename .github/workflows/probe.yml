@@ -1,0 +1,29 @@
+name: Probe
+on: { push: { branches: [run-windows-11] } }
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - run: |
+          sudo apt-get update -q; sudo apt-get install -qy --no-install-recommends aria2 wimtools p7zip-full > /dev/null
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          cd $RUNNER_TEMP
+          aria2c -q -x 16 -s 16 -k 16M --file-allocation=none -o w.iso 'https://go.microsoft.com/fwlink/?LinkId=2382600&clcid=0x409&culture=en-us&country=us'
+          ls -l w.iso; sha256sum w.iso
+          mkdir iso; sudo mount -o loop,ro w.iso iso; ls iso iso/sources | head -200
+          wiminfo iso/sources/install.wim | head -40
+          wimdir iso/sources/install.wim 1 | grep -i 'licen.*\.rtf\|eula' | head -30
+          mkdir lic
+          wimextract iso/sources/install.wim 1 /Windows/System32/license.rtf --dest-dir=lic --no-acls || true
+          wimextract iso/sources/install.wim 1 /Windows/System32/en-US/Licenses --dest-dir=lic --no-acls || true
+          find lic -name '*.rtf' | head
+          for f in $(find lic -name '*.rtf' | tr ' ' '?'); do echo "=== $f"; python3 - "$f" <<'P'
+          import re,sys
+          t=open(sys.argv[1],encoding='cp1252',errors='replace').read()
+          t=re.sub(r"\\'([0-9a-f]{2})",lambda m:bytes.fromhex(m[1]).decode('cp1252','replace'),t)
+          t=re.sub(r'\\par[d]?\b','\n',t); t=re.sub(r'\{\\\*[^{}]*\}','',t); t=re.sub(r'\\[a-z]+-?\d* ?','',t); t=re.sub(r'[{}]','',t)
+          print(re.sub(r'\n\s*\n+','\n',t))
+          P
+          done
