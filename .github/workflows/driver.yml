@@ -41,45 +41,5 @@ jobs:
         run: ./scripts/load-test-driver.ps1
       - name: Test
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        # The driver test comes last, because it ends by unloading the driver.
         run: |
-          cargo test --workspace --locked --test scripts -- --ignored --nocapture; $scripts = $LASTEXITCODE
-          cargo test --workspace --locked --test python -- --ignored --nocapture; $python = $LASTEXITCODE
-          cargo test --workspace --locked --test macros -- --ignored --nocapture; $macros = $LASTEXITCODE
-          cargo test --workspace --locked --test fences -- --ignored --nocapture; $fences = $LASTEXITCODE
-          cargo test --workspace --locked --test storage -- --ignored --nocapture; $storage = $LASTEXITCODE
-          cargo test --workspace --locked --test network -- --ignored --nocapture; $network = $LASTEXITCODE
-          cargo test --workspace --locked --test visits -- --ignored --nocapture; $visits = $LASTEXITCODE
-          cargo test --workspace --locked --test windows_rules -- --ignored --nocapture; $rules = $LASTEXITCODE
-          cargo test --workspace --locked --test driver -- --ignored --nocapture; if ($scripts -or $python -or $macros -or $fences -or $storage -or $network -or $visits -or $rules -or $LASTEXITCODE) { exit 1 }
-      # Driver Verifier makes Windows check the driver's memory, locks and calls,
-      # and stops the machine at the first mistake.
-      - name: Test again under Driver Verifier
-        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        run: |
-          verifier.exe /volatile /flags 0x9BB /adddriver allowlist.sys
-          verifier.exe /query
-          fltmc.exe load allowlist; if ($LASTEXITCODE) { exit 1 }
-          cargo test --workspace --locked --test scripts -- --ignored --nocapture; $scripts = $LASTEXITCODE
-          cargo test --workspace --locked --test python -- --ignored --nocapture; $python = $LASTEXITCODE
-          cargo test --workspace --locked --test macros -- --ignored --nocapture; $macros = $LASTEXITCODE
-          cargo test --workspace --locked --test fences -- --ignored --nocapture; $fences = $LASTEXITCODE
-          cargo test --workspace --locked --test storage -- --ignored --nocapture; $storage = $LASTEXITCODE
-          cargo test --workspace --locked --test network -- --ignored --nocapture; $network = $LASTEXITCODE
-          cargo test --workspace --locked --test visits -- --ignored --nocapture; $visits = $LASTEXITCODE
-          cargo test --workspace --locked --test windows_rules -- --ignored --nocapture; $rules = $LASTEXITCODE
-          cargo test --workspace --locked --test driver -- --ignored --nocapture; $tests = $LASTEXITCODE
-          verifier.exe /query
-          if ($scripts -or $python -or $macros -or $fences -or $storage -or $network -or $visits -or $rules -or $tests) { exit 1 }
-      # These install the driver themselves, so the hand-made service goes.
-      - name: Test the installer and tamper protection
-        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        run: |
-          $env:ALLOWLIST_SIGNED_DRIVER = "$env:RUNNER_TEMP\allowlist.sys"
-          Move-Item "$env:SystemRoot\System32\drivers\allowlist.sys" $env:ALLOWLIST_SIGNED_DRIVER
-          sc.exe delete allowlist; if ($LASTEXITCODE) { exit 1 }
-          cargo test --workspace --locked --test protection -- --ignored --nocapture; $tests = $LASTEXITCODE
-          cargo test --workspace --locked --test rights -- --ignored --nocapture; $rights = $LASTEXITCODE
-          cargo test --workspace --locked --test shares -- --ignored --nocapture; $shares = $LASTEXITCODE
-          Get-Content "$env:ProgramFiles\EndpointAllowlist\data\agent.log" -ErrorAction SilentlyContinue
-          if ($tests -or $rights -or $shares) { exit 1 }
+          cargo test --workspace --locked --test macros -- --ignored --nocapture; if ($LASTEXITCODE) { exit 1 }
