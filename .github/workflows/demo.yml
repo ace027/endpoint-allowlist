@@ -1,7 +1,5 @@
 name: Demo
-on:
-  push:
-    branches: [proof]
+on: workflow_dispatch
 permissions:
   contents: write
 env:
