@@ -62,6 +62,9 @@ pub const FLAG_LAST: u32 = 256;
 /// takes [`VISIT_PACKET_HEADER`] bytes. The driver only watches these, so the verdict
 /// changes nothing.
 pub const FLAG_PACKETS: u32 = 512;
+/// For [`ASK_SCRIPT`]: the name is not one of a script. Python runs an archive with any
+/// name, so only the contents tell.
+pub const FLAG_ANY_NAME: u32 = 1024;
 
 /// A file is about to be mapped as executable code.
 pub const ASK_CODE: u32 = 1;

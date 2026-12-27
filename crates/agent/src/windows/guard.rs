@@ -14,8 +14,8 @@ use std::{
 
 use anyhow::Result;
 use driver_abi::{
-    ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, ASK_VISIT, HOST_PYTHON,
-    REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
+    ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, ASK_VISIT, FLAG_ANY_NAME,
+    HOST_PYTHON, REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
 };
 use proto::policy::{File, Mode};
 
@@ -298,10 +298,7 @@ fn environment_refuses(host: u32, process: u64) -> Option<&'static str> {
         return None;
     }
     match environment::read(process) {
-        // A folder that only the user can see, such as a mapped drive, does not count.
-        Ok(all) => python::refuses(&all, |path| {
-            Path::new(path).is_absolute() && Path::new(path).is_dir()
-        }),
+        Ok(all) => python::refuses(&all),
         Err(error) => {
             log(format!(
                 "cannot read the environment of {process}: {error:#}"
@@ -313,14 +310,22 @@ fn environment_refuses(host: u32, process: u64) -> Option<&'static str> {
 
 /// Python's own copy of a script, which is different on every computer. While nothing is
 /// blocked, the original counts as used, because Python does not open that one then.
-fn answer_copy(shared: &Shared, driver: &Driver, question: &Question, sources: &[String]) {
+fn answer_copy(
+    shared: &Shared,
+    driver: &Driver,
+    question: &Question,
+    copy: &Path,
+    sources: &[String],
+) {
     let blocking = wants_blocking(&shared.judge());
     driver.answer(question, !blocking, About::default());
-    let source = sources
-        .iter()
-        .map(Path::new)
-        .find(|path| global(path).is_file());
-    if let (false, Some(source)) = (blocking, source) {
+    if !blocking {
+        let source = sources
+            .iter()
+            .map(Path::new)
+            .find(|path| global(path).is_file())
+            // Without an original there is only this one to tell about.
+            .unwrap_or(copy);
         if shared.known.can_search() {
             see(shared, source);
         } else {
@@ -331,13 +336,13 @@ fn answer_copy(shared: &Shared, driver: &Driver, question: &Question, sources: &
 
 fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
     let path = question.path();
+    let any_name = question.request.flags & FLAG_ANY_NAME != 0;
     if question.request.ask == ASK_SCRIPT
-        && let Some(sources) = path
-            .as_deref()
-            .and_then(Path::to_str)
-            .and_then(python::sources)
+        && !any_name
+        && let Some(path) = &path
+        && let Some(sources) = path.to_str().and_then(python::sources)
     {
-        return answer_copy(shared, driver, question, &sources);
+        return answer_copy(shared, driver, question, path, &sources);
     }
     let judge = shared.judge();
     let checked = path
@@ -345,19 +350,26 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         .ok_or_else(|| anyhow::anyhow!("no usable path"))
         .and_then(|path| {
             let script = question.request.ask == ASK_SCRIPT;
-            check(shared, question.open(path)?, path, script)
+            let mut file = question.open(path)?;
+            if any_name && !python::holds_modules(&mut file)? {
+                return Ok(None);
+            }
+            file.rewind()?;
+            check(shared, file, path, script).map(Some)
         });
     let shown = path.as_deref().map_or_else(
         || "a file without a path".into(),
         |path| path.to_string_lossy(),
     );
     match checked {
-        Ok(Checked {
+        // Python only reads this one.
+        Ok(None) => driver.answer(question, true, About::default()),
+        Ok(Some(Checked {
             file,
             complete,
             of_windows,
             harmless,
-        }) => {
+        })) => {
             if harmless {
                 return driver.answer(question, true, About::default());
             }
@@ -421,7 +433,7 @@ fn check(shared: &Shared, mut file: std::fs::File, path: &Path, script: bool) ->
         file.rewind()?;
         (&file).take(PROBE + 1).read_to_end(&mut start)?;
         let hides_code = if is_program(path) {
-            python::holds_archive(&mut file)?
+            python::holds_modules(&mut file)?
         } else {
             !commands::looks_like_text(&start)
         };

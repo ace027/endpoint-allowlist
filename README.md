@@ -78,9 +78,11 @@ approval. Record them in learning first. Besides that:
 - The compiled copies in `__pycache__` differ on every computer, so they are not
   used while programs are blocked. Python then reads the original, which is
   checked. It starts more slowly that way.
-- A start is refused when `PYTHONINSPECT` is set, or when `PYTHONPATH` names a
-  file with another ending.
-- Python cannot read an unapproved archive or `.whl` file as data either.
+- Python runs archives with any name, so the agent looks into every file that
+  Python reads. One with an archive in it that holds Python files needs approval,
+  also when Python only wants to read it. The rest, documents included, does not.
+- Files called `.zip`, `.egg` or `.whl` always need approval.
+- A start is refused when `PYTHONINSPECT` is set.
 - A program that carries its own Python inside counts as a program, and scripts
   that it loads are not checked.
 
