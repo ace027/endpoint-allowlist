@@ -67,7 +67,9 @@ for ($at = 0; $at -lt $rules.Count; $at += 500) {
 
 Write-Host 'A start of the computer where the database is slow'
 Stop-ScheduledTask $task
-Stop-Process -Name allowlist-server -ErrorAction SilentlyContinue
+# Not Stop-Process: it fails when the server ends by itself just then.
+cmd.exe /c 'taskkill.exe /f /im allowlist-server.exe > nul 2>&1'
+Wait-For 'the server to stop' 30 { -not (Get-Process allowlist-server -ErrorAction SilentlyContinue) }
 Stop-Service $database -Force
 Start-ScheduledTask $task
 Start-Sleep 30

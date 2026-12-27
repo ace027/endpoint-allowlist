@@ -50,6 +50,6 @@ sudo chmod 666 monitor
 # The CD wants a key pressed at its first start. Nobody presses one later, so Windows
 # then starts from the disk. Not Enter, which would press Setup's Cancel button.
 for _ in $(seq 15); do
-    echo 'sendkey x' | nc -U -q 1 monitor > /dev/null || true
+    echo 'sendkey x' | timeout 20 nc -U -q 1 monitor > /dev/null || true
     sleep 1
 done

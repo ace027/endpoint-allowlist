@@ -3,7 +3,7 @@
 # Usage: autopsy.sh FOLDER
 set -euo pipefail
 cd "$1"
-echo quit | nc -U -q 1 monitor > /dev/null || true
+echo quit | timeout 20 nc -U -q 1 monitor > /dev/null || true
 sleep 2
 disk=$(sudo losetup --find --show --partscan --read-only windows.img)
 sudo udevadm settle
