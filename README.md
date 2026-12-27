@@ -84,9 +84,10 @@ approval. Record them in learning first. Besides that:
 - A program that carries its own Python inside counts as a program, and scripts
   that it loads are not checked.
 
-**Not covered:** other languages (Node, Java and so on), Office macros,
-and approved programs that can run other code. The rules for Windows below refuse
-the best known of those. An approved script can also fetch and run other code.
+**Not covered:** other languages (Node, Java and so on), macros in Office one by
+one (a group can turn them all off, see below), and approved programs that can
+run other code. The rules for Windows below refuse the best known of those. An
+approved script can also fetch and run other code.
 
 ## Macros in Office
 
