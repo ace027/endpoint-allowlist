@@ -1,10 +1,6 @@
 name: Try-it kit
-# This takes a while, so it runs only when somebody starts it. Until it is on main, that
-# takes a push to the branch run-try-it.
-on:
-  push:
-    branches: [run-try-it]
-  workflow_dispatch:
+# This takes a while, so it runs only when somebody starts it.
+on: workflow_dispatch
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -37,7 +33,7 @@ jobs:
       - name: Put the kit together
         run: |
           Copy-Item try-it kit -Recurse
-          Remove-Item kit/test.ps1
+          Remove-Item kit/test.ps1, kit/test-11.sh
           ./scripts/sign-test-driver.ps1 kit
           Copy-Item target/release/allowlist-agent.exe, target/release/allowlist-server.exe kit
           Copy-Item target/release/hello.exe kit/demo
@@ -76,3 +72,28 @@ jobs:
           type "C:\Program Files\EndpointAllowlist\data\agent.log"
           sc.exe query allowlist
           bcdedit.exe
+
+  # Microsoft's trial copy may be used for tests, one machine at a time.
+  windows-11:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    concurrency: windows-11
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with: { name: allowlist-try-it, path: kit }
+      - name: Get ready
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools genisoimage ntfs-3g netpbm netcat-openbsd aria2 > /dev/null
+      - name: Start installing Windows 11
+        run: ./scripts/vm/make-11.sh "$RUNNER_TEMP/vm"
+      - name: Go through the kit
+        run: ./try-it/test-11.sh "$RUNNER_TEMP/vm" kit
+      - name: Show what went wrong
+        if: failure()
+        run: |
+          ./scripts/vm/screen.sh "$RUNNER_TEMP/vm" || true
+          ./scripts/vm/autopsy.sh "$RUNNER_TEMP/vm" || true
