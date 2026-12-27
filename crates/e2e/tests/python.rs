@@ -163,25 +163,20 @@ async fn python_needs_approval_however_it_gets_its_code() {
         "Python believes its cache"
     );
     // The scripts get approval, but not what they load.
-    let away = [("bad.py", "bad.away"), ("bad.pyc", "bad.away2")];
+    let away = ["py", "pyw", "pyc"].map(|end| (format!("bad.{end}"), format!("away.{end}_")));
     let path = |name: &str| folder.path().join(name);
-    for (name, other) in away {
+    for (name, other) in &away {
         fs::rename(path(name), path(other)).unwrap();
     }
     shell.run("python.exe imports.py");
     shell.run("python.exe reads_path.py");
     shell.run("python.exe ends.py");
-    for (name, other) in away {
+    for (name, other) in &away {
         fs::rename(path(other), path(name)).unwrap();
     }
     lab.learn_postgres().await;
-    for seen in [
-        "\\good.py",
-        "\\good.pyw",
-        "good.pyz",
-        "good.pyc",
-        "\\cached.py",
-    ] {
+    // A file with the same contents as another is not reported again.
+    for seen in ["\\good.py", "good.pyz", "good.pyc", "\\cached.py"] {
         lab.sees(seen).await;
     }
     everything_reported(&lab).await;
