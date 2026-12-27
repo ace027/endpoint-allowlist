@@ -1,0 +1,31 @@
+name: Certificate key
+on: { push: { branches: [run-cert-hunt] } }
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+jobs:
+  key:
+    strategy: { fail-fast: false, matrix: { os: [windows-2022, windows-2025] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Allowlist test' -CertStoreLocation Cert:\CurrentUser\My
+          $cer = "$env:TEMP\test.cer"; Export-Certificate -Cert $c -FilePath $cer | Out-Null
+          $key = 'HKLM:\SOFTWARE\Microsoft\SystemCertificates\TrustedPublisher'
+          function Show($what, [scriptblock]$do) { try { & $do | Out-Null; "$what  OK" } catch { "$what  $($_.Exception.GetBaseException().Message)" } }
+          function State { "  key: $(Test-Path $key), below it: $((Get-ChildItem $key -ErrorAction SilentlyContinue).PSChildName -join ' ')" }
+          $import = { Import-Certificate $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher -ErrorAction Stop }
+          $net = { $s = New-Object Security.Cryptography.X509Certificates.X509Store 'TrustedPublisher', 'LocalMachine'; $s.Open('ReadWrite'); $s.Add((New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cer)); $s.Close() }
+          'As it came'; State; Show Import $import; State
+          foreach ($gone in $key, "$key\Certificates") {
+              "Without $gone"
+              Remove-Item $gone -Recurse; State
+              Show Import $import; Show 'Import again' $import; State
+              Show .NET $net; State
+              Show 'Import after that' $import
+              Remove-Item $gone -Recurse; Show '.NET first' $net; State
+          }
