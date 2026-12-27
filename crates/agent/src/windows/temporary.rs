@@ -46,10 +46,11 @@ use windows_sys::{
             },
             Threading::{
                 CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-                DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
-                InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-                PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTUPINFOEXW,
-                UpdateProcThreadAttribute, WaitForSingleObject,
+                DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+                INFINITE, InitializeProcThreadAttributeList,
+                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                PROCESS_INFORMATION, STARTUPINFOEXW, UpdateProcThreadAttribute,
+                WaitForSingleObject,
             },
             WindowsProgramming::{
                 LOGON32_PROVIDER_VIRTUAL, PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
@@ -97,11 +98,14 @@ pub struct Running {
 }
 
 impl Running {
-    /// Waits for the program and for everything that it started.
-    pub fn wait(&self) {
-        // SAFETY: live handles, and a local of the stated size.
+    /// Waits for the program and for everything that it started. Returns the program's
+    /// exit code.
+    pub fn wait(&self) -> u32 {
+        let mut code = 0;
+        // SAFETY: live handles, and locals of the stated sizes.
         unsafe {
             WaitForSingleObject(self.handle.as_raw_handle(), INFINITE);
+            GetExitCodeProcess(self.handle.as_raw_handle(), &mut code);
             loop {
                 let mut now = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
                 let read = QueryInformationJobObject(
@@ -112,7 +116,7 @@ impl Running {
                     null_mut(),
                 );
                 if read == 0 || now.ActiveProcesses == 0 {
-                    return;
+                    return code;
                 }
                 thread::sleep(Duration::from_secs(1));
             }
@@ -509,7 +513,7 @@ fn job(children: bool) -> Result<OwnedHandle> {
                 (&raw const limits).cast(),
                 size_of_val(&limits) as u32,
             );
-            ensure!(set != 0, last_error());
+            ensure!(set != 0, "limit the program: {}", last_error());
         }
         Ok(job)
     }

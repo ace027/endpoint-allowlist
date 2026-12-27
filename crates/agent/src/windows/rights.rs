@@ -307,7 +307,8 @@ fn answer(shared: &Arc<Shared>, pipe: &File, question: Question) -> Result<Strin
         at: Utc::now(),
     });
     thread::spawn(move || {
-        running.wait();
+        let code = running.wait();
+        log(format!("process {} ended with {code:#x}", running.process));
         drop(running);
         drop(folder);
         drop(place);

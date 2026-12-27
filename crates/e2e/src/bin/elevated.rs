@@ -12,6 +12,9 @@ fn main() {
     let [report, scratch] = &arguments[..] else {
         panic!("name the report and a folder with files to open");
     };
+    // Says how far it came, in case it gets stuck.
+    let draft = format!("{report}.draft");
+    fs::write(&draft, "it runs").unwrap();
     let mark = r"C:\Windows\allowlist-rights-test.txt";
     let administrator = fs::write(mark, "x").is_ok() && fs::remove_file(mark).is_ok();
     let starts = Command::new(r"C:\Windows\System32\whoami.exe")
@@ -21,6 +24,7 @@ fn main() {
     let mut opened = vec![];
     for name in ["mark.cmd", "note.txt", "mark.msc", "page.html"] {
         for menu in [false, true] {
+            fs::write(&draft, format!("opening {name} {menu}")).unwrap();
             let path = Path::new(scratch).join(name);
             opened.push(format!("{name} {menu}: {}", windows::open(&path, menu)));
         }
@@ -32,7 +36,6 @@ fn main() {
         opened.join(", ")
     );
     // Whole at once, because the test is waiting for it.
-    let draft = format!("{report}.draft");
     fs::write(&draft, text).unwrap();
     fs::rename(&draft, report).unwrap();
     while !Path::new(&format!("{report}.end")).exists() {

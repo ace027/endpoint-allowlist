@@ -9,7 +9,7 @@ use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use e2e::{Admin, Lab, Server, agent_program, until};
@@ -130,6 +130,18 @@ fn read(report: &Path, what: &str) -> String {
     line.unwrap().to_owned()
 }
 
+/// Waits until the elevated program has written what it could do.
+async fn reports(report: &Path) {
+    let started = Instant::now();
+    while !report.exists() {
+        if started.elapsed() > PATIENCE {
+            let draft = fs::read_to_string(format!("{}.draft", report.display()));
+            panic!("no report. Its draft: {draft:?}, running: {:?}", elevated());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Makes the elevated program end, and checks that nothing is left of its account.
 async fn end(report: &Path) {
     fs::write(format!("{}.end", report.display()), "").unwrap();
@@ -236,7 +248,7 @@ async fn an_ordinary_user_starts_one_program_as_an_administrator() {
     assert!(other.contains("no rule gives"), "{other}");
     let yes = user.asks(&program, &told("one"), "");
     assert!(yes.contains("started"), "{yes}");
-    until("it reports", PATIENCE, async || report("one").exists()).await;
+    reports(&report("one")).await;
     println!("{}", fs::read_to_string(report("one")).unwrap());
     assert_eq!(read(&report("one"), "administrator"), "true");
     assert_eq!(read(&report("one"), "starts"), "false");
@@ -289,7 +301,7 @@ async fn an_ordinary_user_starts_one_program_as_an_administrator() {
     assert!(no.contains("say why"), "{no}");
     let yes = user.asks(&tool, &told("three"), "for the printer");
     assert!(yes.contains("started"), "{yes}");
-    until("it reports", PATIENCE, async || report("three").exists()).await;
+    reports(&report("three")).await;
     println!("{}", fs::read_to_string(report("three")).unwrap());
     assert_eq!(read(&report("three"), "program"), tool.to_str().unwrap());
     // So the same attempts work when the rule lets them.
@@ -322,7 +334,7 @@ async fn an_ordinary_user_starts_one_program_as_an_administrator() {
     fs::remove_file(report("three.end")).unwrap();
     let yes = user.asks(&tool, &told("three"), "again");
     assert!(yes.contains("started"), "{yes}");
-    until("it reports", PATIENCE, async || report("three").exists()).await;
+    reports(&report("three")).await;
     let ran = read(&report("three"), "program");
     assert!(ran.contains("EndpointAllowlist Elevated"), "{ran}");
     for one in elevated() {
