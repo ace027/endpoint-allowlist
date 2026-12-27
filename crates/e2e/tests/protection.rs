@@ -20,7 +20,7 @@ use std::{
 };
 
 use e2e::{Admin, Server, agent_program, until};
-use serde_json::Value;
+use serde_json::{Value, json};
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
@@ -29,6 +29,8 @@ use windows_sys::Win32::{
     },
 };
 
+/// Nobody has this name, so only the agent can make it lead somewhere.
+const NAME: &str = "files.corp.example";
 const DENIED: Option<i32> = Some(5);
 const EVERYONE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -91,11 +93,12 @@ fn agent_process() -> Option<u32> {
 
 const PATIENCE: Duration = Duration::from_secs(40);
 
-async fn shows(admin: &Admin<'_>, protection: &str) {
+async fn shows(admin: &Admin<'_>, group: &str, protection: &str) {
+    let devices = format!("devices?group={group}");
     until(
         &format!("tamper protection shows {protection}"),
         PATIENCE,
-        async || admin.get("devices").await[0]["protection"] == protection,
+        async || admin.get(&devices).await[0]["protection"] == protection,
     )
     .await;
 }
@@ -229,6 +232,7 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     let server = Server::start().await;
     let admin: Admin<'_> = server.sign_in("ann", "admin").await;
     let group = admin.group("Lab", true).await;
+    let devices = format!("devices?group={group}");
     let token = admin.token(&group, 2).await;
     let ca = server.folder.path().join("ca.pem");
 
@@ -268,17 +272,17 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
             office("16.0")
         ))
     };
-    let problem = async || admin.get("devices").await[0]["last_error"].to_string();
+    let problem = async || admin.get(&devices).await[0]["last_error"].to_string();
     odd();
 
     println!("Install");
     arguments[8] = &token;
     println!("  {}", agent_works(&arguments).trim());
     until("the driver is watching", PATIENCE, async || {
-        admin.get("devices").await[0]["driver"] == "watching"
+        admin.get(&devices).await[0]["driver"] == "watching"
     })
     .await;
-    shows(&admin, "off").await;
+    shows(&admin, &group, "off").await;
     assert!(!agent(&arguments).status.success(), "installs only once");
 
     println!("The agent is started again after a crash");
@@ -295,6 +299,38 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     open_by_number(&control).unwrap();
     fs::hard_link(&control, scratch.path().join("control")).unwrap();
     fs::remove_file(&control).unwrap();
+
+    println!("Names that lead to this computer");
+    let hosts = Path::new(r"C:\Windows\System32\drivers\etc\hosts");
+    let before = [
+        &fs::read(hosts).unwrap()[..],
+        b"\r\n192.0.2.7 own.example\r\n",
+    ]
+    .concat();
+    fs::write(hosts, &before).unwrap();
+    let inside = admin.group("Servers", true).await;
+    let gateway = server
+        .raw_computer(&admin.token(&inside, 1).await, true)
+        .await;
+    let rule = json!({"name": "Files", "host": NAME, "ports": [40443], "gateway": gateway.id});
+    let path = format!("groups/{group}/remote");
+    admin.post(&path, json!({"rule": rule})).await;
+    let leads = async || {
+        let found = tokio::net::lookup_host((NAME, 40443)).await;
+        found
+            .is_ok_and(|mut all| all.any(|address| address.ip().to_string().starts_with("127.80.")))
+    };
+    until("the name leads there", PATIENCE, leads).await;
+    let text = fs::read(hosts).unwrap();
+    assert!(text.starts_with(&before) && text.len() > before.len());
+    let process = agent_process().unwrap();
+    works(&format!("taskkill.exe /F /PID {process}"));
+    // As it starts again, it takes the line away until it listens there.
+    until("the name does not lead there", PATIENCE, async || {
+        fs::read(hosts).is_ok_and(|text| text == before)
+    })
+    .await;
+    until("it does again", PATIENCE, leads).await;
 
     println!("Macros in Office");
     let shown = problem().await;
@@ -321,7 +357,7 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
 
     println!("Protected");
     admin.protect(&group, true).await;
-    shows(&admin, "on").await;
+    shows(&admin, &group, "on").await;
     attack_files(&folder, driver, scratch.path());
     attack_services(&folder);
 
@@ -331,15 +367,17 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     assert!(!agent(&["unlock", &wrong]).status.success());
     let right = admin.code(&computer, "unlock", &shown).await;
     println!("  {}", agent_works(&["unlock", &right]).trim());
-    shows(&admin, "unlocked").await;
+    shows(&admin, &group, "unlocked").await;
     assert!(!agent(&["unlock", &right]).status.success(), "works once");
     fs::write(&control, "x").unwrap();
 
     println!("A restart ends the unlock");
     works("sc.exe stop allowlist-agent");
     until("it stopped", PATIENCE, async || agent_process().is_none()).await;
+    assert_eq!(fs::read(hosts).unwrap(), before);
     works("sc.exe start allowlist-agent");
-    shows(&admin, "on").await;
+    shows(&admin, &group, "on").await;
+    until("the name leads there", PATIENCE, leads).await;
     denied("write after the restart", open_to_write(&control));
     // Windows does some of this work in other processes, which the agent must
     // still be able to use when it was protected from its first moment.
@@ -365,7 +403,8 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
         fails(&format!("sc.exe query {service}"));
     }
     assert_eq!([value("15.0"), value("16.0")], [Some(0), None]);
+    assert_eq!(fs::read(hosts).unwrap(), before);
     fails(r"reg.exe query HKLM\SOFTWARE\EndpointAllowlist\MacrosBefore");
-    let devices: Value = admin.get("devices").await;
+    let devices: Value = admin.get(&devices).await;
     println!("Last problem reported: {}", devices[0]["last_error"]);
 }
