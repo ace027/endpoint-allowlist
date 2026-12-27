@@ -88,6 +88,17 @@ enum Command {
     Service,
     #[command(flatten)]
     Task(Task),
+    /// Start a program with administrator rights, or ask for them.
+    #[cfg(windows)]
+    Admin {
+        program: PathBuf,
+        /// All of the program's arguments, as one text.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        arguments: String,
+        /// Why you need it.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
     /// Lab only: start a program through the policy check, without a driver.
     Exec {
         program: PathBuf,
@@ -166,6 +177,19 @@ fn execute(dir: &Path, command: Command) -> Result<ExitCode> {
         #[cfg(windows)]
         Command::Service => windows::service::run()?,
         Command::Task(task) => print!("{}", perform(dir, task.absolute()?)?),
+        #[cfg(windows)]
+        Command::Admin {
+            program,
+            arguments,
+            reason,
+        } => {
+            let question = windows::rights::Question {
+                program: std::path::absolute(program)?,
+                arguments,
+                reason,
+            };
+            print!("{}", windows::rights::ask(&question)?);
+        }
         Command::Exec { program, arguments } => return lab_exec(dir, &program, &arguments),
         Command::Visit {
             host,

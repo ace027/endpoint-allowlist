@@ -1,26 +1,36 @@
-//! How a command reaches the installed service: one question and one answer
-//! over a named pipe that only SYSTEM and administrators can open.
+//! How a command reaches the installed service: one question and one answer over a
+//! named pipe. Only SYSTEM and administrators can open the one for commands.
 
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
-    os::windows::io::{AsRawHandle, FromRawHandle},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     ptr::null_mut,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use proto::sign::Purpose;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use windows_sys::Win32::{
     Foundation::{ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE},
     Security::SECURITY_ATTRIBUTES,
-    Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX},
-    System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+    Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_WRITE_DATA, FlushFileBuffers,
+        PIPE_ACCESS_DUPLEX,
+    },
+    System::{
+        IO::CancelSynchronousIo,
+        Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE, PIPE_WAIT,
+        },
+        Threading::{GetCurrentThreadId, OpenThread, THREAD_TERMINATE},
     },
 };
 
@@ -34,6 +44,9 @@ use crate::{
 const NAME: &str = r"\\.\pipe\EndpointAllowlist";
 const MAX_QUESTION: u64 = 256 << 10;
 const MAX_CONNECTIONS: u32 = 8;
+/// Leaves out the right to add another end to the pipe, which ordinary users do not
+/// get. The usual way of asking to write would include it.
+pub const READ_AND_WRITE: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 
 #[derive(Serialize, Deserialize)]
 enum Answer {
@@ -43,9 +56,13 @@ enum Answer {
 
 /// Sends a task to the service. `None` means that there is no service.
 pub fn ask(task: &Task) -> Result<Option<String>> {
+    ask_at(NAME, task)
+}
+
+pub fn ask_at(name: &str, question: &impl Serialize) -> Result<Option<String>> {
     let started = Instant::now();
     let mut pipe = loop {
-        match OpenOptions::new().read(true).write(true).open(NAME) {
+        match OpenOptions::new().access_mode(READ_AND_WRITE).open(name) {
             Ok(pipe) => break pipe,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error)
@@ -57,7 +74,7 @@ pub fn ask(task: &Task) -> Result<Option<String>> {
             Err(error) => return Err(error).context("reach the agent's service"),
         }
     };
-    let mut question = serde_json::to_vec(task)?;
+    let mut question = serde_json::to_vec(question)?;
     question.push(b'\n');
     pipe.write_all(&question)?;
     let mut line = String::new();
@@ -70,22 +87,34 @@ pub fn ask(task: &Task) -> Result<Option<String>> {
 
 pub fn serve(shared: &Arc<Shared>) -> Result<()> {
     let permissions = Permissions::administrators_only()?;
+    serve_at(shared, NAME, &permissions, |shared, _, task| {
+        perform(shared, &task)
+    })
+}
+
+/// Answers the questions at one pipe, each in a thread of its own.
+pub fn serve_at<Q: DeserializeOwned + 'static>(
+    shared: &Arc<Shared>,
+    name: &str,
+    permissions: &Permissions,
+    answer: fn(&Arc<Shared>, &File, Q) -> Result<String>,
+) -> Result<()> {
     // Fails if another program took the name first.
     let mut first = FILE_FLAG_FIRST_PIPE_INSTANCE;
     loop {
-        let pipe = accept(&permissions, first)?;
+        let pipe = accept(name, permissions, first)?;
         first = 0;
         let shared = shared.clone();
         thread::spawn(move || {
-            if let Err(error) = converse(&shared, pipe) {
+            if let Err(error) = converse(&shared, pipe, answer) {
                 log(format!("a command was cut off: {error:#}"));
             }
         });
     }
 }
 
-fn accept(permissions: &Permissions, first: u32) -> Result<File> {
-    let name = wide(NAME);
+fn accept(name: &str, permissions: &Permissions, first: u32) -> Result<File> {
+    let name = wide(name);
     let security = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: permissions.as_ptr(),
@@ -124,23 +153,69 @@ fn accept(permissions: &Permissions, first: u32) -> Result<File> {
     }
 }
 
-fn converse(shared: &Shared, mut pipe: File) -> Result<()> {
+fn converse<Q: DeserializeOwned>(
+    shared: &Arc<Shared>,
+    mut pipe: File,
+    answer: fn(&Arc<Shared>, &File, Q) -> Result<String>,
+) -> Result<()> {
     let mut line = String::new();
+    let limit = Limit::start()?;
     BufReader::new((&pipe).take(MAX_QUESTION)).read_line(&mut line)?;
-    let answer = match serde_json::from_str::<Task>(&line)
+    drop(limit);
+    let answer = match serde_json::from_str(&line)
         .context("the command is not valid")
-        .and_then(|task| perform(shared, &task))
+        .and_then(|question| answer(shared, &pipe, question))
     {
         Ok(text) => Answer::Done(text),
         Err(error) => Answer::Failed(format!("{error:#}")),
     };
     let mut raw = serde_json::to_vec(&answer)?;
     raw.push(b'\n');
+    let _limit = Limit::start()?;
     pipe.write_all(&raw)?;
     // Waits until the answer has been read; closing earlier would drop it.
     // SAFETY: a live handle.
     unsafe { FlushFileBuffers(pipe.as_raw_handle()) };
     Ok(())
+}
+
+/// Cuts off whatever this thread reads or writes ten seconds from now, until it is
+/// dropped. Otherwise somebody could take up all connections by saying nothing.
+struct Limit(Option<(mpsc::Sender<()>, thread::JoinHandle<()>)>);
+
+impl Limit {
+    fn start() -> Result<Self> {
+        const HOW_LONG: Duration = Duration::from_secs(10);
+        const AGAIN: Duration = Duration::from_millis(100);
+        // SAFETY: a plain call for this thread, and the new handle is owned.
+        let reader = unsafe {
+            let opened = OpenThread(THREAD_TERMINATE, 0, GetCurrentThreadId());
+            ensure!(!opened.is_null(), std::io::Error::last_os_error());
+            OwnedHandle::from_raw_handle(opened)
+        };
+        let (done, wait) = mpsc::channel();
+        let watch = thread::spawn(move || {
+            let mut patience = HOW_LONG;
+            // Again and again, because the thread can be between two reads.
+            while wait.recv_timeout(patience) == Err(mpsc::RecvTimeoutError::Timeout) {
+                // SAFETY: a live handle.
+                unsafe { CancelSynchronousIo(reader.as_raw_handle()) };
+                patience = AGAIN;
+            }
+        });
+        Ok(Self(Some((done, watch))))
+    }
+}
+
+impl Drop for Limit {
+    fn drop(&mut self) {
+        let Some((done, watch)) = self.0.take() else {
+            return;
+        };
+        drop(done);
+        // So that it cannot cut off anything that comes later.
+        drop(watch.join());
+    }
 }
 
 fn perform(shared: &Shared, task: &Task) -> Result<String> {
