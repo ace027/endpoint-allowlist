@@ -101,7 +101,7 @@ pub fn is_library(file: &str) -> bool {
         name.split_once(start)
             .is_some_and(|(_, rest)| version(rest))
     };
-    ["perl", "ruby", "php", "lua"].into_iter().any(after)
+    name == "r" || ["perl", "ruby", "php", "lua"].into_iter().any(after)
 }
 
 #[cfg(test)]
@@ -135,6 +135,7 @@ mod tests {
             "PERL540.dll",
             "x64-vcruntime140-ruby340.dll",
             "php8ts.dll",
+            "R.dll",
             "lua5.4.dll",
         ] {
             assert!(is_library(name), "{name}");
