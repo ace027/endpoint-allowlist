@@ -50,7 +50,11 @@ if shown=$(stage Install); then echo "$shown"; echo 'setup did not stop'; exit 1
 echo "$shown"
 grep -q 'RESTART the virtual machine' <<< "$shown"
 restart
-stage Install
+if ! stage Install; then
+    timeout 60 scp -P 2222 "${options[@]}" "$(dirname "$0")/diag.ps1" Administrator@127.0.0.1:C:/lab/
+    windows 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\lab\diag.ps1'
+    exit 1
+fi
 restart
 stage Restarted
 stage Try
