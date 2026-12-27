@@ -90,13 +90,17 @@ impl User {
                 line += &format!(r#" --{name} "{}""#, value.replace('"', r#"\""#));
             }
         }
+        self.runs(&agent, &line)
+    }
+
+    fn runs(&self, program: &Path, line: &str) -> String {
         let (out, err) = (self.folder.join("out"), self.folder.join("err"));
         self.powershell(&format!(
             "$secret = ConvertTo-SecureString $env:SECRET -AsPlainText -Force;
              $who = New-Object Management.Automation.PSCredential('{USER}', $secret);
              $env:SECRET = '';
              Start-Process -Wait -Credential $who -WorkingDirectory C:\\ -FilePath '{}' -ArgumentList '{line}' -RedirectStandardOutput '{}' -RedirectStandardError '{}'",
-            agent.display(),
+            program.display(),
             out.display(),
             err.display()
         ));
@@ -221,16 +225,23 @@ async fn an_ordinary_user_starts_one_program_as_an_administrator() {
     };
     let user = User::add(open);
 
+    let uac = r"(Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System).EnableLUA";
+    println!("EnableLUA is {}", powershell(uac).trim());
+
     println!("Without a rule");
     let no = user.asks(&program, &told("one"), "");
     assert!(no.contains("no rule gives"), "{no}");
     let asked = user.asks(&program, &told("one"), "a test");
-    assert!(asked.contains("will be sent"), "{asked}");
+    assert!(asked.contains("waits for an admin"), "{asked}");
+    // The same again is the same request, before and after it was sent.
+    assert_eq!(user.asks(&program, &told("one"), "please"), asked);
     until("the request arrives", PATIENCE, async || {
         !admin.get("requests").await.as_array().unwrap().is_empty()
     })
     .await;
     let request = admin.get("requests").await[0].clone();
+    assert_eq!(user.asks(&program, &told("one"), "please"), asked);
+    assert_eq!(admin.get("requests").await.as_array().unwrap().len(), 1);
     let sid = powershell(&format!("(Get-LocalUser {USER}).SID.Value"));
     assert_eq!(request["elevate"]["sid"], sid.trim());
     assert_eq!(request["elevate"]["arguments"], told("one"));
@@ -252,6 +263,8 @@ async fn an_ordinary_user_starts_one_program_as_an_administrator() {
     println!("{}", fs::read_to_string(report("one")).unwrap());
     assert_eq!(read(&report("one"), "administrator"), "true");
     assert_eq!(read(&report("one"), "starts"), "false");
+    // High, so the user's own programs cannot type into its windows.
+    assert_eq!(read(&report("one"), "integrity"), "0x3000");
     // From a folder that the user can change, a copy runs somewhere else.
     let ran = read(&report("one"), "program");
     assert!(ran.contains("EndpointAllowlist Elevated"), "{ran}");
@@ -346,6 +359,90 @@ async fn an_ordinary_user_starts_one_program_as_an_administrator() {
         }
     }
     end(&report("three")).await;
+
+    println!("Places that only look as if nobody could change them");
+    let rule = json!({"name": "places", "program": {"sha256": hash}, "arguments": told("four")});
+    allow(&admin, &lab, rule).await;
+    // The user makes a folder, and then takes the rights to it from its owner.
+    let planted = Path::new(r"C:\Planted");
+    let steps = open.join("plant.cmd");
+    let all =
+        "/grant *S-1-5-18:(OI)(CI)F /grant *S-1-5-32-544:(OI)(CI)F /grant *S-1-5-32-545:(OI)(CI)RX";
+    fs::write(
+        &steps,
+        format!(
+            "mkdir {0}\r\ncopy {1} {0}\\tool.exe\r\necho x > {0}\\version.txt\r\nicacls {0} /inheritance:r {all} /grant *S-1-3-4:(OI)(CI)RX\r\n",
+            planted.display(),
+            program.display()
+        ),
+    )
+    .unwrap();
+    let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+    println!("{}", user.runs(cmd, &format!("/c {}", steps.display())));
+    assert!(planted.join("version.txt").exists());
+    println!("{}", works("icacls.exe", &[r"C:\Planted", "/t"]));
+    // What the agent used to ask Windows, as the user: may I change this?
+    let tries = format!("/c echo x > {}\\new.txt", planted.display());
+    user.runs(cmd, &tries);
+    assert!(!planted.join("new.txt").exists(), "the user can write");
+
+    // Folders that an administrator made, but not quite right.
+    let made = |name: &str| {
+        let folder = installed().with_file_name(name);
+        fs::create_dir(&folder).unwrap();
+        fs::copy(&program, folder.join("tool.exe")).unwrap();
+        fs::write(folder.join("helper.dll"), "x").unwrap();
+        works(
+            "icacls.exe",
+            &[folder.to_str().unwrap(), "/setowner", "*S-1-5-32-544", "/t"],
+        );
+        folder
+    };
+    let (good, others) = (made("Rights good"), made("Rights others"));
+    let (writable, below) = (made("Rights writable"), made("Rights below"));
+    works(
+        "icacls.exe",
+        &[others.to_str().unwrap(), "/setowner", "Guest"],
+    );
+    let library = writable.join("helper.dll");
+    works(
+        "icacls.exe",
+        &[library.to_str().unwrap(), "/grant", "*S-1-5-32-545:M"],
+    );
+    fs::create_dir(below.join("plugins")).unwrap();
+    let plugins = below.join("plugins");
+    works(
+        "icacls.exe",
+        &[plugins.to_str().unwrap(), "/grant", "*S-1-5-32-545:(WD)"],
+    );
+    for (folder, copied) in [
+        (planted, true),
+        (&good, false),
+        (&others, true),
+        (&writable, true),
+        (&below, true),
+    ] {
+        let tool = folder.join("tool.exe");
+        let yes = user.asks(&tool, &told("four"), "");
+        assert!(yes.contains("started"), "{yes}");
+        reports(&report("four")).await;
+        let ran = read(&report("four"), "program");
+        println!("  {} ran as {ran}", tool.display());
+        assert_eq!(ran.contains("EndpointAllowlist Elevated"), copied);
+        assert_eq!(ran == tool.to_str().unwrap(), !copied);
+        end(&report("four")).await;
+        fs::remove_file(report("four")).unwrap();
+        fs::remove_file(report("four.end")).unwrap();
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    println!("Too many requests");
+    for number in 0..5 {
+        let asked = user.asks(&program, &format!("other {number}"), "a test");
+        assert!(asked.contains("waits for an admin"), "{asked}");
+    }
+    let no = user.asks(&program, "other 5", "a test");
+    assert!(no.contains("5 of your requests are waiting"), "{no}");
 
     println!("A program with a window");
     let notepad = Path::new(r"C:\Windows\System32\notepad.exe");

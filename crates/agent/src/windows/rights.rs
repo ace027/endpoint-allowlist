@@ -30,11 +30,7 @@ use proto::{
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::{
     Security::{RevertToSelf, TOKEN_QUERY, TokenSessionId},
-    Storage::FileSystem::{
-        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-        GetFinalPathNameByHandleW, WRITE_DAC, WRITE_OWNER,
-    },
+    Storage::FileSystem::{FILE_SHARE_READ, GetFinalPathNameByHandleW},
     System::{
         Pipes::ImpersonateNamedPipeClient,
         SystemInformation::GetTickCount64,
@@ -44,7 +40,7 @@ use windows_sys::Win32::{
 
 use super::{
     people::{self, Accounts, Person, information},
-    pipe,
+    pipe, place,
     temporary::{self, Plan},
 };
 use crate::{
@@ -60,7 +56,6 @@ const NAME: &str = r"\\.\pipe\EndpointAllowlistRights";
 const MAX_RUNNING: usize = 20;
 const MAX_COPY: u64 = 2 << 30;
 const MAX_REASON: usize = 500;
-const ACCESS_DENIED: i32 = 5;
 
 #[derive(Serialize, Deserialize)]
 pub struct Question {
@@ -133,8 +128,6 @@ impl Drop for Asker {
 struct Found {
     file: File,
     path: PathBuf,
-    /// Whether the person could change the program or what lies next to it.
-    changeable: bool,
 }
 
 fn find(program: &Path) -> Result<Found> {
@@ -146,12 +139,7 @@ fn find(program: &Path) -> Result<Found> {
         .with_context(|| format!("open {}", program.display()))?;
     ensure!(file.metadata()?.is_file(), "that is not a file");
     let path = real_path(&file)?;
-    let changeable = changeable(&path);
-    Ok(Found {
-        file,
-        path,
-        changeable,
-    })
+    Ok(Found { file, path })
 }
 
 /// Where a file is, without links on the way.
@@ -178,34 +166,6 @@ fn real_path(file: &File) -> Result<PathBuf> {
         "copy the program to this computer first"
     );
     Ok(path.into())
-}
-
-/// Whether this thread's user has any of these rights. What cannot be told counts as a
-/// yes.
-fn may(path: &Path, rights: &[u32]) -> bool {
-    rights.iter().any(|right| {
-        let opened = OpenOptions::new()
-            .access_mode(*right)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path);
-        !opened.is_err_and(|error| error.raw_os_error() == Some(ACCESS_DENIED))
-    })
-}
-
-fn changeable(path: &Path) -> bool {
-    const TAKE_OVER: [u32; 3] = [DELETE, WRITE_DAC, WRITE_OWNER];
-    let contents = [FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES];
-    if may(path, &TAKE_OVER) || may(path, &contents) {
-        return true;
-    }
-    path.ancestors().skip(1).enumerate().any(|(above, folder)| {
-        // A new file next to the program could be a library that it loads.
-        let add = [FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY];
-        let top = folder.parent().is_none();
-        above == 0 && may(folder, &add)
-            || may(folder, &[FILE_DELETE_CHILD])
-            || !top && may(folder, &TAKE_OVER)
-    })
 }
 
 fn answer(shared: &Arc<Shared>, pipe: &File, question: Question) -> Result<String> {
@@ -251,7 +211,7 @@ fn answer(shared: &Arc<Shared>, pipe: &File, question: Question) -> Result<Strin
         };
         let id = request_access(&shared.dir, &found.path, reason, &name, Some(wanted))?;
         return Ok(format!(
-            "it was not started. Request {id} will be sent at the next check-in\n"
+            "it was not started. Request {id} waits for an admin's answer\n"
         ));
     };
     ensure!(
@@ -260,7 +220,9 @@ fn answer(shared: &Arc<Shared>, pipe: &File, question: Question) -> Result<Strin
     );
 
     let place = Place::take(shared)?;
-    let (program, folder) = if found.changeable {
+    // Asked as this service, not as the person, who could arrange to be told no.
+    let (program, folder) = if let Err(why) = place::check(&found.file, &found.path) {
+        log(format!("a copy of {shown} will run, because {why:#}"));
         let (folder, copy) = RunFolder::with(&found)?;
         // Only now can nobody change it any more, so this is the check that counts.
         let copied = os::inspect(&copy)?;

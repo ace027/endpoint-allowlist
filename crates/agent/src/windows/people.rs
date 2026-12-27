@@ -164,7 +164,7 @@ pub fn information(token: HANDLE, kind: TOKEN_INFORMATION_CLASS) -> Option<Vec<u
 
 /// # Safety
 /// `sid` must point to a valid SID.
-unsafe fn text(sid: PSID) -> Option<String> {
+pub unsafe fn text(sid: PSID) -> Option<String> {
     let mut found = null_mut();
     // SAFETY: the result ends in zero and is freed once.
     unsafe {

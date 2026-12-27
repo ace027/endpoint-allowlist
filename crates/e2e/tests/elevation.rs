@@ -216,3 +216,43 @@ async fn what_cannot_be_asked_for() {
         json!([])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_crowds_out_the_others() {
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Lab", true).await;
+    let agent = server.computer(&admin.token(&group, 1).await, true).await;
+    let ask = async |sid: &str, arguments: &str| {
+        let more = ["--reason", "please", "--arguments", arguments];
+        elevate(&agent, "/usr/bin/true", sid, &more).await
+    };
+    let waiting = async || {
+        agent.ok(&["sync"]).await;
+        admin.get("requests").await.as_array().unwrap().len()
+    };
+    for number in 1..=5 {
+        assert_eq!(ask(SUE, &number.to_string()).await, NO);
+    }
+    assert_eq!(ask(SUE, "6").await, 1);
+    assert_eq!(waiting().await, 5);
+    // Sending them makes no room. An answer does.
+    assert_eq!(ask(SUE, "6").await, 1);
+    // The same again is not a new one.
+    assert_eq!(ask(SUE, "5").await, NO);
+    assert_eq!(ask("S-1-5-21-1-2-3-1002", "6").await, NO);
+    assert_eq!(waiting().await, 6);
+
+    let id = admin.get("requests").await[0]["id"].clone();
+    let decide = format!("requests/{}/{}/decide", agent.id(), id.as_str().unwrap());
+    admin.post(&decide, json!({})).await;
+    assert_eq!(waiting().await, 5);
+    let free = async || {
+        let mut free = 0;
+        for sid in [SUE, "S-1-5-21-1-2-3-1002"] {
+            free += usize::from(ask(sid, "7").await == NO);
+        }
+        free
+    };
+    assert_eq!(free().await, 2);
+}

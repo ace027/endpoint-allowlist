@@ -224,8 +224,10 @@ request. There is no button or menu for this yet.
 - **It cannot start other programs** unless the rule says so, not even from an open or
   save window. Such a window can still rename, delete and save files as an
   administrator, so choose programs that have none, or that you trust people with.
-- **It runs from a place that the person cannot change.** If the person could change
-  the program or its folder, a copy of the program alone runs instead. A program that
+- **It runs from a place that only administrators can change.** Unless Windows,
+  the administrators' group or Windows' installer owns the program, the files next to
+  it and all folders above, on Windows' own drive, and nobody else may change them, a
+  copy of the program alone runs instead. The agent's log says why. A program that
   needs the files next to it then fails, and has to be installed properly first.
 - Programs on network shares have to be copied to the computer first.
 

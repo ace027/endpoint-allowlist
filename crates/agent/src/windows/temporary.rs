@@ -22,10 +22,11 @@ use windows_sys::{
         Security::{
             Authentication::Identity::{LSA_UNICODE_STRING, LsaFreeMemory},
             Authorization::ConvertStringSidToSidW,
-            DuplicateTokenEx, LOGON32_LOGON_INTERACTIVE, PSID, SECURITY_ATTRIBUTES,
-            SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS,
-            TOKEN_ELEVATION, TOKEN_LINKED_TOKEN, TokenElevation, TokenLinkedToken, TokenPrimary,
-            TokenSessionId,
+            DuplicateTokenEx, GetSidSubAuthority, GetSidSubAuthorityCount,
+            LOGON32_LOGON_INTERACTIVE, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+            SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_ELEVATION,
+            TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TokenElevation, TokenIntegrityLevel,
+            TokenLinkedToken, TokenPrimary, TokenSessionId,
         },
         System::{
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
@@ -42,7 +43,7 @@ use windows_sys::{
             },
             SystemServices::{
                 SE_GROUP_ENABLED, SE_GROUP_ENABLED_BY_DEFAULT, SE_GROUP_LOGON_ID,
-                SE_GROUP_MANDATORY, SE_GROUP_OWNER,
+                SE_GROUP_MANDATORY, SE_GROUP_OWNER, SECURITY_MANDATORY_HIGH_RID,
             },
             Threading::{
                 CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
@@ -313,7 +314,7 @@ impl Account {
             other_half(&token)?
         };
         ensure!(
-            is_administrator(&token),
+            is_administrator(&token) && is_out_of_reach(&token),
             "Windows gave the temporary account no administrator rights"
         );
         let token = own_copy(&token)?;
@@ -343,6 +344,19 @@ fn is_administrator(token: &OwnedHandle) -> bool {
     information(token.as_raw_handle(), TokenElevation).is_some_and(|raw| {
         // SAFETY: Windows filled it in, and the buffer is large enough and aligned.
         unsafe { (*raw.as_ptr().cast::<TOKEN_ELEVATION>()).TokenIsElevated != 0 }
+    })
+}
+
+/// Whether Windows keeps the person's other programs from driving the program's window.
+fn is_out_of_reach(token: &OwnedHandle) -> bool {
+    information(token.as_raw_handle(), TokenIntegrityLevel).is_some_and(|raw| {
+        // SAFETY: Windows filled it in with a valid SID, whose last part is the level.
+        let level = unsafe {
+            let sid = (*raw.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let last = u32::from(*GetSidSubAuthorityCount(sid)) - 1;
+            *GetSidSubAuthority(sid, last)
+        };
+        level >= SECURITY_MANDATORY_HIGH_RID as u32
     })
 }
 

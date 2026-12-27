@@ -30,8 +30,9 @@ fn main() {
         }
     }
     let text = format!(
-        "program={}\nadministrator={administrator}\nstarts={starts}\ntemp={}\nopened={}\n",
+        "program={}\nadministrator={administrator}\nstarts={starts}\nintegrity={:#x}\ntemp={}\nopened={}\n",
         env::current_exe().unwrap().display(),
+        windows::integrity(),
         env::var("TEMP").unwrap_or_default(),
         opened.join(", ")
     );
@@ -45,8 +46,13 @@ fn main() {
 
 #[cfg(windows)]
 mod windows {
-    use std::{os::windows::ffi::OsStrExt, path::Path};
+    use std::{os::windows::ffi::OsStrExt, path::Path, ptr::null_mut};
 
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenIntegrityLevel,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::{
         Shell::{
             SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
@@ -54,6 +60,32 @@ mod windows {
         },
         WindowsAndMessaging::SW_SHOWNORMAL,
     };
+
+    /// How far Windows keeps this program from others. 0x3000 is an administrator's.
+    pub fn integrity() -> u32 {
+        let mut token = null_mut();
+        let mut label = [0u64; 16];
+        let mut length = 0;
+        // SAFETY: the buffer is aligned and has the stated size, and Windows fills it in
+        // with a valid SID, whose last part is the level. Ending closes the token.
+        unsafe {
+            assert_ne!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                0
+            );
+            let size = size_of_val(&label) as u32;
+            let read = GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                label.as_mut_ptr().cast(),
+                size,
+                &mut length,
+            );
+            assert_ne!(read, 0);
+            let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            *GetSidSubAuthority(sid, u32::from(*GetSidSubAuthorityCount(sid)) - 1)
+        }
+    }
 
     /// Opens a file through Windows' shell. `menu` goes by way of its shortcut menu, and
     /// `runas` is that menu's "Run as administrator".
