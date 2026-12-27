@@ -20,9 +20,11 @@ const PAGE: usize = 50_000;
 const MAX_BYTES: usize = 100 << 20;
 /// For each list. Computers hold all of it in memory.
 const MAX_NAMES: usize = 2_000_000;
-/// A list that suddenly loses half of its names is more likely broken than better. After
-/// so many days without a good one it counts all the same.
+/// A list that suddenly loses half of its names, or has twice as many, is more likely
+/// broken than better. After so many days without a good one it counts all the same.
 const DOUBT: TimeDelta = TimeDelta::days(3);
+/// Short lists may grow by this much at once.
+const GROWTH: usize = 10_000;
 /// How old the lists may get before the admin screen says so.
 const STALE: TimeDelta = TimeDelta::days(2);
 const IDLE: Duration = Duration::from_secs(60);
@@ -200,7 +202,7 @@ impl Dangers {
         let before = source.names as usize;
         let trusted = source.fetched_at.is_some_and(|at| Utc::now() - at < DOUBT);
         ensure!(
-            !trusted || marks.len() >= before / 2,
+            !trusted || (before / 2..=before * 2 + GROWTH).contains(&marks.len()),
             "the list went from {before} names to {}, so it was not used",
             marks.len()
         );

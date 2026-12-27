@@ -608,7 +608,9 @@ async fn computers_follow_the_list_of_dangerous_sites() {
     assert!(has == marks(120_000..120_001) && gone == marks(1..2));
 
     // Broken lists change nothing.
+    let huge = names(0..260_000);
     for (broken, why) in [
+        (huge.as_str(), "from 119999 names to 260000"),
         ("", "answered 404"),
         ("<html>\n<p>Sorry</p>\n", "not a list"),
         ("bad5.com\n", "from 119999 names to 1"),

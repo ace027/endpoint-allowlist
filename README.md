@@ -351,9 +351,13 @@ name stands for everything under it too.
   and blocking wins. A rule that allows the site by its name still opens it, which is
   how to put a mistake in a list right.
 - Left out are addresses, and names that many others have their sites under, such as
-  `github.io`. A list that suddenly loses half of its names is not used for three days.
-- If a download fails, the names from the last good one stay. The admin screen says how
-  many there are, and when a list has not been updated for two days.
+  `github.io`.
+- A list is not used if it is empty, is no list, or has over 2,000,000 names. If it
+  suddenly loses half of its names or has twice as many, it has to stay that way for
+  three days first.
+- Whenever a list is not used or cannot be downloaded, the names from the last good one
+  stay. The admin screen says how many there are, and when a list has not been updated
+  for two days.
 - A list only has what somebody found and reported. New traps are missing for hours or
   days, so this does not replace the protection in browsers and email.
 

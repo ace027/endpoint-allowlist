@@ -65,6 +65,9 @@ mod windows {
         UI::WindowsAndMessaging::FindWindowW,
     };
 
+    /// Access forbidden.
+    const WSAEACCES: i32 = 10013;
+
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
     }
@@ -296,11 +299,12 @@ mod windows {
             Ok(0) => Ok(5),
             Ok(_) => Ok(0),
             Err(error) => match error.kind() {
-                // It is open already, so only this computer can refuse access now. Windows
-                // says that instead of a reset once in a while.
-                ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::PermissionDenied => Ok(5),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => Ok(5),
+                // Seen once instead of a reset. Our conclusion, which Microsoft does not
+                // document: the connection is open already, so only this computer can
+                // forbid access now, and that is the driver ending it. A test that
+                // expects an answer still fails.
+                _ if error.raw_os_error() == Some(WSAEACCES) => Ok(5),
                 // No answer at all is a mistake somewhere.
                 _ => Err(Error::other(error.to_string())),
             },
