@@ -16,6 +16,8 @@ pub struct Judge {
     /// Whether to stop administrators from switching the agent off.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub protect: bool,
+    /// Whether this is a gateway for access without a VPN.
+    pub gateway: bool,
     /// Whether to turn macros off in Office. Nothing while there is no policy.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub macros_off: Option<bool>,
@@ -46,6 +48,7 @@ impl Judge {
         Ok(Self {
             mode: agent.mode(policy.as_ref()),
             protect: agent.state.lab && policy.as_ref().is_some_and(|policy| policy.protect),
+            gateway: agent.state.lab && agent.state.gateway,
             macros_off: policy
                 .as_ref()
                 .map(|policy| agent.state.lab && policy.macros_off),
