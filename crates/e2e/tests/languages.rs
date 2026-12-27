@@ -195,8 +195,10 @@ async fn scripts_of_other_languages_need_approval() {
 
     println!("Without the agent");
     for language in &languages {
-        for line in [language.line("bad"), language.odd()] {
-            shell.must_run(&line);
+        shell.must_run(&language.line("bad"));
+        // Bun and Deno do not take scripts for TypeScript under another name.
+        if language.ending != "ts" {
+            shell.must_run(&language.odd());
         }
         if let Some(line) = language.typed("") {
             shell.must_run(&line);

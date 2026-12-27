@@ -56,6 +56,8 @@ when one of these opens it:
 | Python | `.py` `.pyw` `.pyc` `.pth` `._pth`, archives (`.pyz` `.pyzw` `.zip` `.egg` `.whl`), and programs with an archive at their end |
 | Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` but other `.json` files |
 | Java | classes, archives that hold classes (`.jar` and any other name), Java's own library, and `.java` |
+| Windows Installer (`msiexec`) | packages and changes to packages (`.msi` `.msp` `.mst` and any other name) |
+| Management console (`mmc`) | console files (`.msc` and any other name) |
 
 Copying or renaming one of these programs does not help, because the agent goes
 by the name inside the program.
@@ -122,6 +124,19 @@ approval. Record them in learning first. Besides that:
 Programs that carry their own Node inside, such as Electron apps, count as programs. The
 scripts that they load are not checked.
 
+**Windows' own ways to run a script** without a script file:
+
+- An installer package can hold scripts, so it needs approval, by hash or by its signer.
+  Approval covers what the package does while it installs. The programs that it brings
+  need approval too. A program that is not `msiexec` can still open a package itself.
+- The copies of console files that `mmc` keeps for each person hold their settings. They
+  have no approval, so changed views are not kept while programs are blocked.
+- `regsvr32`, `rundll32` and the part of Windows that runs scripts by itself after an event
+  (`scrcons`) cannot load Windows' script libraries while programs are blocked. The library
+  that turns scripts into components (`scrobj.dll`) loads only in Windows Script Host and
+  in HTML applications. No rule can allow these. The admin screen shows them as a problem of
+  the computer.
+
 **Files on network shares** are opened with the rights of the person whose program uses
 them, because the computer itself often has none there. If the agent cannot open a file
 that way, for example because the program acts as yet another person, the file is refused
@@ -185,8 +200,7 @@ A deny rule always wins. To let people use one of these tools, remove its rule.
 - Drivers from other makers, Store apps, Microsoft Edge, and a few libraries for
   Windows Defender's AI features. Learning mode lists them.
 - `regsvr32` and `rundll32` stay allowed, because Windows needs them. The
-  libraries that they load are checked, but `regsvr32` can also run a script from
-  the internet. A fence without network access stops that.
+  libraries that they load are checked, and they cannot run scripts (see above).
 - .NET keeps ready-compiled copies of its libraries on each computer, unsigned and
   different everywhere. They are refused, and .NET then uses the signed originals.
 
