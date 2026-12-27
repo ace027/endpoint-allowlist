@@ -12,13 +12,15 @@ use windows_sys::Win32::{
     Foundation::{HANDLE, LocalFree},
     Security::{
         Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW},
-        GetTokenInformation, LookupAccountNameW, LookupAccountSidW, PSID, TOKEN_GROUPS,
-        TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
+        DuplicateTokenEx, GetTokenInformation, LookupAccountNameW, LookupAccountSidW, PSID,
+        SecurityImpersonation, TOKEN_ACCESS_MASK, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_IMPERSONATE,
+        TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenImpersonation,
+        TokenUser,
     },
     System::SystemServices::SE_GROUP_LOGON_ID,
     System::Threading::{
         OpenProcess, OpenProcessToken, OpenThread, OpenThreadToken,
-        PROCESS_QUERY_LIMITED_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, SetThreadToken, THREAD_QUERY_LIMITED_INFORMATION,
     },
 };
 
@@ -112,14 +114,7 @@ pub fn behind(process: u64, thread: u64) -> Option<Person> {
             if std::io::Error::last_os_error().raw_os_error() != Some(NO_TOKEN) {
                 return None;
             }
-            let opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process as u32);
-            if opened.is_null() {
-                return None;
-            }
-            let opened = OwnedHandle::from_raw_handle(opened);
-            if OpenProcessToken(opened.as_raw_handle(), TOKEN_QUERY, &mut token) == 0 {
-                return None;
-            }
+            return of_process(process);
         }
         OwnedHandle::from_raw_handle(token)
     };
@@ -128,20 +123,66 @@ pub fn behind(process: u64, thread: u64) -> Option<Person> {
 
 /// The user that a process runs as.
 pub fn of_process(process: u64) -> Option<Person> {
+    let token = token_of(process, TOKEN_QUERY)?;
+    of_token(token.as_raw_handle())
+}
+
+fn token_of(process: u64, access: TOKEN_ACCESS_MASK) -> Option<OwnedHandle> {
     let mut token = null_mut();
     // SAFETY: every handle is owned as soon as it is known to be good.
-    let token = unsafe {
+    unsafe {
         let opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process as u32);
         if opened.is_null() {
             return None;
         }
         let opened = OwnedHandle::from_raw_handle(opened);
-        if OpenProcessToken(opened.as_raw_handle(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(opened.as_raw_handle(), access, &mut token) == 0 {
             return None;
         }
-        OwnedHandle::from_raw_handle(token)
+        Some(OwnedHandle::from_raw_handle(token))
+    }
+}
+
+/// Does something with the rights of the user that a process runs as, or not at all.
+///
+/// Only for opening files. Windows would take certificates and settings from that user
+/// as well, so nothing can be judged this way.
+pub fn acting_as<T>(process: u64, action: impl FnOnce() -> T) -> Option<T> {
+    /// Gives the thread its own rights back, also after a panic.
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            // SAFETY: a plain call.
+            if unsafe { SetThreadToken(null(), null_mut()) } == 0 {
+                // Whatever this thread did next would be done as the wrong user.
+                std::process::abort();
+            }
+        }
+    }
+
+    let token = token_of(process, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE)?;
+    let mut copy = null_mut();
+    // SAFETY: a live token, and the copy is owned from here on.
+    let copy = unsafe {
+        let done = DuplicateTokenEx(
+            token.as_raw_handle(),
+            TOKEN_QUERY | TOKEN_IMPERSONATE,
+            null(),
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut copy,
+        );
+        if done == 0 {
+            return None;
+        }
+        OwnedHandle::from_raw_handle(copy)
     };
-    of_token(token.as_raw_handle())
+    // SAFETY: a live token, for the current thread.
+    if unsafe { SetThreadToken(null(), copy.as_raw_handle()) } == 0 {
+        return None;
+    }
+    let _back = Back;
+    Some(action())
 }
 
 pub fn of_token(token: HANDLE) -> Option<Person> {

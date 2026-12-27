@@ -86,6 +86,11 @@ approval. Record them in learning first. Besides that:
 - A program that carries its own Python inside counts as a program, and scripts
   that it loads are not checked.
 
+**Files on network shares** are opened with the rights of the person whose program uses
+them, because the computer itself often has none there. If the agent cannot open a file
+that way, for example because the program acts as yet another person, the file is refused
+while programs are blocked. For Python that means every file, even plain data.
+
 **Not covered:** other languages (Node, Java and so on), macros in Office one by
 one (a group can turn them all off, see below), and approved programs that can
 run other code. The rules for Windows below refuse the best known of those. An
@@ -522,6 +527,9 @@ The `Restart` workflow starts Microsoft's evaluation copy of Windows Server 2022
 in a virtual machine (`scripts/vm`), installs everything there, and restarts it
 while it blocks, cuts its power, plugs in virtual USB drives, refuses all websites,
 and removes everything from Safe Mode.
+
+The `Windows 11` workflow installs Microsoft's trial copy of Windows 11 in a virtual
+machine, and tests administrator rights at its desktop. It takes about an hour.
 
 ## If a policy blocks too much
 
