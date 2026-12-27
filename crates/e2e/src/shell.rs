@@ -82,3 +82,52 @@ pub fn wait(child: &mut Child, line: &str) -> Option<i32> {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// Starts a command line as somebody else, who gets a sign-in of their own for it, and
+/// returns its exit code.
+pub fn run_as(user: &str, password: &str, folder: &Path, line: &str) -> i32 {
+    use std::ptr::null;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{
+            CREATE_NO_WINDOW, CreateProcessWithLogonW, GetExitCodeProcess, LOGON_WITH_PROFILE,
+            PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+        },
+    };
+
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let mut command = wide(line);
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    let mut code = 0;
+    // SAFETY: the texts end in zero, and both handles are closed once.
+    unsafe {
+        let started = CreateProcessWithLogonW(
+            wide(user).as_ptr(),
+            wide(".").as_ptr(),
+            wide(password).as_ptr(),
+            LOGON_WITH_PROFILE,
+            null(),
+            command.as_mut_ptr(),
+            CREATE_NO_WINDOW,
+            null(),
+            wide(folder.to_str().unwrap()).as_ptr(),
+            &startup,
+            &mut process,
+        );
+        let error = std::io::Error::last_os_error();
+        assert_ne!(started, 0, "{line}: {error}");
+        if WaitForSingleObject(process.hProcess, PATIENCE.as_millis() as u32) != WAIT_OBJECT_0 {
+            println!("  still open after a minute: {line}");
+            TerminateProcess(process.hProcess, u32::MAX);
+            WaitForSingleObject(process.hProcess, 5_000);
+        }
+        GetExitCodeProcess(process.hProcess, &mut code);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    code as i32
+}
