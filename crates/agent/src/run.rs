@@ -39,6 +39,8 @@ pub struct Shared {
     pub storage: crate::windows::storage::Storage,
     #[cfg(windows)]
     pub network: crate::windows::network::Network,
+    #[cfg(windows)]
+    pub web: crate::windows::web::Web,
     /// When an unlock code runs out. Kept in memory only, so a restart always
     /// ends it.
     unlocked: Mutex<Option<Instant>>,
@@ -140,7 +142,7 @@ impl Shared {
         };
         #[cfg(windows)]
         let error = if self.network.trial().failed {
-            format!("network rules only watch, because they cut this computer off. {error}")
+            format!("network and web rules only watch, because they cut this computer off. {error}")
         } else {
             error
         };
@@ -191,21 +193,35 @@ impl Shared {
     }
 }
 
-/// When either file last changed.
+/// When either file of the policy last changed.
 fn stamp(dir: &Path) -> [Option<SystemTime>; 2] {
-    ["state.json", "policy.json"].map(|name| {
-        std::fs::metadata(dir.join(name))
-            .and_then(|metadata| metadata.modified())
-            .ok()
-    })
+    ["state.json", "policy.json"].map(|name| changed_at(&dir.join(name)))
+}
+
+fn changed_at(path: &Path) -> Option<SystemTime> {
+    let metadata = std::fs::metadata(path);
+    metadata.and_then(|metadata| metadata.modified()).ok()
 }
 
 /// Reloads the policy when a check-in or a recovery code changes it.
 fn watch_policy(shared: &Shared) {
     let mut seen = stamp(&shared.dir);
     let mut spooled = Instant::now();
+    #[cfg(windows)]
+    let mut sites = None;
     loop {
         thread::sleep(Duration::from_millis(500));
+        #[cfg(windows)]
+        {
+            let now = changed_at(&shared.dir.join(crate::web::FILE));
+            if now != sites {
+                match crate::web::Sites::load(&shared.dir) {
+                    Ok(known) => shared.web.learn(known),
+                    Err(error) => log(format!("the sorted sites were not read: {error:#}")),
+                }
+                sites = now;
+            }
+        }
         let now = stamp(&shared.dir);
         if now != seen {
             match Judge::load(&shared.dir) {
@@ -244,6 +260,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
         storage: Default::default(),
         #[cfg(windows)]
         network: Default::default(),
+        #[cfg(windows)]
+        web: Default::default(),
         unlocked: Mutex::default(),
     });
     let watcher = shared.clone();

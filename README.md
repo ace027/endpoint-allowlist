@@ -8,7 +8,7 @@ computer, by design, and it is not ready to be installed on one.**
 
 | Part | Folder | What it does |
 | --- | --- | --- |
-| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences, the storage rules and the network rules. |
+| Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences and to the storage, network and web rules. |
 | Agent | `crates/agent` | Answers the driver from the signed policy, reports what ran, carries access requests. |
 | Server | `crates/server` | Stores rules, signs policies, takes check-ins, serves the admin screen. Needs PostgreSQL. |
 | Shared | `crates/proto`, `crates/driver-abi` | Policy rules, signatures, and the messages between the parts. |
@@ -244,10 +244,6 @@ Rules for one computer should then go to that computer only.
 
 ## Which websites people may visit
 
-**Nothing on a computer enforces this yet.** The rules, the server and the admin
-screen are there, and the agent can judge a site. The part that catches the visits
-of browsers on Windows is still to be built.
-
 A web rule blocks or allows sites by name, by category, or both:
 
 - The most exact rule decides: `shop.example.com` before `example.com`, any name
@@ -259,6 +255,43 @@ A web rule blocks or allows sites by name, by category, or both:
   rest of the rule, treats such sites as unsorted and reports the problem. Everything
   else in the policy still applies.
 - A new rule only watches. Blocking works only in lab groups, like all blocking.
+
+**On Windows** the driver shows the agent the first thing that a program sends over
+each new connection. That names the site, also when the rest is encrypted. The site's
+answer is held back until the agent has decided, and a refused connection is cut. This
+covers every program and every port, not only browsers.
+
+- People see their browser's own error page, such as "the connection was reset".
+  Nothing tells them yet that a rule did it.
+- What the program sends first does go out, which for a site without encryption can be
+  a filled-in form. Only the answer never arrives.
+- While a rule refuses sites, HTTP/3 is stopped (QUIC, UDP port 443), because it hides
+  the name. Browsers then use an ordinary connection. Windows file shares over QUIC stop
+  working. Rules that only watch leave HTTP/3 alone and so miss visits over it.
+- A site without a name, or something unknown on port 80 or 443, counts as a visit to
+  the address.
+
+**A bad rule must not cut a computer off for good.** No web rule touches the agent's own
+connections or anybody's visits to the agent's server. New rules also share the ten
+minutes that new network rules have to show that the agent still gets through.
+
+A rule against `*` also stops much of what Windows does by itself, such as updates and
+asking whether a certificate was taken back. Allow those sites, or name people in the
+rule: Windows' own services run as other accounts.
+
+**What a web rule does not stop:**
+
+- Connections that were already open when the rule began, and those made before the
+  agent has connected to the driver after a start.
+- Hidden names (Encrypted Client Hello). Only the name of the company in front shows,
+  such as `cloudflare-ech.com`. Turn this off in browsers by policy
+  (`EncryptedClientHelloEnabled` in Chrome and Edge).
+- A program that lies about the name, or uses a connection for one site to reach another
+  one behind the same address. Browsers do the latter for sites that share a
+  certificate, and with a proxy for sites without encryption.
+- Whatever goes through an allowed VPN, proxy or remote computer, and HTTP/3 on other
+  ports than 443.
+- Virtual machines and Linux under Windows that have a network of their own.
 
 **Sorting sites into categories** is done by a Claude model, and only if the server
 is started with `--sort-sites-with MODEL` and a key in `ANTHROPIC_API_KEY`. That
@@ -374,8 +407,8 @@ every push.
 
 The `Restart` workflow starts Microsoft's evaluation copy of Windows Server 2022
 in a virtual machine (`scripts/vm`), installs everything there, and restarts it
-while it blocks, cuts its power, plugs in virtual USB drives, and removes
-everything from Safe Mode.
+while it blocks, cuts its power, plugs in virtual USB drives, refuses all websites,
+and removes everything from Safe Mode.
 
 ## If a policy blocks too much
 

@@ -8,7 +8,7 @@ use proto::{
     wire::Outcome,
 };
 
-use crate::{network::mark, os, state::Agent};
+use crate::{first, network::mark, os, state::Agent};
 
 /// The policy and mode in use at one moment.
 pub struct Judge {
@@ -17,7 +17,9 @@ pub struct Judge {
     #[cfg_attr(not(windows), expect(dead_code))]
     pub protect: bool,
     pub policy: Option<Bundle>,
-    /// The network rules under which this computer last reached the server.
+    /// The host and port of the server that the policy comes from.
+    pub server: Option<(String, u16)>,
+    /// The network and web rules under which this computer last reached the server.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub proven_network: String,
     /// The present ones, as `network::mark` names them.
@@ -43,8 +45,10 @@ impl Judge {
             protect: agent.state.lab && policy.as_ref().is_some_and(|policy| policy.protect),
             network_mark: policy
                 .as_ref()
-                .map(|policy| mark(&policy.network))
+                .map(|policy| mark(&policy.network, &policy.web))
                 .unwrap_or_default(),
+            server: first::place(&agent.state.server)
+                .and_then(|(host, port)| Some((proto::web::host(host)?, port))),
             policy,
             problem,
             proven_network: agent.state.proven_network.clone(),

@@ -61,7 +61,8 @@ pub struct Driver(OwnedHandle);
 pub struct Question {
     id: u64,
     pub request: VerdictRequest,
-    /// The command line of a program that is starting, if there is one.
+    /// The command line of a program that is starting, if there is one. For
+    /// [`ASK_VISIT`], what [`Self::sent`] reads.
     pub command: Option<Vec<u16>>,
 }
 
@@ -159,6 +160,18 @@ impl Driver {
         connect(CONTROL_PORT, command, targets).map(drop)
     }
 
+    /// Says whether there are web rules, and whether any can refuse. This can fail
+    /// like [`Self::limit_network`].
+    pub fn look_at_visits(&self, look: bool, refusing: bool) -> Result<()> {
+        let command = Command {
+            kind: COMMAND_WEB,
+            network: look.into(),
+            held: refusing.into(),
+            ..Command::default()
+        };
+        connect::<u8>(CONTROL_PORT, command, &[]).map(drop)
+    }
+
     pub fn tell_processes(&self, processes: &[Process]) -> Result<()> {
         let command = Command {
             kind: COMMAND_PROCESSES,
@@ -199,7 +212,10 @@ impl Driver {
             let message = message.assume_init();
             let request = message.start.request;
             let length = (request.command_units as usize).min(MAX_COMMAND_UNITS);
-            let known = request.ask == ASK_START && request.flags & FLAG_NO_COMMAND == 0;
+            let known = match request.ask {
+                ASK_START => request.flags & FLAG_NO_COMMAND == 0,
+                ask => ask == ASK_VISIT,
+            };
             Ok(Question {
                 id: message.header.MessageId,
                 request,
@@ -242,6 +258,14 @@ impl Driver {
 }
 
 impl Question {
+    /// What a program has sent over a connection so far.
+    pub fn sent(&self) -> Vec<u8> {
+        let units = self.command.iter().flatten();
+        let mut sent: Vec<u8> = units.flat_map(|unit| unit.to_ne_bytes()).collect();
+        sent.truncate(self.request.other as usize);
+        sent
+    }
+
     /// The other computer of a connection, and the port.
     pub fn address(&self) -> (IpAddr, u16) {
         let mut bytes = [0; 16];
