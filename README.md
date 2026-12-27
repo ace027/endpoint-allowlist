@@ -355,9 +355,8 @@ The program must still be allowed to run. The computer reports who asks, so a co
 that somebody has taken over could name the wrong person. The rights then still count
 on that computer only.
 
-**Before this leaves lab groups:** each yes takes one of the group's 200 rules, and
-every computer in the group gets all of them, so each can read who has rights where.
-Rules for one computer should then go to that computer only.
+Each yes makes a rule for that computer, and only that computer gets it. A computer can
+have 200 of these rules, together with the ones for its whole group.
 
 ## Which websites people may visit
 

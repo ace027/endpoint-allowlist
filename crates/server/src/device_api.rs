@@ -446,7 +446,7 @@ pub async fn checkin(
     let policy = if request.applied_version == version {
         None
     } else {
-        Some(app.store.envelope(group, version).await?.as_ref().clone())
+        Some(app.store.policy_for(group, version, device).await?)
     };
     Ok(Json(CheckinResponse {
         policy,
