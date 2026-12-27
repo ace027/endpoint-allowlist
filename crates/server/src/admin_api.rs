@@ -1309,6 +1309,9 @@ async fn code(
 struct Decision {
     /// Leave out to deny.
     approve: Option<Scope>,
+    /// Whether a program that gets administrator rights may start others with them.
+    #[serde(default)]
+    children: bool,
     #[serde(default)]
     note: String,
 }
@@ -1319,11 +1322,15 @@ async fn decide(
     Path((device, id)): Path<(String, String)>,
     Json(input): Json<Decision>,
 ) -> Result<Json<Value>> {
-    let actor = actor
-        .on(&app, Thing::Computer, &device, Role::Approver)
-        .await?;
+    // Only admins hand out administrator rights. Approvers can still say no.
+    let role = match input.approve {
+        Some(scope) if scope.gives_rights() => Role::Admin,
+        _ => Role::Approver,
+    };
+    let actor = actor.on(&app, Thing::Computer, &device, role).await?;
+    let note = clean(&input.note, 500);
     app.store
-        .decide(actor, &device, &id, input.approve, &clean(&input.note, 500))
+        .decide(actor, &device, &id, input.approve, input.children, &note)
         .await?;
     Ok(done())
 }

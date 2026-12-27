@@ -207,6 +207,29 @@ A rule against everything also stops Windows from setting its clock (port 123) a
 from getting updates. A wrong clock can break secure connections, so leave out
 `*:123`.
 
+## Administrator rights for single programs
+
+**No computer starts anything this way yet.** The rules, the requests, the server and
+the admin screen are there. The Windows part that starts the program is still to be
+built.
+
+An elevation rule lets people start one program with administrator rights, without
+having those rights themselves. A program is named by its SHA-256, or by its publisher
+and recorded name together. Rules exist only in lab groups. Only admins make them;
+approvers can remove them.
+
+**People can ask** for a program that no rule covers. An admin sees the program, its
+arguments, the account and the reason, and says yes for 24 hours or until somebody
+removes the rule. Approvers can only say no. A yes covers:
+
+- this exact file with these exact arguments,
+- the account that asked, on the computer that it asked from,
+- other programs that it starts only if the admin ticks that box.
+
+The program must still be allowed to run. The computer reports who asks, so a computer
+that somebody has taken over could name the wrong person. The rights then still count
+on that computer only.
+
 ## Which websites people may visit
 
 **Nothing on a computer enforces this yet.** The rules, the server and the admin
@@ -255,7 +278,8 @@ that.
 
 ## Try it without a driver
 
-This works on Linux with PostgreSQL installed. `exec` and `visit` stand in for the driver.
+This works on Linux with PostgreSQL installed. `exec`, `visit` and `elevate`
+stand in for the driver.
 
 ```sh
 export DATABASE_URL=$(scripts/test-db.sh start)
@@ -273,6 +297,7 @@ allowlist-agent --dir /tmp/agent enroll --server http://127.0.0.1:8080 --lab --t
 allowlist-agent --dir /tmp/agent sync
 allowlist-agent --dir /tmp/agent exec /usr/bin/true
 allowlist-agent --dir /tmp/agent visit example.com   # needs a web rule
+allowlist-agent --dir /tmp/agent elevate /usr/bin/true --sid S-1-5-21-1 --reason "a test"
 ```
 
 ## Install on a Windows test computer

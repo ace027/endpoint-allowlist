@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    elevation::Wanted,
     fence::{Deed, Identity},
     network::Direction,
     policy::{File, Mode},
@@ -218,6 +219,9 @@ pub struct AccessRequest {
     pub path: String,
     pub user: String,
     pub reason: String,
+    /// There if it is about administrator rights, and not about running at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevate: Option<Wanted>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

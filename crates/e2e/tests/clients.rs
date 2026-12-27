@@ -200,6 +200,7 @@ fn activity(
             path: place,
             user: name.into(),
             reason: name.into(),
+            elevate: None,
         }],
         ..Default::default()
     }

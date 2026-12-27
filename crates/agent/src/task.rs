@@ -61,7 +61,7 @@ impl Task {
             Self::Status => status(dir, report)?,
             Self::Check { path } => check(dir, path)?,
             Self::Request { path, reason, user } => {
-                let id = request_access(dir, path, reason, user)?;
+                let id = request_access(dir, path, reason, user, None)?;
                 format!("request {id} will be sent at the next check-in\n")
             }
             Self::Challenge => {

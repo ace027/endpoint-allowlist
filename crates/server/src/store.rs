@@ -7,10 +7,10 @@ use std::{
 };
 
 use anyhow::Context;
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use proto::{
-    elevation::ElevationRule,
-    fence::Fence,
+    elevation::{ElevationRule, Wanted},
+    fence::{Fence, Program},
     network::NetworkRule,
     policy::{Action, Bundle, File, Match, Mode, Rule, SCHEMA},
     random_hex,
@@ -25,6 +25,7 @@ use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions, types::Json};
 
 use crate::{
     audit::{self, SERVICE},
+    device_api::clean,
     error::{Result, bad, missing},
     sites,
 };
@@ -64,6 +65,16 @@ pub fn hash_secret(secret: &str) -> Vec<u8> {
 pub enum Scope {
     Hash,
     Publisher,
+    /// Administrator rights for the next 24 hours.
+    Day,
+    /// Administrator rights until somebody takes them away.
+    Always,
+}
+
+impl Scope {
+    pub fn gives_rights(self) -> bool {
+        matches!(self, Self::Day | Self::Always)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -202,6 +213,57 @@ impl Limit for WebRule {
     }
 }
 
+/// Gives it an id, and leaves the rest to do: an entry in the audit log and a new
+/// version of the policy.
+async fn insert_limit<L: Limit>(
+    db: &mut PgConnection,
+    actor: &str,
+    group: &str,
+    locked: &Group,
+    limit: &mut L,
+) -> Result<String> {
+    let id = new_id(L::KIND);
+    limit.prepare(&id).map_err(|error| bad(error.to_string()))?;
+    if L::LAB_ONLY && !locked.lab {
+        return Err(bad(format!(
+            "in this version only a lab group can have an {}",
+            L::WORD
+        )));
+    }
+    sqlx::query(&format!(
+        "INSERT INTO {} (id, group_id, body, created_by) VALUES ($1,$2,$3,$4)",
+        L::TABLE
+    ))
+    .bind(&id)
+    .bind(group)
+    .bind(Json(&*limit))
+    .bind(actor)
+    .execute(db)
+    .await?;
+    Ok(id)
+}
+
+async fn record_limit<L: Limit>(
+    db: &mut PgConnection,
+    actor: &str,
+    group: &str,
+    locked: &Group,
+    id: &str,
+    limit: &L,
+    replaces: Option<&str>,
+) -> Result<()> {
+    audit::record(
+        db,
+        &locked.client,
+        actor,
+        &format!("{}.save", L::KIND),
+        id,
+        json!({"group": group, (L::KIND): limit, "replaces": replaces}),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Leaves the group with exactly these.
 async fn restore<L: Limit>(db: &mut PgConnection, group: &str, ids: Vec<&String>) -> Result<()> {
     sqlx::query(&format!(
@@ -223,6 +285,16 @@ fn check_name<'a>(name: &'a str, what: &str) -> Result<&'a str> {
         return Err(bad(format!("the {what} name must be 1 to 100 characters")));
     }
     Ok(name)
+}
+
+#[derive(sqlx::FromRow)]
+struct Asked {
+    group_id: String,
+    file: Json<File>,
+    status: String,
+    path: String,
+    username: String,
+    elevate: Option<Json<Wanted>>,
 }
 
 struct Group {
@@ -415,6 +487,14 @@ impl Store {
         )
         .bind(group)
         .fetch_all(&mut *db)
+        .await?;
+        // Those that have ended would only take up room.
+        sqlx::query(
+            "UPDATE elevation_rules SET revoked_at=now()
+             WHERE group_id=$1 AND revoked_at IS NULL AND (body->>'until')::timestamptz <= now()",
+        )
+        .bind(group)
+        .execute(&mut *db)
         .await?;
         let elevation: Vec<(Json<ElevationRule>,)> = sqlx::query_as(
             "SELECT body FROM elevation_rules WHERE group_id=$1 AND revoked_at IS NULL ORDER BY id",
@@ -615,26 +695,9 @@ impl Store {
         mut limit: L,
         replaces: Option<&str>,
     ) -> Result<String> {
-        let id = new_id(L::KIND);
-        limit.prepare(&id).map_err(|error| bad(error.to_string()))?;
         let mut tx = self.db.begin().await?;
-        let Group { client, lab, .. } = lock_group(&mut tx, group).await?;
-        if L::LAB_ONLY && !lab {
-            return Err(bad(format!(
-                "in this version only a lab group can have an {}",
-                L::WORD
-            )));
-        }
-        sqlx::query(&format!(
-            "INSERT INTO {} (id, group_id, body, created_by) VALUES ($1,$2,$3,$4)",
-            L::TABLE
-        ))
-        .bind(&id)
-        .bind(group)
-        .bind(Json(&limit))
-        .bind(actor)
-        .execute(&mut *tx)
-        .await?;
+        let locked = lock_group(&mut tx, group).await?;
+        let id = insert_limit(&mut tx, actor, group, &locked, &mut limit).await?;
         if let Some(old) = replaces {
             let removed = sqlx::query(&format!(
                 "UPDATE {} SET revoked_at=now()
@@ -661,15 +724,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
-        audit::record(
-            &mut tx,
-            &client,
-            actor,
-            &format!("{}.save", L::KIND),
-            &id,
-            json!({"group": group, (L::KIND): limit, "replaces": replaces}),
-        )
-        .await?;
+        record_limit(&mut tx, actor, group, &locked, &id, &limit, replaces).await?;
         let done = if replaces.is_some() {
             "changed"
         } else {
@@ -820,47 +875,48 @@ impl Store {
 
     // ---- approvals ----
 
-    /// Settles a request. Approving adds a rule and publishes it at once.
+    /// Settles a request. Approving adds a rule and publishes it at once. `children`
+    /// is only about administrator rights.
     pub async fn decide(
         &self,
         actor: &str,
         device: &str,
         id: &str,
         approve: Option<Scope>,
+        children: bool,
         note: &str,
     ) -> Result<()> {
         let mut tx = self.db.begin().await?;
-        let row: Option<(String, Json<File>, String, String)> = sqlx::query_as(
-            "SELECT group_id, file, status, path FROM access_requests
+        let row: Option<Asked> = sqlx::query_as(
+            "SELECT group_id, file, status, path, username, elevate FROM access_requests
              WHERE device_id=$1 AND id=$2 FOR UPDATE",
         )
         .bind(device)
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-        let (group, Json(file), status, path) = row.ok_or_else(|| missing("no such request"))?;
+        let Asked {
+            group_id: group,
+            file: Json(file),
+            status,
+            path,
+            username,
+            elevate,
+        } = row.ok_or_else(|| missing("no such request"))?;
         if status != "pending" {
             return Err(bad(format!("that request was already {status}")));
         }
-        let client = lock_group(&mut tx, &group).await?.client;
+        let locked = lock_group(&mut tx, &group).await?;
+        let client = &locked.client;
         let mut rule_id = None;
         if let Some(scope) = approve {
-            let matches = match scope {
-                Scope::Hash => Match::Hash {
-                    sha256: file.sha256.clone(),
-                },
-                Scope::Publisher => Match::Publisher {
-                    signer: file.signers.first().cloned().ok_or_else(|| {
-                        bad("this file has no publisher, so approve just this file")
-                    })?,
-                },
-            };
-            let rule = Rule {
-                id: String::new(),
-                action: Action::Allow,
-                matches,
-                note: format!("approved request for {path}"),
-            };
+            if scope.gives_rights() != elevate.is_some() {
+                return Err(bad(if elevate.is_some() {
+                    "this request is about administrator rights"
+                } else {
+                    "nobody asked for administrator rights here"
+                }));
+            }
             let denied: Vec<(Json<Rule>,)> = sqlx::query_as(
                 "SELECT body FROM rules
                  WHERE group_id=$1 AND revoked_at IS NULL AND body->>'action' = 'deny'",
@@ -873,7 +929,45 @@ impl Store {
                     "a deny rule covers this file, so remove that rule first or deny the request",
                 ));
             }
-            rule_id = Some(insert_rule(&mut tx, actor, &client, &group, rule).await?);
+            rule_id = Some(if let Some(Json(wanted)) = &elevate {
+                let program = path.rsplit(['\\', '/']).next().unwrap_or_default();
+                let mut rule = ElevationRule {
+                    id: String::new(),
+                    name: clean(&format!("{program} for {username}"), 100),
+                    program: Program {
+                        sha256: Some(file.sha256.clone()),
+                        ..Program::default()
+                    },
+                    arguments: Some(wanted.arguments.clone()),
+                    people: vec![wanted.sid.clone()],
+                    children,
+                    ask_reason: false,
+                    // The computer says who asks. If it lies, it only harms itself.
+                    computer: Some(device.into()),
+                    until: (scope == Scope::Day).then(|| Utc::now() + TimeDelta::days(1)),
+                };
+                let id = insert_limit(&mut tx, actor, &group, &locked, &mut rule).await?;
+                record_limit(&mut tx, actor, &group, &locked, &id, &rule, None).await?;
+                id
+            } else {
+                let matches = match scope {
+                    Scope::Publisher => Match::Publisher {
+                        signer: file.signers.first().cloned().ok_or_else(|| {
+                            bad("this file has no publisher, so approve just this file")
+                        })?,
+                    },
+                    _ => Match::Hash {
+                        sha256: file.sha256.clone(),
+                    },
+                };
+                let rule = Rule {
+                    id: String::new(),
+                    action: Action::Allow,
+                    matches,
+                    note: format!("approved request for {path}"),
+                };
+                insert_rule(&mut tx, actor, client, &group, rule).await?
+            });
         }
         let status = if approve.is_some() {
             "approved"
@@ -895,11 +989,11 @@ impl Store {
         .await?;
         audit::record(
             &mut tx,
-            &client,
+            client,
             actor,
             &format!("request.{status}"),
             id,
-            json!({"device": device, "path": path, "sha256": file.sha256, "rule": rule_id, "note": note}),
+            json!({"device": device, "path": path, "sha256": file.sha256, "elevate": elevate, "rule": rule_id, "note": note}),
         )
         .await?;
         if approve.is_some() {

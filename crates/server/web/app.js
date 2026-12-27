@@ -184,7 +184,8 @@ async function people() {
 
 async function requests() {
   const [pending, decided] = await Promise.all([api(ofClient("requests")), api(ofClient("requests?status=decided"))]);
-  const file = (r) => [el("span", { className: "path" }, r.path),
+  const file = (r) => [r.elevate && el("div", {}, tag("Administrator rights", "warn")), el("div", { className: "path" }, r.path),
+    r.elevate && el("div", { className: "path" }, r.elevate.arguments ? `With: ${r.elevate.arguments}` : "Without arguments"),
     el("span", { className: "sub" }, publisher(r.file.signers) ? `Signed by ${publisher(r.file.signers)}` : "Not signed"),
     el("span", { className: "sub" }, `SHA-256 ${r.file.sha256}`)];
   const who = (r) => [r.hostname, el("span", { className: "sub" }, [r.username, !client && r.client_name, r.group_name].filter(Boolean).join(", "))];
@@ -192,17 +193,27 @@ async function requests() {
     const answer = await ask(approve ? "Approve this program?" : "Deny this request?",
       { hash: `Every computer in ${r.group_name} at ${r.client_name} will be able to run this exact file.`,
         publisher: `Every computer in ${r.group_name} at ${r.client_name} will be able to run anything signed by ${publisher(r.file.signers)}.` }[approve]
-        ?? "The program stays unapproved.",
+        ?? (r.elevate ? "Nobody gets administrator rights." : "The program stays unapproved."),
       [["note", "Note (optional)", { required: false, maxLength: 500 }]], approve ? "Approve" : "Deny");
     if (answer) act(() => api(`requests/${r.device_id}/${r.id}/decide`, { approve, note: answer.note }), done);
   };
+  // Whoever approves this hands out an administrator's rights, so it says all of it.
+  const giveRights = (r) => async () => {
+    const answer = await ask("Give administrator rights?",
+      `${r.username || "Somebody"} (${r.elevate.sid}) will be able to start this exact file on ${r.hostname} with full administrator rights. The file must still be allowed to run. ${r.elevate.arguments ? `It gets only these arguments: ${r.elevate.arguments}` : "It gets no arguments."}`,
+      [["approve", "For how long", { value: "day", options: [["day", "24 hours"], ["always", "Until somebody removes the rule"]] }],
+        ["children", "It may start other programs with the same rights, as many installers need", { type: "checkbox", required: false }],
+        ["note", "Note (optional)", { required: false, maxLength: 500 }]], "Give rights");
+    if (answer) act(() => api(`requests/${r.device_id}/${r.id}/decide`, { approve: answer.approve, children: answer.children === "on", note: answer.note }), "Rights given. The computer gets them at its next check-in.");
+  };
   return [
     el("h1", {}, "Requests"),
-    el("p", { className: "lead" }, "People asking to run a program that the policy does not allow."),
+    el("p", { className: "lead" }, "People asking to run a program that the policy does not allow, or to run one with administrator rights."),
     table(["Program", "Asked by", "Reason", "Asked", ""], pending.map((r) => [file(r), who(r), r.reason, date(r.created_at),
       can("approver", r.client_id) && el("div", { className: "actions" },
-        button("Approve this file", decide(r, "hash", "Approved. Computers get it at their next check-in."), "main"),
-        publisher(r.file.signers) && button("Approve publisher", decide(r, "publisher", "Publisher approved. Computers get it at their next check-in.")),
+        r.elevate ? can("admin", r.client_id) && button("Give rights", giveRights(r), "main")
+          : button("Approve this file", decide(r, "hash", "Approved. Computers get it at their next check-in."), "main"),
+        !r.elevate && publisher(r.file.signers) && button("Approve publisher", decide(r, "publisher", "Publisher approved. Computers get it at their next check-in.")),
         button("Deny", decide(r, null, "Request denied.")))]), "Nothing is waiting for a decision."),
     el("h2", {}, "Decided"),
     table(["Program", "Asked by", "Decision", "Decided"], decided.map((r) => [file(r), who(r),
@@ -566,7 +577,9 @@ function describeElevation(rule) {
   const { name, sha256, signer } = rule.program;
   return [name || "One file", signer && sub(`Signed by ${signer.publisher}`), sha256 && sub(`SHA-256 ${sha256}`),
     sub(rule.arguments === undefined ? "With any arguments" : rule.arguments ? `Only with: ${rule.arguments}` : "Only without arguments"),
-    rule.children && sub("May start other programs with the same rights"), rule.ask_reason && sub("Asks for a reason")];
+    rule.children && sub("May start other programs with the same rights"), rule.ask_reason && sub("Asks for a reason"),
+    rule.computer && sub("Only on the computer that asked for it"),
+    rule.until && sub(new Date(rule.until) > new Date() ? `Until ${date(rule.until)}` : `Ended ${date(rule.until)}`)];
 }
 
 async function editElevation(base, old) {
@@ -584,6 +597,9 @@ async function editElevation(base, old) {
   act(async () => {
     const rule = { name: answer.name, program: parseProgram(answer.program.trim()), people: lines(answer.people), children: answer.children === "on", ask_reason: answer.ask_reason === "on" };
     if (answer.fixed === "on") rule.arguments = answer.arguments;
+    // The form does not show these, and leaving them out would widen the rule.
+    if (body.computer) rule.computer = body.computer;
+    if (body.until) rule.until = body.until;
     await api(`${base}/elevation`, { rule, replaces: old?.id });
   }, "Elevation rule saved. Computers get it at their next check-in.");
 }

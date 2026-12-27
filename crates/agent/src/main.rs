@@ -27,7 +27,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use chrono::Utc;
 use clap::{Parser, Subcommand};
+use proto::elevation::{Start, Wanted, choose};
 
 use events::{Pending, spool};
 use judge::Judge;
@@ -93,6 +95,19 @@ enum Command {
         #[arg(long)]
         address: Option<IpAddr>,
     },
+    /// Lab only: put a program through the rules for administrator rights, without
+    /// starting it.
+    Elevate {
+        program: PathBuf,
+        /// Of whoever would start it.
+        #[arg(long)]
+        sid: String,
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        arguments: String,
+        /// Ask for the rights with this reason if no rule gives them.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 fn default_folder() -> PathBuf {
@@ -145,6 +160,12 @@ fn execute(dir: &Path, command: Command) -> Result<ExitCode> {
         Command::Task(task) => print!("{}", perform(dir, task.absolute()?)?),
         Command::Exec { program, arguments } => return lab_exec(dir, &program, &arguments),
         Command::Visit { host, address } => return lab_visit(dir, &host, address),
+        Command::Elevate {
+            program,
+            sid,
+            arguments,
+            reason,
+        } => return lab_elevate(dir, &program, Wanted { arguments, sid }, reason),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -216,4 +237,39 @@ fn lab_visit(dir: &Path, host: &str, address: Option<IpAddr>) -> Result<ExitCode
     }
     println!("open");
     Ok(ExitCode::SUCCESS)
+}
+
+/// The same for administrator rights. It takes the SID on trust, which the service for
+/// Windows must never do.
+fn lab_elevate(
+    dir: &Path,
+    program: &Path,
+    wanted: Wanted,
+    reason: Option<String>,
+) -> Result<ExitCode> {
+    let agent = Agent::load(dir)?;
+    ensure!(agent.state.lab, "elevate only works on lab computers");
+    let program = std::path::absolute(program)?;
+    let judge = Judge::load(dir)?;
+    let start = Start {
+        file: &os::inspect(&program)?,
+        arguments: &wanted.arguments,
+        computer: &agent.state.device_id,
+        now: Utc::now(),
+    };
+    let rules = judge
+        .policy
+        .as_ref()
+        .map_or(&[][..], |policy| &policy.elevation);
+    if let Some(rule) = choose(rules, &start, |who| Some(who == wanted.sid)) {
+        println!("allowed by {}", rule.name);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(reason) = reason {
+        let user = os::user_name();
+        let id = sync::request_access(dir, &program, &reason, &user, Some(wanted))?;
+        println!("request {id} will be sent at the next check-in");
+    }
+    eprintln!("no rule gives this program administrator rights");
+    Ok(ExitCode::from(BLOCKED))
 }

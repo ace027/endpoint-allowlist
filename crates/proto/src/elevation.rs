@@ -5,6 +5,7 @@
 //! told counts against a rule here.
 
 use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{fence::Program, policy::File};
@@ -37,6 +38,66 @@ pub struct ElevationRule {
     /// Whether people have to say why they need it.
     #[serde(default)]
     pub ask_reason: bool,
+    /// The id of the only computer it counts on. All of the group's if missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<String>,
+    /// When it ends. Never if missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// What somebody wants to start with administrator rights.
+#[derive(Clone, Copy)]
+pub struct Start<'a> {
+    pub file: &'a File,
+    pub arguments: &'a str,
+    /// The id of the computer.
+    pub computer: &'a str,
+    pub now: DateTime<Utc>,
+}
+
+/// What a request for administrator rights says besides the program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wanted {
+    pub arguments: String,
+    /// Of whoever asks.
+    pub sid: String,
+}
+
+impl Wanted {
+    /// An admin says yes to exactly what they see here. So whatever cannot be shown
+    /// as it is does not get that far.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.arguments.len() <= MAX_ARGUMENTS,
+            "the arguments are too long"
+        );
+        ensure!(
+            !self.arguments.chars().any(hides),
+            "the arguments have characters that cannot be shown"
+        );
+        // Accounts of a computer, a domain or Entra. Others are groups such as
+        // Everyone.
+        let account = ["S-1-5-21-", "S-1-12-1-"]
+            .iter()
+            .find_map(|start| self.sid.strip_prefix(start));
+        ensure!(
+            self.sid.len() <= 200
+                && account.is_some_and(|rest| {
+                    rest.split('-')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                }),
+            "that is not the SID of a person"
+        );
+        Ok(())
+    }
+}
+
+/// Characters that are invisible or change the order in which others are shown.
+fn hides(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
 fn check_text(text: &str, what: &str) -> Result<()> {
@@ -61,6 +122,9 @@ impl ElevationRule {
         for person in &self.people {
             check_text(person, "a user or group")?;
         }
+        if let Some(computer) = &self.computer {
+            check_text(computer, "the computer")?;
+        }
         if let Some(arguments) = &self.arguments {
             ensure!(
                 arguments.len() <= MAX_ARGUMENTS && !arguments.contains('\0'),
@@ -73,13 +137,18 @@ impl ElevationRule {
     /// Whether this rule lets someone start it with administrator rights. `is`
     /// tells whether they are a certain person or in a certain group, with `None`
     /// for no telling.
-    pub fn allows(&self, file: &File, arguments: &str, is: impl Fn(&str) -> Option<bool>) -> bool {
-        arguments.len() <= MAX_ARGUMENTS
-            && self.program.matches(&file.name, || Some(file))
+    pub fn allows(&self, start: &Start, is: impl Fn(&str) -> Option<bool>) -> bool {
+        start.arguments.len() <= MAX_ARGUMENTS
+            && self.program.matches(&start.file.name, || Some(start.file))
             && self
                 .arguments
                 .as_ref()
-                .is_none_or(|wanted| wanted.trim() == arguments.trim())
+                .is_none_or(|wanted| wanted.trim() == start.arguments.trim())
+            && self
+                .computer
+                .as_ref()
+                .is_none_or(|computer| computer == start.computer)
+            && self.until.is_none_or(|until| start.now < until)
             && (self.people.is_empty() || self.people.iter().any(|who| is(who) == Some(true)))
     }
 }
@@ -88,13 +157,12 @@ impl ElevationRule {
 /// that a second rule does not widen what the first one gives.
 pub fn choose<'a>(
     rules: &'a [ElevationRule],
-    file: &File,
-    arguments: &str,
+    start: &Start,
     is: impl Fn(&str) -> Option<bool>,
 ) -> Option<&'a ElevationRule> {
     rules
         .iter()
-        .filter(|rule| rule.allows(file, arguments, &is))
+        .filter(|rule| rule.allows(start, &is))
         .min_by_key(|rule| (rule.children, !rule.ask_reason))
 }
 
@@ -128,6 +196,52 @@ mod tests {
         }
     }
 
+    fn start<'a>(file: &'a File, arguments: &'a str) -> Start<'a> {
+        Start {
+            file,
+            arguments,
+            computer: "here",
+            now: DateTime::UNIX_EPOCH + chrono::TimeDelta::hours(1),
+        }
+    }
+
+    #[test]
+    fn where_and_until_when() {
+        let allows = |value| rule(value).allows(&start(&file("a", ""), ""), |_| None);
+        assert!(allows(
+            json!({"computer": "here", "until": "1970-01-01T01:00:01Z"})
+        ));
+        assert!(!allows(json!({"computer": "elsewhere"})));
+        assert!(!allows(json!({"until": "1970-01-01T01:00:00Z"})));
+    }
+
+    #[test]
+    fn a_request_shows_what_it_is() {
+        for (arguments, sid, good) in [
+            ("/quiet \"C:\\b\u{fc}ro\"", "S-1-5-21-1-2-3-1001", true),
+            ("", "S-1-12-1-1-2-3-4", true),
+            ("/quiet\n/evil", "S-1-5-21-1", false),
+            ("/quiet \u{202e}live/", "S-1-5-21-1", false),
+            ("/a\u{200b}", "S-1-5-21-1", false),
+            ("", "S-1-1-0", false),
+            ("", "S-1-5-32-545", false),
+            ("", "S-1-5-21-", false),
+            ("", "S-1-5-21-1,Everyone", false),
+            ("", "Everyone", false),
+        ] {
+            let wanted = Wanted {
+                arguments: arguments.into(),
+                sid: sid.into(),
+            };
+            assert_eq!(wanted.validate().is_ok(), good, "{wanted:?}");
+        }
+        let wanted = Wanted {
+            arguments: "a".repeat(MAX_ARGUMENTS + 1),
+            sid: "S-1-5-21-1".into(),
+        };
+        assert!(wanted.validate().is_err());
+    }
+
     #[test]
     fn a_program_needs_a_real_identity() {
         assert!(rule(json!({})).validate().is_ok());
@@ -152,8 +266,9 @@ mod tests {
             "Unknown" => None,
             _ => Some(false),
         };
-        let allows =
-            |value, hash, arguments| rule(value).allows(&file(hash, "Setup.exe"), arguments, ann);
+        let allows = |value, hash, arguments| {
+            rule(value).allows(&start(&file(hash, "Setup.exe"), arguments), ann)
+        };
         assert!(allows(json!({}), "a", "/anything"));
         assert!(!allows(json!({}), "c", ""));
         let signed = json!({"program": {"signer": signer(), "name": "setup.exe"}});
@@ -175,7 +290,8 @@ mod tests {
             rule(json!({"id": "asks", "ask_reason": true})),
         ];
         let program = file("a", "");
-        let chosen = |rules| choose(rules, &program, "", |_| None).map(|rule| rule.id.as_str());
+        let chosen =
+            |rules| choose(rules, &start(&program, ""), |_| None).map(|rule| rule.id.as_str());
         assert_eq!(chosen(&rules), Some("asks"));
         assert_eq!(chosen(&rules[..2]), Some("plain"));
         assert_eq!(chosen(&[]), None);
