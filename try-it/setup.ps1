@@ -61,13 +61,14 @@ Invoke-Program icacls.exe $private /q /inheritance:r /grant '*S-1-5-18:(OI)(CI)F
 Invoke-Program icacls.exe "$home_\db" /q /grant '*S-1-5-20:(OI)(CI)F' | Out-Null
 Copy-Item "$PSScriptRoot\*" $home_ -Recurse
 Get-ChildItem $home_ -Recurse -File | Unblock-File
+$certificate = New-Object Security.Cryptography.X509Certificates.X509Certificate2 "$home_\test.cer"
 foreach ($name in 'Root', 'TrustedPublisher') {
-    # Windows 11 once said "Access is denied" here, 20 seconds after it had started, and
-    # not in the runs before and after. Why is not known.
-    Wait-For "Windows to take the test certificate" 60 {
-        try { Import-Certificate "$home_\test.cer" -CertStoreLocation "Cert:\LocalMachine\$name" | Out-Null; $true }
-        catch { Write-Host "  $($_.Exception.Message) Trying again."; Start-Sleep 5; $false }
-    }
+    # Not Import-Certificate: a new Windows can lack the second store, and it says
+    # "Access is denied" then. This makes the store.
+    $store = New-Object Security.Cryptography.X509Certificates.X509Store $name, 'LocalMachine'
+    $store.Open('ReadWrite')
+    $store.Add($certificate)
+    $store.Close()
 }
 
 Write-Host '2/6 Starting the database'

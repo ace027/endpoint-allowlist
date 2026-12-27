@@ -22,6 +22,9 @@ function Test-Hello([string]$File) {
 function Get-Driver { (Read-Server 'devices').driver }
 
 if ($Stage -in 'All', 'Install') {
+    # A new Windows 11 can lack this store.
+    $store = 'HKLM:\SOFTWARE\Microsoft\SystemCertificates\TrustedPublisher'
+    if (Test-Path $store) { Remove-Item $store -Recurse }
     & "$Kit\Setup.cmd" -Yes
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     if ($Stage -eq 'Install') { exit 0 }
