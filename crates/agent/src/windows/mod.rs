@@ -8,6 +8,7 @@ pub mod guard;
 pub mod install;
 pub mod known;
 pub mod network;
+mod notice;
 mod people;
 pub mod pipe;
 mod place;

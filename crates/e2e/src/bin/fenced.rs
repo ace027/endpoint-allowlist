@@ -53,6 +53,7 @@ mod windows {
         },
         System::{
             Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW},
+            RemoteDesktop::ProcessIdToSessionId,
             Threading::{
                 CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
                 InitializeProcThreadAttributeList, OpenProcess,
@@ -61,6 +62,7 @@ mod windows {
                 WaitForSingleObject,
             },
         },
+        UI::WindowsAndMessaging::FindWindowW,
     };
 
     fn wide(text: &str) -> Vec<u16> {
@@ -237,6 +239,24 @@ mod windows {
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
+            }
+            // Whether a window with this title comes up on the same screen.
+            ["window", title] => {
+                let title = wide(title);
+                let started = Instant::now();
+                // SAFETY: the title ends in zero.
+                while unsafe { FindWindowW(null(), title.as_ptr()) }.is_null() {
+                    if started.elapsed() > Duration::from_secs(5) {
+                        return Ok(5);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            ["session"] => {
+                let mut session = 0;
+                // SAFETY: plain numbers.
+                check(unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } != 0)?;
+                println!("{session}");
             }
             ["start", program, ref rest @ ..] => {
                 return Ok(Command::new(program).args(rest).status()?.code().unwrap() as u8);

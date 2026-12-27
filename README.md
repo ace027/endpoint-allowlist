@@ -279,8 +279,14 @@ each new connection. That names the site, also when the rest is encrypted. The s
 answer is held back until the agent has decided, and a refused connection is cut. This
 covers every program and every port, not only browsers.
 
-- People see their browser's own error page, such as "the connection was reset".
-  Nothing tells them yet that a rule did it.
+- People see their browser's own error page, such as "the connection was reset", and a
+  message from Windows that says which site is blocked, why, and what to do. A page of
+  our own in the browser would mean breaking into encrypted connections.
+- The message closes by itself after 30 seconds. There is one at a time, and at most one
+  in ten minutes for each site. A rule can have its own text or no message at all.
+- Nobody can tell a site that a person opened from one that a page brought along. So a
+  rule that names such a site can cause messages out of nowhere: turn them off there.
+  Rules for the categories advertising and infrastructure never show any.
 - What the program sends first does go out, which for a site without encryption can be
   a filled-in form. Only the answer never arrives.
 - While a rule refuses sites, HTTP/3 is stopped (QUIC, UDP port 443), because its

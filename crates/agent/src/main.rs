@@ -12,6 +12,8 @@ mod judge;
 mod names;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod network;
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+mod notice;
 mod os;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod quic;
@@ -264,6 +266,9 @@ fn lab_visit(dir: &Path, host: &str, port: u16, address: Option<IpAddr>) -> Resu
     };
     let open = outcome.open;
     let program = std::env::current_exe()?.to_string_lossy().into_owned();
+    if let Some(notice) = &outcome.notice {
+        println!("{}\n\n{}\n", notice.title(), notice.text(&program));
+    }
     let (visits, event) = outcome.by(|| Visitor {
         program,
         person: String::new(),
