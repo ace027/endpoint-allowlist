@@ -55,7 +55,7 @@ when one of these opens it:
 | Windows Script Host | `.vbs` `.vbe` `.js` `.jse` `.wsf` `.wsh` `.wsc` `.sct` |
 | HTML applications (`mshta`) | the same, and `.hta` `.htm` `.html` |
 | Python | `.py` `.pyw` `.pyc` `.pth` `._pth`, archives (`.pyz` `.pyzw` `.zip` `.egg` `.whl`), and programs with an archive at their end |
-| Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` but other `.json` files |
+| Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` (also `.node_modules`, `.node_libraries` and `lib\node`) but other `.json` files |
 | Java | classes, archives that hold classes (`.jar` and any other name), Java's own library, and `.java` |
 
 Copying or renaming one of these programs does not help, because the agent goes
@@ -98,17 +98,22 @@ approval. Record them in learning first. Besides that:
   every computer, so they are refused while programs are blocked. Node then uses the
   original. `npm install` does not work while programs are blocked.
 - A start is refused when `NODE_OPTIONS` holds an option that the agent does not know.
-- An approved script can load a file with any name as code, such as `require("./foo.bar")`.
-  The agent checks only the files in the table. So the person who starts an approved
-  script can choose what such a file holds, for example by copying the script into a
-  folder of their own. It takes no other script for that.
+- A start is refused when `NODE_PATH` is set. Some package managers, such as `pnpm`, set
+  it for the programs that they start, and those do not run then.
+- **A known way around this:** the agent goes by the names in the table, and Node runs a
+  file with any name. So an approved script that asks for a module with a dot in its name,
+  as in the common `require("socket.io")`, can be made to run unchecked code by anyone who
+  can start it. They copy the script into a folder of their own and make `node_modules`
+  there a link to another folder. Node then opens the file under that folder's name. The
+  same goes for a script that loads a file with an unusual ending.
 
 **Java:**
 
 - The agent looks into every file that Java opens, whatever its name.
 - `java CLASS` needs approval once for each class, whatever comes after its name, because
   some of Java's own classes run other code.
-- `jshell` and `jrunscript` need approval for the whole command line.
+- `jshell`, `jrunscript` and `jcmd` need approval for the whole command line, because
+  `jcmd` can open a running Java to others. Commands in a file (`-f FILE`) are refused.
 - Options in a file (`@FILE`), and options in the environment that open Java to a
   debugger or to management from outside, are refused. On the command line of `java`,
   those two need approval.

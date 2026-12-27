@@ -128,6 +128,9 @@ pub fn refuses(environment: &[(String, String)]) -> Option<&'static str> {
         if name.eq_ignore_ascii_case("NODE_REPL_EXTERNAL_MODULE") && !value.is_empty() {
             return Some("NODE_REPL_EXTERNAL_MODULE makes Node run another file");
         }
+        if name.eq_ignore_ascii_case("NODE_PATH") && !value.is_empty() {
+            return Some("NODE_PATH makes Node take modules from another folder");
+        }
         let words: Vec<_> = value.split_whitespace().collect();
         let known = !name.eq_ignore_ascii_case("NODE_OPTIONS")
             // Quotes have rules of their own there.
@@ -238,7 +241,8 @@ mod tests {
             assert!(!refuses("NODE_OPTIONS", value), "{value}");
         }
         assert!(refuses("NODE_REPL_EXTERNAL_MODULE", "a.txt"));
-        assert!(!refuses("NODE_PATH", "x y"));
+        assert!(refuses("Node_Path", "x y"));
+        assert!(!refuses("NODE_PATH", ""));
     }
 
     #[test]
