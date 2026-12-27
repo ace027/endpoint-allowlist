@@ -487,11 +487,11 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
                 && wants_blocking(&judge)
             {
                 let process = question.request.process_id;
-                let program = shared.fences.name(process).unwrap_or_default();
-                if !scripts.may_run_in(&program) {
+                let [program, file] = shared.fences.names(process);
+                if !scripts.may_run_in(&program, &file) {
                     driver.answer(question, false, about);
                     let what = "would run a script that nobody checked";
-                    return shared.cannot_check(format!("{shown}: {program} {what}"));
+                    return shared.cannot_check(format!("{shown}: {file} {what}"));
                 }
             }
             let decision = judge.decide(&file);
