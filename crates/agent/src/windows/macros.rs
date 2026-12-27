@@ -1,9 +1,11 @@
 //! Turns Visual Basic macros off in Office, and back to how they were.
 //!
 //! This uses Microsoft's own policy, "Disable VBA for Office applications". Office does
-//! the refusing, and reads the policy when one of its programs starts.
+//! the refusing, and reads the policy when one of its programs starts. The editions for
+//! small companies ignore it, so while programs are blocked, the library that runs the
+//! macros is refused as well.
 
-use std::{io, ptr::null_mut};
+use std::{io, path::Path, ptr::null_mut};
 
 use anyhow::{Context, Result, ensure};
 use windows_sys::Win32::{
@@ -23,6 +25,15 @@ const OFF: u32 = 1;
 /// Remembers what was there before, for each version that this agent changed.
 const BEFORE: &str = r"SOFTWARE\EndpointAllowlist\MacrosBefore";
 const NOTHING: u32 = u32::MAX;
+
+/// Whether this library runs Visual Basic macros. `recorded` is the name that its maker
+/// gave it, which a copy under another name keeps.
+pub fn is_engine(path: &Path, recorded: &str) -> bool {
+    const ENGINE: &str = "VBE7.DLL";
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(ENGINE))
+        || recorded.eq_ignore_ascii_case(ENGINE)
+}
 
 fn policy(version: &str) -> String {
     format!(r"SOFTWARE\Policies\Microsoft\Office\{version}\Common")

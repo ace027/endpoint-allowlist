@@ -14,8 +14,8 @@ use std::{
 
 use anyhow::Result;
 use driver_abi::{
-    ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, ASK_VISIT, FLAG_ANY_NAME,
-    HOST_PYTHON, REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
+    ASK_CODE, ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, ASK_VISIT,
+    FLAG_ANY_NAME, HOST_PYTHON, REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
 };
 use proto::policy::{File, Mode};
 
@@ -23,6 +23,7 @@ use super::{
     driver::{About, Driver, Question, global, open_for},
     environment, fences,
     known::belongs_to_windows,
+    macros,
 };
 use crate::{
     commands::{self, Command},
@@ -373,6 +374,16 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         })) => {
             if harmless {
                 return driver.answer(question, true, About::default());
+            }
+            // Whatever the rules say, because they are what lets Office itself run.
+            let engine = |path| macros::is_engine(path, &file.name);
+            if judge.macros_off == Some(true)
+                && wants_blocking(&judge)
+                && question.request.ask == ASK_CODE
+                && path.as_deref().is_some_and(engine)
+            {
+                driver.answer(question, false, About::default());
+                return log(format!("blocked {shown}, which runs macros"));
             }
             let decision = judge.decide(&file);
             let (mut run, mut outcome) = judge.outcome(&decision);

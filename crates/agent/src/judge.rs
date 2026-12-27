@@ -16,7 +16,7 @@ pub struct Judge {
     /// Whether to stop administrators from switching the agent off.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub protect: bool,
-    /// Whether Office may run macros. Nothing while there is no policy.
+    /// Whether to turn macros off in Office. Nothing while there is no policy.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub macros_off: Option<bool>,
     pub policy: Option<Bundle>,
