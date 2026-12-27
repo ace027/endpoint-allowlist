@@ -53,6 +53,17 @@ fn forget() -> Vec<u32> {
     old
 }
 
+/// Microsoft's servers may have a bad moment.
+async fn updates() {
+    for _ in 0..4 {
+        if works(DEFENDER, &["-SignatureUpdate"]) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
+    panic!("Defender did not update itself");
+}
+
 fn is_update_rule(rule: &Value) -> bool {
     rule["note"] == "Updates of Windows Defender"
 }
@@ -83,30 +94,54 @@ async fn defender_updates_itself_while_blocking() {
         patience: PATIENCE,
     };
     let rules = admin.get("rules/windows").await;
-    let (updates, rest): (Vec<Value>, Vec<Value>) = rules
+    let (rules_for_updates, rest): (Vec<Value>, Vec<Value>) = rules
         .as_array()
         .unwrap()
         .iter()
         .cloned()
         .partition(is_update_rule);
-    assert!(!updates.is_empty());
+    assert!(!rules_for_updates.is_empty());
     lab.add(rest).await;
     let _running = agent.start();
     lab.settled("watching").await;
     lab.learn_postgres().await;
+    println!("Learning what the updates start");
+    let folder = tempfile::tempdir().unwrap();
+    let whole = folder.path().join("mpam-fe.exe");
+    let whole = whole.to_str().unwrap();
+    let curl = format!(r"{SYSTEM}\curl.exe");
+    let fetch = [
+        "-sSfL",
+        "--retry",
+        "8",
+        "--retry-all-errors",
+        "-o",
+        whole,
+        WHOLE,
+    ];
+    assert!(works(&curl, &fetch));
+    forget();
+    updates().await;
+    let newest = version();
+    println!("Defender uses {newest:?}");
+    forget();
+    assert!(works(whole, &["-q"]));
+    lab.sees("mpam-fe.exe").await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let before = lab.unapproved().await;
     // Nothing of Defender or Windows, which is for the ready-made rules.
-    let own: Vec<Value> = lab
-        .unapproved()
-        .await
+    let own: Vec<Value> = before
         .iter()
         .filter(|file| file["denied"] == false)
         .filter(|file| {
             let path = file["path"].as_str().unwrap().to_lowercase();
-            !path.contains(r"\windows\") && !path.contains("windows defender")
+            !path.contains(r"\windows\")
+                && !path.contains("windows defender")
+                && !path.ends_with("mpam-fe.exe")
         })
         .map(|file| json!({"action": "allow", "kind": "hash", "sha256": file["sha256"]}))
         .collect();
-    lab.add(own).await;
+    lab.add(own.clone()).await;
 
     println!("Blocking, without the rules for updates");
     admin.mode(&lab.group, "enforce").await;
@@ -122,22 +157,29 @@ async fn defender_updates_itself_while_blocking() {
     })
     .await;
 
-    println!("With them");
-    lab.add(updates).await;
+    println!("With them, which let through:");
+    lab.add(rules_for_updates).await;
     lab.settled("blocking").await;
-    assert!(works(DEFENDER, &["-SignatureUpdate"]));
-    let newest = version();
-    println!("Defender uses {newest:?}");
-    assert!(newest > old);
+    let after = lab.unapproved().await;
+    let is_after = |file: &&Value| after.iter().any(|other| other["sha256"] == file["sha256"]);
+    let is_own = |file: &&Value| own.iter().any(|rule| rule["sha256"] == file["sha256"]);
+    let mut names: Vec<String> = vec![];
+    for file in before
+        .iter()
+        .filter(|file| !is_after(file) && !is_own(file))
+    {
+        println!("  {} at {} {}", file["name"], file["path"], file["signers"]);
+        names.push(file["name"].as_str().unwrap().to_lowercase());
+    }
+    for name in ["am_", "mpam-", "mpsigstub.exe"] {
+        assert!(names.iter().any(|other| other.starts_with(name)), "{name}");
+    }
+    updates().await;
+    println!("Defender uses {:?}", version());
+    assert!(version() >= newest && newest > old);
 
     println!("All definitions in one program");
-    let old = forget();
-    assert!(old < newest);
-    let folder = tempfile::tempdir().unwrap();
-    let whole = folder.path().join("mpam-fe.exe");
-    let whole = whole.to_str().unwrap();
-    let curl = format!(r"{SYSTEM}\curl.exe");
-    assert!(works(&curl, &["-sSfL", "--retry", "3", "-o", whole, WHOLE]));
+    assert!(forget() < newest);
     assert!(works(whole, &["-q"]));
     until("Defender uses them", PATIENCE, async || version() >= newest).await;
 

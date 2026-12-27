@@ -189,6 +189,10 @@ policy.
 
 A deny rule always wins. To let people use one of these tools, remove its rule.
 
+**Update the agents before you add these rules.** An agent from before the rules by
+signer and recorded name refuses a policy that has one. It keeps its old policy, and gets
+no other changes either until it is updated.
+
 **What these rules leave to you:**
 
 - Drivers from other makers, Store apps, Microsoft Edge, and a few libraries for

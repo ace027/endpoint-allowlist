@@ -45,5 +45,3 @@ jobs:
         # The driver test comes last, because it ends by unloading the driver.
         run: |
           cargo test --workspace --locked --test defender -- --ignored --nocapture; if ($LASTEXITCODE) { exit 1 }
-          cargo test --workspace --locked --test defender -- --ignored --nocapture; $python = $LASTEXITCODE
-          if ($python) { exit 1 }
