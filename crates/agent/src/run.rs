@@ -43,6 +43,9 @@ pub struct Shared {
     pub rights: crate::windows::rights::Rights,
     #[cfg(windows)]
     pub web: crate::windows::web::Web,
+    /// Why Office does not follow the policy on macros.
+    #[cfg(windows)]
+    macros_problem: Mutex<Option<String>>,
     /// When an unlock code runs out. Kept in memory only, so a restart always
     /// ends it.
     unlocked: Mutex<Option<Instant>>,
@@ -148,6 +151,11 @@ impl Shared {
         } else {
             error
         };
+        #[cfg(windows)]
+        let error = match &*lock(&self.macros_problem) {
+            Some(problem) => format!("macros in Office were not changed: {problem}. {error}"),
+            None => error,
+        };
         let driver = *lock(&self.driver);
         let (state, protection) = if cfg!(windows) {
             (
@@ -211,6 +219,21 @@ fn watch_policy(shared: &Shared) {
     let mut spooled = Instant::now();
     #[cfg(windows)]
     let (mut sites, mut dangers) = (None, None);
+    // The installed agent undoes this when it is removed. Another cannot promise that.
+    #[cfg(windows)]
+    let keep_macros = || {
+        if let (true, Some(off)) = (shared.installed, shared.judge().macros_off) {
+            let result = crate::windows::macros::turn(off);
+            let problem = result.err().map(|error| format!("{error:#}"));
+            let mut last = lock(&shared.macros_problem);
+            if let (Some(problem), true) = (&problem, *last != problem) {
+                log(format!("macros in Office were not changed: {problem}"));
+            }
+            *last = problem;
+        }
+    };
+    #[cfg(windows)]
+    keep_macros();
     loop {
         thread::sleep(Duration::from_millis(500));
         #[cfg(windows)]
@@ -243,6 +266,8 @@ fn watch_policy(shared: &Shared) {
             }
         }
         if spooled.elapsed() > Duration::from_secs(5) {
+            #[cfg(windows)]
+            keep_macros();
             shared.spool();
             spooled = Instant::now();
         }
@@ -274,6 +299,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
         rights: Default::default(),
         #[cfg(windows)]
         web: Default::default(),
+        #[cfg(windows)]
+        macros_problem: Mutex::default(),
         unlocked: Mutex::default(),
     });
     let watcher = shared.clone();

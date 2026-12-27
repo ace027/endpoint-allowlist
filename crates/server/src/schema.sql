@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS groups (
 -- Stops administrators of a computer from switching the agent off.
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS protect boolean NOT NULL DEFAULT false
   CONSTRAINT protect_only_in_lab CHECK (NOT protect OR lab);
+-- Turns macros off in Office.
+ALTER TABLE groups ADD COLUMN IF NOT EXISTS macros_off boolean NOT NULL DEFAULT false
+  CONSTRAINT macros_off_only_in_lab CHECK (NOT macros_off OR lab);
 
 CREATE TABLE IF NOT EXISTS rules (
   id         text PRIMARY KEY,

@@ -277,6 +277,35 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     fs::hard_link(&control, scratch.path().join("control")).unwrap();
     fs::remove_file(&control).unwrap();
 
+    println!("Macros in Office");
+    // One version is set already, by somebody else, and to the opposite.
+    let office =
+        |version: &str| format!(r"HKLM\SOFTWARE\Policies\Microsoft\Office\{version}\Common");
+    let value = |version: &str| {
+        let shown = run(&format!("reg.exe query {} /v VBAOff", office(version)));
+        let shown = text(&shown);
+        shown
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("0x")?.parse::<u32>().ok())
+    };
+    works(&format!(
+        "reg.exe add {} /v VBAOff /t REG_DWORD /d 0",
+        office("15.0")
+    ));
+    assert_eq!([value("15.0"), value("16.0")], [Some(0), None]);
+    admin.macros(&group, true).await;
+    let off = async || [value("15.0"), value("16.0")] == [Some(1), Some(1)];
+    until("macros are off", PATIENCE, off).await;
+    works(&format!("reg.exe delete {} /v VBAOff /f", office("16.0")));
+    until("macros are off again", PATIENCE, off).await;
+    admin.macros(&group, false).await;
+    until("macros are as before", PATIENCE, async || {
+        [value("15.0"), value("16.0")] == [Some(0), None]
+    })
+    .await;
+    admin.macros(&group, true).await;
+    until("macros are off", PATIENCE, off).await;
+
     println!("Protected");
     admin.protect(&group, true).await;
     shows(&admin, "on").await;
@@ -312,6 +341,8 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     for service in ["allowlist", "allowlist-agent"] {
         fails(&format!("sc.exe query {service}"));
     }
+    assert_eq!([value("15.0"), value("16.0")], [Some(0), None]);
+    fails(r"reg.exe query HKLM\SOFTWARE\EndpointAllowlist\MacrosBefore");
     let devices: Value = admin.get("devices").await;
     println!("Last problem reported: {}", devices[0]["last_error"]);
 }
