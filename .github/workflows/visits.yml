@@ -1,0 +1,46 @@
+name: Visits
+on:
+  push:
+    branches: [run-visits]
+concurrency: { group: visits, cancel-in-progress: true }
+permissions: { contents: read }
+env: { GIT_DEFAULT_HASH: sha256 }
+jobs:
+  visits:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            driver/target
+            target
+          key: driver-visits-${{ github.sha }}
+          restore-keys: driver-
+      - name: Build
+        run: |
+          $driver = Start-Process cargo -ArgumentList 'build','--release','--locked' -WorkingDirectory driver -NoNewWindow -PassThru
+          cargo build -p agent -p server -p e2e --bins --locked; $rest = $LASTEXITCODE
+          cargo test -p e2e --test visits --no-run --locked
+          $driver.WaitForExit(); if ($rest -or $driver.ExitCode) { exit 1 }
+      - name: Start PostgreSQL
+        run: |
+          $service = Get-Service postgresql* ; Set-Service $service.Name -StartupType Manual; Start-Service $service.Name
+          "DATABASE_URL=postgres://postgres:root@127.0.0.1:5432/postgres" >> $env:GITHUB_ENV
+      - name: Load the driver
+        run: ./scripts/load-test-driver.ps1
+      - name: Test
+        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
+        run: cargo test -p e2e --locked --test visits -- --ignored --nocapture
+      - name: Test again under Driver Verifier
+        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
+        run: |
+          fltmc.exe unload allowlist
+          verifier.exe /volatile /flags 0x9BB /adddriver allowlist.sys
+          fltmc.exe load allowlist; if ($LASTEXITCODE) { exit 1 }
+          cargo test -p e2e --locked --test visits -- --ignored --nocapture; $tests = $LASTEXITCODE
+          verifier.exe /query
+          exit $tests
