@@ -45,7 +45,7 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst},
 };
 
-use driver_abi::{MODE_ENFORCE, MODE_OFF};
+use driver_abi::{ASK_AGAIN, MODE_ENFORCE, MODE_OFF};
 
 use context::{Stream, Use};
 use ffi::*;
@@ -346,7 +346,7 @@ fn decide(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS, using: Use) -
         }
         let becomes;
         (answer, becomes) = ports::ask(data, objects, network, using);
-        processes::becomes(becomes);
+        processes::becomes(becomes & !ASK_AGAIN);
         let Some(stream) = &stream else { break };
         if Some(stream.generation()) != generation {
             // Written while the agent was reading it. A file that never settles

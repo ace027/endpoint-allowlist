@@ -299,6 +299,12 @@ impl Table {
         self.get(process).map(|process| process.host())
     }
 
+    /// The name that its maker gave to the program of this process.
+    pub fn name(&self, process: u64) -> Option<String> {
+        self.get(process)
+            .map(|process| process.images[0].name.clone())
+    }
+
     /// The process loads Java's library now. Returns what kind of host that makes it, and
     /// its command line.
     pub fn loads_java(&self, process: u64) -> (u32, Option<Vec<u16>>) {
