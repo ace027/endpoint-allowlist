@@ -80,12 +80,10 @@ fn python(shell: &Shell, pairs: &mut Vec<Pair>) {
     for program in kept("Python", "python.exe") {
         add(program.to_str().unwrap());
     }
-    if let Ok(narrow) = std::env::var("PYTHON_32") {
-        let width = "import struct; print(struct.calcsize('P'))";
-        let width = shell.works(&format!("{narrow} -c \"{width}\""));
-        assert_eq!(width.trim(), "4", "this one has 32 bits");
-        add(&narrow);
-    }
+    let narrow = kept("Python", "python.exe")
+        .iter()
+        .any(|path| path.parent().is_some_and(|folder| folder.ends_with("x86")));
+    assert!(narrow, "GitHub has some with 32 bits");
     shell.works("python.exe -m venv own");
     add(r"own\Scripts\python.exe");
 }
