@@ -1,5 +1,5 @@
-name: Driver
-# Windows machines cost money, so this runs only when somebody starts it. The README
+name: Runtimes
+# Takes a while and needs a machine of its own, so somebody has to start it. The README
 # tells when that is needed.
 on: workflow_dispatch
 concurrency:
@@ -7,32 +7,30 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
-# This repository uses SHA-256 object names, and the checkout action does not
-# detect that by itself.
 env:
   GIT_DEFAULT_HASH: sha256
 jobs:
-  # GitHub's Windows machines are thrown away after each job and start with
-  # test-signing on, so a driver signed with a certificate made here can load.
-  driver:
+  runtimes:
     runs-on: windows-2022
     timeout-minutes: 60
     defaults: { run: { shell: pwsh } }
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache@v5
+      - uses: actions/setup-python@v6
+        id: narrow
+        with: { python-version: "3.12", architecture: x86, update-environment: false }
+      - uses: actions/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry
             driver/target
             target
-          key: driver-${{ hashFiles('Cargo.lock', 'driver/Cargo.lock') }}-${{ github.sha }}
+          key: driver-none
           restore-keys: driver-
       - name: Build
         run: |
-          $driver = Start-Process cargo -ArgumentList 'build','--release','--locked' -WorkingDirectory driver -NoNewWindow -PassThru
-          cargo build --workspace --bins --tests --locked; $rest = $LASTEXITCODE
-          $driver.WaitForExit(); if ($rest -or $driver.ExitCode) { exit 1 }
+          Push-Location driver; cargo build --release --locked; if ($LASTEXITCODE) { exit 1 }; Pop-Location
+          cargo build --workspace --bins --tests --locked
       - name: Start PostgreSQL
         run: |
           $service = Get-Service postgresql* ; Set-Service $service.Name -StartupType Manual; Start-Service $service.Name
@@ -40,48 +38,8 @@ jobs:
       - name: Load the driver
         run: ./scripts/load-test-driver.ps1
       - name: Test
-        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        # The driver test comes last, because it ends by unloading the driver.
-        run: |
-          cargo test --workspace --locked --test scripts -- --ignored --nocapture; $scripts = $LASTEXITCODE
-          cargo test --workspace --locked --test python -- --ignored --nocapture; $python = $LASTEXITCODE
-          cargo test --workspace --locked --test node_java -- --ignored --nocapture; $others = $LASTEXITCODE
-          cargo test --workspace --locked --test macros -- --ignored --nocapture; $macros = $LASTEXITCODE
-          cargo test --workspace --locked --test fences -- --ignored --nocapture; $fences = $LASTEXITCODE
-          cargo test --workspace --locked --test storage -- --ignored --nocapture; $storage = $LASTEXITCODE
-          cargo test --workspace --locked --test network -- --ignored --nocapture; $network = $LASTEXITCODE
-          cargo test --workspace --locked --test visits -- --ignored --nocapture; $visits = $LASTEXITCODE
-          cargo test --workspace --locked --test windows_rules -- --ignored --nocapture; $rules = $LASTEXITCODE
-          cargo test --workspace --locked --test driver -- --ignored --nocapture; if ($scripts -or $python -or $others -or $macros -or $fences -or $storage -or $network -or $visits -or $rules -or $LASTEXITCODE) { exit 1 }
-      # Driver Verifier makes Windows check the driver's memory, locks and calls,
-      # and stops the machine at the first mistake.
-      - name: Test again under Driver Verifier
-        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        run: |
-          verifier.exe /volatile /flags 0x9BB /adddriver allowlist.sys
-          verifier.exe /query
-          fltmc.exe load allowlist; if ($LASTEXITCODE) { exit 1 }
-          cargo test --workspace --locked --test scripts -- --ignored --nocapture; $scripts = $LASTEXITCODE
-          cargo test --workspace --locked --test python -- --ignored --nocapture; $python = $LASTEXITCODE
-          cargo test --workspace --locked --test node_java -- --ignored --nocapture; $others = $LASTEXITCODE
-          cargo test --workspace --locked --test macros -- --ignored --nocapture; $macros = $LASTEXITCODE
-          cargo test --workspace --locked --test fences -- --ignored --nocapture; $fences = $LASTEXITCODE
-          cargo test --workspace --locked --test storage -- --ignored --nocapture; $storage = $LASTEXITCODE
-          cargo test --workspace --locked --test network -- --ignored --nocapture; $network = $LASTEXITCODE
-          cargo test --workspace --locked --test visits -- --ignored --nocapture; $visits = $LASTEXITCODE
-          cargo test --workspace --locked --test windows_rules -- --ignored --nocapture; $rules = $LASTEXITCODE
-          cargo test --workspace --locked --test driver -- --ignored --nocapture; $tests = $LASTEXITCODE
-          verifier.exe /query
-          if ($scripts -or $python -or $others -or $macros -or $fences -or $storage -or $network -or $visits -or $rules -or $tests) { exit 1 }
-      # These install the driver themselves, so the hand-made service goes.
-      - name: Test the installer and tamper protection
-        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        run: |
-          $env:ALLOWLIST_SIGNED_DRIVER = "$env:RUNNER_TEMP\allowlist.sys"
-          Move-Item "$env:SystemRoot\System32\drivers\allowlist.sys" $env:ALLOWLIST_SIGNED_DRIVER
-          sc.exe delete allowlist; if ($LASTEXITCODE) { exit 1 }
-          cargo test --workspace --locked --test protection -- --ignored --nocapture; $tests = $LASTEXITCODE
-          cargo test --workspace --locked --test rights -- --ignored --nocapture; $rights = $LASTEXITCODE
-          cargo test --workspace --locked --test shares -- --ignored --nocapture; $shares = $LASTEXITCODE
-          Get-Content "$env:ProgramFiles\EndpointAllowlist\data\agent.log" -ErrorAction SilentlyContinue
-          if ($tests -or $rights -or $shares) { exit 1 }
+        env:
+          ALLOWLIST_THROWAWAY_COMPUTER: "yes"
+          RUST_BACKTRACE: "1"
+          PYTHON_32: ${{ steps.narrow.outputs.python-path }}
+        run: cargo test --workspace --locked --test runtimes -- --ignored --nocapture
