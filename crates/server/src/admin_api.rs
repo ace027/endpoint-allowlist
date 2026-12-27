@@ -853,7 +853,7 @@ async fn list_devices(
     list!(
         app,
         "SELECT d.id, d.hostname, d.platform, d.lab, d.agent_version, d.applied_version,
-           d.applied_mode, d.driver, d.protection, d.last_error, d.duplicate_at, d.last_seen, d.revoked_at,
+           d.applied_mode, d.driver, d.protection, d.last_error, d.problem, d.problem_at, d.duplicate_at, d.last_seen, d.revoked_at,
            g.name AS group_name, g.current_version, g.client_id, c.name AS client_name
          FROM devices d JOIN groups g ON g.id = d.group_id JOIN clients c ON c.id = g.client_id
          WHERE d.id > $1 AND ($2 = '' OR d.group_id = $2)
