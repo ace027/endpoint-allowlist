@@ -191,6 +191,10 @@ pub fn request_access(
     let file = os::inspect(path)?;
     let path = path.to_string_lossy().into_owned();
     let id = random_hex(12);
+    // Held until the request has its file. Without one it would look like an answered one
+    // to the next, and no longer count.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(wanted) = &elevate {
         wanted.validate(&file, &path)?;
         let asked = Asked {
@@ -228,10 +232,9 @@ struct Asked {
 }
 
 impl Asked {
-    /// Remembers a new request, or returns the ID of the same one from before.
+    /// Remembers a new request, or returns the ID of the same one from before. One at a
+    /// time only.
     fn note(dir: &Path, new: Self) -> Result<Option<String>> {
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let file = dir.join("asked.json");
         let mut all: Vec<Self> = read_json(&file)?.unwrap_or_default();
         // Looked at in this order, because a sent request becomes a pending one before
