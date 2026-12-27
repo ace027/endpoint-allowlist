@@ -603,6 +603,12 @@ in a virtual machine (`scripts/vm`), installs everything there, and restarts it
 while it blocks, cuts its power, plugs in virtual USB drives, refuses all websites,
 and removes everything from Safe Mode.
 
+Started with `test: update`, it installs the newest cumulative updates for Windows and .NET
+there instead, while programs are blocked. Allowed are the ready-made Windows rules, and what
+the agent saw while Windows only looked for updates. That takes about an hour. During an update the agent logs driver files
+"opened inside a transaction", which it cannot check and refuses. The updates went in all the
+same.
+
 The `Windows 11` workflow installs Microsoft's trial copy of Windows 11 in a virtual
 machine, and tests administrator rights at its desktop. It takes about an hour.
 
