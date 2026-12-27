@@ -118,13 +118,13 @@ fn copy_all(from: &Path, to: &Path) {
 
 fn prepare_node(shell: &Shell) {
     for name in ["good", "bad"] {
-        let text = format!("// {name}\n{EXITS}");
         for file in [
             format!("{name}.js"),
             format!("{name}.mjs"),
             format!("{name}bin"),
         ] {
-            shell.write(&file, &text);
+            // A file with the same contents as another would not be reported again.
+            shell.write(&file, &format!("// {file}\n{EXITS}"));
         }
     }
     shell.write("empty.js", "");
