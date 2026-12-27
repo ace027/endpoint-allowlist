@@ -226,9 +226,11 @@ async fn windows_runs_no_unchecked_code_by_itself() {
     assert!(!ran(&shell, &page));
     println!("  the page in rundll32 worked before: {page_works}");
     // What it has loaded already stays.
-    shell.run("taskkill.exe /f /im scrcons.exe");
+    println!("{}", shell.works("tasklist.exe /m vbscript.dll"));
+    println!("{}", shell.works("taskkill.exe /f /im scrcons.exe"));
     has_mark(&shell, TRAP_MARK);
     sleep(Duration::from_secs(20));
+    println!("{}", shell.works("tasklist.exe /m vbscript.dll"));
     assert!(
         !has_mark(&shell, TRAP_MARK),
         "Windows ran the script by itself"
