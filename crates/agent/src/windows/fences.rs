@@ -8,7 +8,6 @@ use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
     ffi::OsString,
-    fs,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::windows::{
         ffi::OsStringExt,
@@ -46,7 +45,7 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    driver::{About, Driver, Question, file_index, global},
+    driver::{About, Driver, Question, file_index, global, open_for},
     network, storage,
 };
 use crate::{
@@ -61,6 +60,8 @@ use crate::{
 /// One program file that a process runs or was started by.
 struct Image {
     path: PathBuf,
+    /// The process that runs it, whose user can read it.
+    process: u64,
     index: Option<u64>,
     /// The name its maker gave it, or nothing.
     name: String,
@@ -70,14 +71,15 @@ struct Image {
 }
 
 impl Image {
-    fn new(path: PathBuf, index: Option<u64>) -> Self {
+    fn new(path: PathBuf, process: u64, index: Option<u64>) -> Self {
         Self {
-            name: fs::File::open(global(&path))
+            name: open_for(process, &path)
                 .ok()
                 .filter(|file| index.is_none() || index == file_index(file))
                 .and_then(|mut file| version::original_name(&mut file))
                 .unwrap_or_default(),
             path,
+            process,
             index,
             file: Mutex::default(),
         }
@@ -92,7 +94,7 @@ impl Image {
         }
         let read = || -> Result<(Arc<File>, bool)> {
             let path = global(&self.path);
-            let mut file = fs::File::open(&path)?;
+            let mut file = open_for(self.process, &self.path)?;
             ensure!(
                 self.index.is_none() || self.index == file_index(&file),
                 "another file has its name now"
@@ -292,12 +294,10 @@ impl Table {
             .collect();
         running.sort_by_key(|process| process.0);
         for (_, id, parent, path) in running {
-            let index = fs::File::open(global(&path))
-                .ok()
-                .and_then(|file| file_index(&file));
+            let index = open_for(id, &path).ok().and_then(|file| file_index(&file));
             // Older ones come first, so a parent that is not there yet is not the
             // real one but has only been given its number.
-            let process = Process::new(Image::new(path, index), &[self.get(parent)]);
+            let process = Process::new(Image::new(path, id, index), &[self.get(parent)]);
             lock(&self.processes).entry(id).or_insert(Arc::new(process));
         }
     }
@@ -346,7 +346,11 @@ impl Table {
     pub fn add(&self, shared: &Shared, judge: &Judge, question: &Question) -> Arc<Process> {
         let request = &question.request;
         let index = (request.flags & FLAG_FILE_INDEX != 0).then_some(request.file_index);
-        let own = Image::new(question.path().unwrap_or_default(), index);
+        let own = Image::new(
+            question.path().unwrap_or_default(),
+            request.process_id,
+            index,
+        );
         if needs_files(judge) {
             own.learn(shared);
         }

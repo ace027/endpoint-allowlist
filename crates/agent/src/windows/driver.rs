@@ -3,6 +3,7 @@
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
+    io,
     net::IpAddr,
     os::windows::{
         ffi::OsStringExt,
@@ -35,7 +36,8 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::os::wide;
+use super::people;
+use crate::{names, os::wide};
 
 /// "The request was accepted and is still waiting", as this library reports it.
 const HRESULT_IO_PENDING: i32 = (0x8007_0000 | ERROR_IO_PENDING) as i32;
@@ -124,6 +126,26 @@ pub fn global(path: &Path) -> PathBuf {
     let mut name = OsString::from(r"\\?\GLOBALROOT");
     name.push(path);
     name.into()
+}
+
+/// Opens a file by the kernel's name for it, to read what `process` uses.
+///
+/// Often only that person may open a file on a network share, and not the computer. The
+/// share can also have another drive letter, or none, for everybody else.
+pub fn open_for(process: u64, path: &Path) -> io::Result<File> {
+    let open = || {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(global(path))
+    };
+    if names::is_on_share(&path.to_string_lossy())
+        && let Some(Ok(file)) = people::acting_as(process, open)
+    {
+        return Ok(file);
+    }
+    open()
 }
 
 impl Driver {
@@ -293,11 +315,7 @@ impl Question {
         if self.request.flags & FLAG_LINK != 0 {
             bail!("a link with a script's name");
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_SEQUENTIAL_SCAN)
-            .open(global(path))?;
+        let file = open_for(self.request.process_id, path)?;
         if self.request.flags & FLAG_FILE_INDEX != 0 {
             ensure!(
                 file_index(&file) == Some(self.request.file_index),
