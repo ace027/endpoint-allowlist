@@ -1,0 +1,159 @@
+//! Windows Defender gets new virus definitions while Windows blocks, with no more than
+//! the ready-made Windows rules.
+//!
+//! This makes Windows block programs, so it runs only on a throwaway computer:
+//! it needs `ALLOWLIST_THROWAWAY_COMPUTER=yes` and the driver already loaded. The
+//! definitions come from Microsoft.
+#![cfg(windows)]
+
+use std::{path::Path, process::Command, time::Duration};
+
+use e2e::{Lab, Server, until};
+use serde_json::{Value, json};
+
+const PATIENCE: Duration = Duration::from_secs(60);
+const DEFENDER: &str = r"C:\Program Files\Windows Defender\MpCmdRun.exe";
+const SYSTEM: &str = r"C:\Windows\System32";
+/// Microsoft's address for all definitions in one program, for computers without
+/// Windows Update.
+const WHOLE: &str = "https://go.microsoft.com/fwlink/?LinkID=121721&arch=x64";
+
+/// Whether it ran and ended well.
+fn works(program: &str, arguments: &[&str]) -> bool {
+    match Command::new(program).args(arguments).output() {
+        Ok(output) => {
+            println!("  {program} {arguments:?}: {}", output.status);
+            println!("{}", String::from_utf8_lossy(&output.stdout).trim());
+            output.status.success()
+        }
+        Err(error) => {
+            println!("  {program} {arguments:?}: {error}");
+            false
+        }
+    }
+}
+
+/// Which definitions Defender uses, such as `[1, 467, 204, 0]`.
+fn version() -> Vec<u32> {
+    let key = r"HKLM\SOFTWARE\Microsoft\Windows Defender\Signature Updates";
+    let shown = Command::new(format!(r"{SYSTEM}\reg.exe"))
+        .args(["query", key, "/v", "AVSignatureVersion"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&shown.stdout);
+    let version = shown.split_whitespace().last().unwrap_or_default();
+    version.split('.').filter_map(|n| n.parse().ok()).collect()
+}
+
+/// Back to the definitions that Defender had before its last update.
+fn forget() -> Vec<u32> {
+    assert!(works(DEFENDER, &["-RemoveDefinitions", "-All"]));
+    let old = version();
+    println!("Defender uses {old:?}");
+    old
+}
+
+fn is_update_rule(rule: &Value) -> bool {
+    rule["note"] == "Updates of Windows Defender"
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "makes Windows block programs; see the top of this file"]
+async fn defender_updates_itself_while_blocking() {
+    let throwaway = std::env::var("ALLOWLIST_THROWAWAY_COMPUTER");
+    assert_eq!(
+        throwaway.as_deref(),
+        Ok("yes"),
+        "only for a throwaway computer"
+    );
+    // GitHub switches Windows Update off on some of its computers.
+    let services = format!(r"{SYSTEM}\sc.exe");
+    assert!(works(
+        &services,
+        &["config", "wuauserv", "start=", "demand"]
+    ));
+
+    let server = Server::start().await;
+    let admin = server.sign_in("ann", "admin").await;
+    let group = admin.group("Lab", true).await;
+    let agent = server.computer(&admin.token(&group, 1).await, true).await;
+    let lab = Lab {
+        admin: &admin,
+        group,
+        patience: PATIENCE,
+    };
+    let rules = admin.get("rules/windows").await;
+    let (updates, rest): (Vec<Value>, Vec<Value>) = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .partition(is_update_rule);
+    assert!(!updates.is_empty());
+    lab.add(rest).await;
+    let _running = agent.start();
+    lab.settled("watching").await;
+    lab.learn_postgres().await;
+    // Nothing of Defender or Windows, which is for the ready-made rules.
+    let own: Vec<Value> = lab
+        .unapproved()
+        .await
+        .iter()
+        .filter(|file| file["denied"] == false)
+        .filter(|file| {
+            let path = file["path"].as_str().unwrap().to_lowercase();
+            !path.contains(r"\windows\") && !path.contains("windows defender")
+        })
+        .map(|file| json!({"action": "allow", "kind": "hash", "sha256": file["sha256"]}))
+        .collect();
+    lab.add(own).await;
+
+    println!("Blocking, without the rules for updates");
+    admin.mode(&lab.group, "enforce").await;
+    lab.settled("blocking").await;
+    let old = forget();
+    let updated = works(DEFENDER, &["-SignatureUpdate"]);
+    assert_eq!(version(), old, "updated without a rule: {updated}");
+    until("the refused update is reported", PATIENCE, async || {
+        let refused = lab.unapproved().await;
+        refused
+            .iter()
+            .any(|file| file["path"].as_str().unwrap().contains(r"\AM_"))
+    })
+    .await;
+
+    println!("With them");
+    lab.add(updates).await;
+    lab.settled("blocking").await;
+    assert!(works(DEFENDER, &["-SignatureUpdate"]));
+    let newest = version();
+    println!("Defender uses {newest:?}");
+    assert!(newest > old);
+
+    println!("All definitions in one program");
+    let old = forget();
+    assert!(old < newest);
+    let folder = tempfile::tempdir().unwrap();
+    let whole = folder.path().join("mpam-fe.exe");
+    let whole = whole.to_str().unwrap();
+    let curl = format!(r"{SYSTEM}\curl.exe");
+    assert!(works(&curl, &["-sSfL", "--retry", "3", "-o", whole, WHOLE]));
+    assert!(works(whole, &["-q"]));
+    until("Defender uses them", PATIENCE, async || version() >= newest).await;
+
+    println!("Without a rule at the end:");
+    let mut wrong = vec![];
+    for file in lab.unapproved().await {
+        let path = file["path"].as_str().unwrap();
+        println!("  {path} {}", file["signers"]);
+        let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+        // Seen before the rules came, so it is still in the list if they do not cover it.
+        if ["am_", "mp"]
+            .iter()
+            .any(|start| name.to_lowercase().starts_with(start))
+        {
+            wrong.push(path.to_owned());
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
