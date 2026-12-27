@@ -8,7 +8,8 @@
 use std::net::{IpAddr, Ipv6Addr};
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use serde_json::Value;
 
 use crate::policy::Action;
 
@@ -184,6 +185,31 @@ pub struct WebRule {
     /// Records what it would refuse, and refuses nothing.
     #[serde(default)]
     pub watch: bool,
+    /// Categories that only a newer version knows. See [`from_newer`].
+    #[serde(skip)]
+    pub unknown: Vec<String>,
+}
+
+/// Reads the web rules of a policy, whose server may know more categories than this
+/// computer. To refuse the policy for that would hold back everything else in it as
+/// well. So the rule stays without them, and a site in such a category counts as not
+/// sorted until this computer is updated.
+pub fn from_newer<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<WebRule>, D::Error> {
+    let read = |mut rule: Value| {
+        let mut unknown = vec![];
+        if let Some(Value::Array(categories)) = rule.get_mut("categories") {
+            categories.retain(|category| {
+                let new = category
+                    .as_str()
+                    .filter(|text| text.parse::<Category>().is_err());
+                unknown.extend(new.map(String::from));
+                new.is_none()
+            });
+        }
+        let rule: WebRule = serde_json::from_value(rule).map_err(D::Error::custom)?;
+        Ok(WebRule { unknown, ..rule })
+    };
+    Vec::deserialize(input)?.into_iter().map(read).collect()
 }
 
 /// What is known about a visit.
@@ -219,7 +245,10 @@ impl WebRule {
             "a list is too long"
         );
         ensure!(
-            !self.sites.is_empty() || !self.categories.is_empty() || self.unsorted,
+            !self.sites.is_empty()
+                || !self.categories.is_empty()
+                || !self.unknown.is_empty()
+                || self.unsorted,
             "a web rule needs a site or a category"
         );
         for text in &self.sites {
@@ -487,5 +516,46 @@ mod tests {
         assert_eq!(judge(&both, &visit, |_| None), Verdict::Refused(&refusing));
         let one = [watching.clone()];
         assert_eq!(judge(&one, &visit, |_| None), Verdict::Watched(&watching));
+    }
+
+    #[test]
+    fn a_newer_server_knows_more_categories() {
+        #[derive(Deserialize)]
+        struct Policy {
+            #[serde(deserialize_with = "from_newer")]
+            web: Vec<WebRule>,
+        }
+        let read = |rules: Value| serde_json::from_value::<Policy>(json!({ "web": rules }));
+        let rules = json!([
+            {"name": "both", "action": "deny", "categories": ["quantum", "games"]},
+            {"name": "new", "action": "deny", "categories": ["quantum"]},
+            {"name": "open", "action": "allow", "categories": ["quantum"]},
+            {"name": "old", "action": "deny", "categories": ["news"]},
+        ]);
+        let rules = read(rules).unwrap().web;
+        assert_eq!(rules.len(), 4);
+        assert!(rules.iter().all(|rule| rule.validate().is_ok()));
+        assert_eq!(rules[0].categories, [Category::Games]);
+        assert_eq!(rules[0].unknown, ["quantum"]);
+        assert!(rules[3].unknown.is_empty());
+        let refused = |category| {
+            matches!(
+                judge(&rules, &visit("a.com", category), |_| None),
+                Verdict::Refused(_)
+            )
+        };
+        assert!(refused(Some(Category::Games)) && refused(Some(Category::News)));
+        assert!(!refused(None) && !refused(Some(Category::Video)));
+        // Anything else that is wrong still counts.
+        for wrong in [
+            json!([{"name": "a", "action": "maybe", "categories": ["quantum"]}]),
+            json!([{"name": "a", "action": "deny", "categories": [1]}]),
+            json!([{"name": "a", "action": "deny", "unknown": ["quantum"]}]),
+        ] {
+            assert!(read(wrong).is_err());
+        }
+        // An admin cannot write such a rule.
+        let rule = json!({"name": "a", "action": "deny", "categories": ["quantum"]});
+        assert!(serde_json::from_value::<WebRule>(rule).is_err());
     }
 }

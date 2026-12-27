@@ -30,9 +30,21 @@ use crate::state::{Agent, read_json, write_json};
 const MAX_PENDING: usize = 20_000;
 const MAX_SPOOL_FILES: usize = 2_000;
 const EVENTS_PER_FILE: usize = 100;
-/// How many events from fences and from storage, network and web rules one computer
-/// may save in an hour. A program can touch any number of new files.
+/// How many events of each [`Source`] one computer may save in an hour. A program can
+/// touch any number of new files.
 const LIMITED_PER_HOUR: usize = 5_000;
+
+/// What has a limit of its own, so that nobody can hide one kind of event behind
+/// many of another.
+#[derive(Clone, Copy)]
+enum Source {
+    /// Fences and storage and network rules.
+    Limits,
+    /// What web rules refused.
+    Browsed,
+    /// Visits as such. Anybody can make up any number of names.
+    Visited,
+}
 
 /// Events with the same file and outcome become one, with a count.
 #[derive(Default)]
@@ -45,8 +57,8 @@ pub struct Pending {
     elevated: Vec<ElevationEvent>,
     browsed: HashMap<(String, Outcome, String, String, String), WebEvent>,
     visited: HashMap<String, SiteVisits>,
-    /// The start of the current hour and how many events it has had.
-    hour: Option<(Instant, usize)>,
+    /// The start of the current hour, and how many events of each source it has had.
+    hour: Option<(Instant, [usize; 3])>,
     pub dropped: u64,
 }
 
@@ -198,48 +210,46 @@ impl Pending {
     /// Adds an event from a fence unless this hour has had too many.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub fn see_fenced(&mut self, event: FenceEvent) {
-        self.see_limited(|pending| pending.add_fenced(event));
+        self.see_limited(Source::Limits, |pending| pending.add_fenced(event));
     }
 
     #[cfg_attr(not(windows), expect(dead_code))]
     pub fn see_stored(&mut self, event: StorageEvent) {
-        self.see_limited(|pending| pending.add_stored(event));
+        self.see_limited(Source::Limits, |pending| pending.add_stored(event));
     }
 
     #[cfg_attr(not(windows), expect(dead_code))]
     pub fn see_connected(&mut self, event: NetworkEvent) {
-        self.see_limited(|pending| pending.add_connected(event));
+        self.see_limited(Source::Limits, |pending| pending.add_connected(event));
     }
 
     /// A visit to a website, and what a web rule had to say about it.
     pub fn see_visit(&mut self, visits: SiteVisits, event: Option<WebEvent>) {
-        self.see_limited(|pending| pending.add_visited(visits));
+        self.see_limited(Source::Visited, |pending| pending.add_visited(visits));
         if let Some(event) = event {
-            self.see_limited(|pending| pending.add_browsed(event));
+            self.see_limited(Source::Browsed, |pending| pending.add_browsed(event));
         }
     }
 
-    fn see_limited(&mut self, add: impl FnOnce(&mut Self)) {
-        let hour = self.hour.get_or_insert((Instant::now(), 0));
+    fn see_limited(&mut self, source: Source, add: impl FnOnce(&mut Self)) {
+        let hour = self.hour.get_or_insert((Instant::now(), [0; 3]));
         if hour.0.elapsed() > Duration::from_secs(3600) {
-            *hour = (Instant::now(), 0);
+            *hour = (Instant::now(), [0; 3]);
         }
-        if hour.1 >= LIMITED_PER_HOUR {
+        if hour.1[source as usize] >= LIMITED_PER_HOUR {
             self.dropped += 1;
             return;
         }
-        let count = |pending: &Self| {
-            pending.fenced.len()
-                + pending.stored.len()
-                + pending.connected.len()
-                + pending.browsed.len()
-                + pending.visited.len()
+        let count = |pending: &Self| match source {
+            Source::Limits => pending.fenced.len() + pending.stored.len() + pending.connected.len(),
+            Source::Browsed => pending.browsed.len(),
+            Source::Visited => pending.visited.len(),
         };
         let before = count(self);
         add(self);
         let new = count(self) - before;
         if let Some(hour) = &mut self.hour {
-            hour.1 += new;
+            hour.1[source as usize] += new;
         }
     }
 
@@ -473,6 +483,69 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_visits_hide_nothing_else() {
+        let now = Utc::now();
+        let visits = |site: String| SiteVisits {
+            site,
+            internal: false,
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+        };
+        let refused = |host: &str| WebEvent {
+            rule_id: "r".into(),
+            outcome: Outcome::Blocked,
+            host: host.into(),
+            category: None,
+            program: "browser.exe".into(),
+            person: "sue".into(),
+            sid: "S-1-5-21-1".into(),
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+        };
+        let connected = |port| NetworkEvent {
+            rule_id: "r".into(),
+            direction: Direction::Out,
+            outcome: Outcome::Blocked,
+            program: "tool.exe".into(),
+            identity: Default::default(),
+            address: [192, 0, 2, 1].into(),
+            port,
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+        };
+        let mut pending = Pending::default();
+        for number in 0..LIMITED_PER_HOUR + 10 {
+            pending.see_visit(visits(format!("made-up{number}.com")), None);
+        }
+        assert_eq!(pending.visited.len(), LIMITED_PER_HOUR);
+        assert_eq!(pending.dropped, 10);
+        pending.see_visit(visits("evil.com".into()), Some(refused("evil.com")));
+        assert_eq!(pending.browsed.len(), 1);
+        for number in 0..LIMITED_PER_HOUR {
+            let host = format!("made-up{number}.com");
+            pending.see_visit(visits(host.clone()), Some(refused(&host)));
+        }
+        assert_eq!(pending.browsed.len(), LIMITED_PER_HOUR);
+        pending.see_limited(Source::Limits, |pending| {
+            pending.add_connected(connected(1))
+        });
+        assert_eq!(pending.connected.len(), 1);
+        // The other way round as well.
+        let mut pending = Pending::default();
+        for port in 0..=LIMITED_PER_HOUR as u16 {
+            pending.see_limited(Source::Limits, |pending| {
+                pending.add_connected(connected(port))
+            });
+        }
+        assert_eq!(pending.connected.len(), LIMITED_PER_HOUR);
+        pending.see_visit(visits("evil.com".into()), Some(refused("evil.com")));
+        assert_eq!((pending.browsed.len(), pending.visited.len()), (1, 1));
+    }
 
     #[test]
     fn every_start_with_administrator_rights_is_kept() {

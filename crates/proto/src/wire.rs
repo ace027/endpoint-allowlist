@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -269,14 +269,23 @@ pub struct RequestStatus {
     pub note: String,
 }
 
+/// So that one new category does not spoil a whole answer, with the policy in it.
+fn known_only<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<SortedSite>, D::Error> {
+    let all = Vec::<serde_json::Value>::deserialize(input)?.into_iter();
+    Ok(all
+        .filter_map(|one| serde_json::from_value(one).ok())
+        .collect())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CheckinResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<Envelope>,
     #[serde(default)]
     pub requests: Vec<RequestStatus>,
-    /// Those of the sites it asked about that have a category.
-    #[serde(default)]
+    /// Those of the sites it asked about that have a category. One that only a newer
+    /// version knows is left out.
+    #[serde(default, deserialize_with = "known_only")]
     pub sites: Vec<SortedSite>,
     pub poll_seconds: u64,
 }
@@ -292,4 +301,25 @@ pub fn signing_input(
 ) -> Vec<u8> {
     let digest = hex::encode(Sha256::digest(body));
     format!("{method}\n{path}\n{device_id}\n{sequence}\n{digest}").into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_category_does_not_spoil_the_answer() {
+        let answer = serde_json::json!({
+            "sites": [
+                {"site": "a.com", "category": "quantum"},
+                {"site": "b.com", "category": "news"},
+            ],
+            "requests": [{"id": "r", "status": "approved"}],
+            "poll_seconds": 5,
+        });
+        let answer: CheckinResponse = serde_json::from_value(answer).unwrap();
+        assert_eq!(answer.sites.len(), 1);
+        assert_eq!(answer.sites[0].site, "b.com");
+        assert_eq!(answer.requests.len(), 1);
+    }
 }

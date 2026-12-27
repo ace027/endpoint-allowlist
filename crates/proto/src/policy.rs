@@ -119,7 +119,7 @@ pub struct Bundle {
     #[serde(default)]
     pub elevation: Vec<ElevationRule>,
     /// Which websites people may visit.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "web::from_newer")]
     pub web: Vec<WebRule>,
 }
 

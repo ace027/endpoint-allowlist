@@ -381,7 +381,14 @@ pub async fn checkin(
     }
     tx.commit().await?;
 
-    let sorted = sites::categories(&app.store.db, device, &client, &request.sites).await?;
+    let sorted = sites::categories(
+        &app.store.db,
+        device,
+        &client,
+        &request.sites,
+        app.sites_per_client,
+    )
+    .await?;
     let policy = if request.applied_version == version {
         None
     } else {
