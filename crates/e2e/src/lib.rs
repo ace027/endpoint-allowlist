@@ -28,6 +28,8 @@ use tempfile::TempDir;
 
 #[cfg(windows)]
 pub mod shell;
+#[cfg(target_os = "linux")]
+pub mod vm;
 
 pub struct Server {
     pub url: String,
