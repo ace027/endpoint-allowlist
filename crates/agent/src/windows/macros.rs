@@ -32,16 +32,17 @@ fn policy(version: &str) -> String {
 pub fn turn(off: bool) -> Result<()> {
     for version in VERSIONS {
         let key = policy(version);
-        let now = number(&key, VALUE)?;
         if off {
             // If it was off already, somebody else decides about it.
+            let now = number(&key, VALUE)?;
             if now != Some(OFF) {
                 set_number(BEFORE, version, now.unwrap_or(NOTHING)).context("remember")?;
                 set_number(&key, VALUE, OFF).context("turn off")?;
             }
         } else if let Some(before) = number(BEFORE, version)? {
             match before {
-                _ if now != Some(OFF) => {}
+                // Somebody changed it since then, even if to something odd.
+                _ if !matches!(number(&key, VALUE), Ok(Some(OFF))) => {}
                 NOTHING => done(
                     // SAFETY: the names end in zero.
                     unsafe {

@@ -286,7 +286,7 @@ async function groupPage(group) {
       }),
       group.lab && button(group.macros_off ? "Leave Office macros alone" : "Turn off Office macros", async () => {
         const text = group.macros_off ? "Office on these computers goes back to its settings from before."
-          : "Word, Excel and the other Office programs will run no macros at all, not even signed ones. It counts when a program starts, so open ones have to be closed. Access and add-ins with macros may stop working.";
+          : "Word, Excel and the other Office programs will run no macros at all, not even signed ones. It counts when a program starts, so open ones have to be closed. Access and add-ins with macros may stop working. Microsoft 365 Apps for business can ignore this setting, because Microsoft supports policies only in the enterprise version.";
         if (await ask(group.macros_off ? "Leave Office macros alone?" : "Turn off Office macros?", text, [], group.macros_off ? "Leave alone" : "Turn off")) act(() => api(`${base}/macros`, { off: !group.macros_off }), "Office macros changed.");
       }),
       button("New enrollment token", async () => {

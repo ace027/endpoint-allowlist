@@ -101,21 +101,12 @@ within seconds if somebody changes it, and puts the old setting back when the gr
 turns this off or the agent is removed. Office reads the policy when a program
 starts, so a program that is open keeps its macros until it is closed.
 
-The tests check the setting, not Office itself, which is not on the test machines.
-The older Excel 4.0 macros have a setting of their own in Office, which this leaves
-alone. Only the installed agent does this.
+**Microsoft 365 Apps for business can ignore this.** Microsoft supports [policies
+only in Microsoft 365 Apps for enterprise][office-policies]. On other computers
+macros may still run although the group shows "Office macros off", and the agent
+does not tell which Office is there.
 
-## Macros in Office
-
-A lab group can turn off Visual Basic macros in Office, for every person on its
-computers. Office then runs none at all, not even signed ones. Access and add-ins
-that are written as macros may stop working.
-
-The agent does not check macros one by one. It sets Microsoft's policy "Disable
-VBA for Office applications" (`VBAOff`) for Office 2013 and later, sets it again
-within seconds if somebody changes it, and puts the old setting back when the group
-turns this off or the agent is removed. Office reads the policy when a program
-starts, so a program that is open keeps its macros until it is closed.
+[office-policies]: https://learn.microsoft.com/microsoft-365-apps/security/internet-macros-blocked
 
 The tests check the setting, not Office itself, which is not on the test machines.
 The older Excel 4.0 macros have a setting of their own in Office, which this leaves
