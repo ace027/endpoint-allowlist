@@ -118,7 +118,8 @@ macros, whatever the rules say.
 - A program that has loaded the library already keeps it until it is closed.
 - Other programs with Visual Basic macros, such as some for drawing and design, use the
   same library and lose their macros too.
-- The agent's log says when the library was refused. The admin screen does not.
+- The group's page tells how often the library was refused and on how many computers, but
+  not for which document.
 
 [office-policies]: https://learn.microsoft.com/microsoft-365-apps/security/internet-macros-blocked
 

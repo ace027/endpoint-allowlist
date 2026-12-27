@@ -260,7 +260,7 @@ async function groups(id, limit) {
 
 async function groupPage(group) {
   const base = `groups/${group.id}`;
-  const [unapproved, rules, fences, storage, network, elevation, web, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/elevation`), api(`${base}/web`), api(`${base}/versions`)]);
+  const [unapproved, rules, fences, storage, network, elevation, web, versions, macros] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/elevation`), api(`${base}/web`), api(`${base}/versions`), api(`${base}/macros-refused`)]);
   const open = unapproved.filter((f) => !f.denied);
   const allow = (matches, note) => ({ action: "allow", note, ...matches });
   const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
@@ -298,6 +298,7 @@ async function groupPage(group) {
           reveal("Enrollment token", "Copy it now. It is not shown again.", token);
         } catch (error) { notify(error.message, "bad"); }
       })),
+    macros.times > 0 && el("p", { className: "lead" }, `Office macros were refused ${macros.times === 1 ? "once" : `${macros.times} times`} on ${macros.devices === 1 ? "one computer" : `${macros.devices} computers`}, last on ${date(macros.last_seen)}.`),
     el("h2", {}, "Programs without a rule"),
     can("approver") && open.length > 1 && el("div", { className: "bar" }, button(`Approve all ${open.length} files`, async () => {
       if (!await ask("Approve everything in this list?", "Do this only for a baseline you trust. Each file gets its own rule.", [], "Approve all")) return;
