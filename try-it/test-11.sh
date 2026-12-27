@@ -35,6 +35,15 @@ windows 'ver & type C:\lab\setup.log & reg.exe query "HKLM\SOFTWARE\Microsoft\Wi
 timeout 600 scp -P 2222 "${options[@]}" -r "$kit" Administrator@127.0.0.1:C:/lab/kit
 timeout 60 scp -P 2222 "${options[@]}" "$(dirname "$0")/test.ps1" Administrator@127.0.0.1:C:/lab/
 
+echo 'A new Windows 11 has Smart App Control waiting, and setup says so'
+if shown=$(stage Install); then echo "$shown"; echo 'setup did not stop'; exit 1; fi
+echo "$shown"
+grep -q 'Smart App Control' <<< "$shown"
+# What the switch in Windows Security does.
+windows 'reg.exe add HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy /v VerifiedAndReputablePolicyState /t REG_DWORD /d 0 /f'
+restart
+windows 'reg.exe query HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy /v VerifiedAndReputablePolicyState'
+
 echo 'Setup asks for a restart first'
 if shown=$(stage Install); then echo "$shown"; echo 'setup did not stop'; exit 1; fi
 echo "$shown"
