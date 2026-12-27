@@ -2,18 +2,21 @@
 //!
 //! The driver has every script checked that a host opens under a script's name.
 //! What is left is code that never is such a file: typed on the command line,
-//! piped in, or read from a file with some other name. PowerShell code on the
-//! command line is judged like a file, by its hash. What cannot be judged that
-//! way is refused.
+//! piped in, or read from a file with some other name. PowerShell and Python code
+//! on the command line is judged like a file, by its hash. What cannot be judged
+//! that way is refused.
 //!
 //! The command prompt is not in here. Its own language can only move files and
 //! start programs, and those programs are checked when they start.
 
 use driver_abi::{
-    HOST_COMMAND_PROMPT, HOST_HTML_APPLICATION, HOST_POWERSHELL, HOST_SCRIPT_HOST, hosts_of,
+    HOST_COMMAND_PROMPT, HOST_HTML_APPLICATION, HOST_POWERSHELL, HOST_PYTHON, HOST_SCRIPT_HOST,
+    hosts_of,
 };
 use proto::policy::File;
 use sha2::{Digest, Sha256};
+
+use crate::python;
 
 /// Long enough to recognize a command by, short enough to show in a list.
 const MAX_SHOWN: usize = 900;
@@ -39,17 +42,32 @@ pub fn host(original_name: &str) -> u32 {
         }
         "wscript.exe" | "cscript.exe" => HOST_SCRIPT_HOST,
         "mshta.exe" => HOST_HTML_APPLICATION,
+        name if is_python(name) => HOST_PYTHON,
         _ => 0,
     }
 }
 
-pub fn read(host: u32, line: &[u16]) -> Command {
+/// `python.exe` and `pythonw.exe`, also with a version, such as `python3.13t.exe`.
+fn is_python(name: &str) -> bool {
+    name.strip_prefix("python")
+        .and_then(|rest| rest.strip_suffix(".exe"))
+        .is_some_and(|rest| {
+            rest.strip_prefix('w')
+                .unwrap_or(rest)
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || b".t_d".contains(&byte))
+        })
+}
+
+/// `by_same` tells whether the program was started by one of its own kind.
+pub fn read(host: u32, line: &[u16], by_same: bool) -> Command {
     let text = String::from_utf16_lossy(line);
     let arguments = after_program(&text);
     let words = arguments.map(words).unwrap_or_default();
     match host {
         HOST_POWERSHELL if powershell_runs_a_script(&words) => Command::ScriptsOnly,
-        HOST_POWERSHELL => code(host, line, arguments.unwrap_or(&text)),
+        HOST_POWERSHELL => code("PowerShell", host, line, arguments),
+        HOST_PYTHON => python::read(line, arguments, &words, by_same),
         HOST_SCRIPT_HOST if script_host_runs_a_script(&words) => Command::ScriptsOnly,
         HOST_SCRIPT_HOST => Command::Unknown("not a plain script file"),
         HOST_HTML_APPLICATION if arguments.is_some_and(html_runs_a_script) => Command::ScriptsOnly,
@@ -60,32 +78,32 @@ pub fn read(host: u32, line: &[u16]) -> Command {
 
 /// The identity of code on a command line. The program's own path is left out,
 /// because the same command can come with a short or a full one.
-fn code(host: u32, line: &[u16], arguments: &str) -> Command {
-    let mut digest = Sha256::new();
-    digest.update(format!("allowlist command, host {host}\0"));
-    if String::from_utf16(line).is_ok() {
-        digest.update(arguments);
+pub fn code(language: &str, host: u32, line: &[u16], arguments: Option<&str>) -> Command {
+    let whole = String::from_utf16_lossy(line);
+    let arguments = arguments.unwrap_or(&whole);
+    let start = format!("allowlist command, host {host}\0");
+    let identity = if String::from_utf16(line).is_ok() {
+        identity(format!("{start}{arguments}"))
     } else {
         // Broken text can look alike when shown, so it counts exactly as it is.
-        digest.update([0]);
-        line.iter()
-            .for_each(|unit| digest.update(unit.to_le_bytes()));
-    }
+        let units = line.iter().flat_map(|unit| unit.to_le_bytes());
+        identity(start.bytes().chain([0]).chain(units).collect::<Vec<_>>())
+    };
     let shown: String = arguments.chars().take(MAX_SHOWN).collect();
     let shown = if arguments.is_empty() {
-        "PowerShell, without a script".into()
+        format!("{language}, without a script")
     } else {
-        format!("PowerShell command: {shown}")
+        format!("{language} command: {shown}")
     };
-    let sha256 = hex::encode(digest.finalize());
-    Command::Code(
-        File {
-            sha256,
-            name: String::new(),
-            signers: vec![],
-        },
-        shown,
-    )
+    Command::Code(identity, shown)
+}
+
+pub fn identity(what: impl AsRef<[u8]>) -> File {
+    File {
+        sha256: hex::encode(Sha256::digest(what)),
+        name: String::new(),
+        signers: vec![],
+    }
 }
 
 /// The command line without the program's own name, or `None` when it is written
@@ -135,7 +153,7 @@ fn words(arguments: &str) -> Vec<&str> {
     words
 }
 
-fn is_script(name: &str, host: u32) -> bool {
+pub fn is_script(name: &str, host: u32) -> bool {
     let name: Vec<u16> = name.encode_utf16().collect();
     hosts_of(&name) & host != 0
 }
@@ -232,7 +250,7 @@ mod tests {
     use super::*;
 
     fn read_text(host: u32, line: &str) -> Command {
-        read(host, &line.encode_utf16().collect::<Vec<_>>())
+        read(host, &line.encode_utf16().collect::<Vec<_>>(), false)
     }
 
     fn identity(line: &str) -> String {
@@ -240,6 +258,22 @@ mod tests {
             Command::Code(file, _) => file.sha256,
             other => panic!("{line}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn hosts() {
+        for name in [
+            "python.exe",
+            "PythonW.exe",
+            "python3.13t.exe",
+            "python_d.exe",
+        ] {
+            assert_eq!(host(name), HOST_PYTHON, "{name}");
+        }
+        for name in ["pythonservice.exe", "python313.dll", "py.exe", ""] {
+            assert_eq!(host(name), 0, "{name}");
+        }
+        assert_eq!(host("PowerShell.EXE.MUI"), HOST_POWERSHELL);
     }
 
     #[test]
@@ -285,7 +319,7 @@ mod tests {
         assert_eq!(one, identity(r#""C:\Windows\powershell.exe"  -c 1 "#));
         assert_ne!(one, identity("powershell -c 2"));
         assert_ne!(one, identity("powershell"));
-        let broken = |unit| match read(HOST_POWERSHELL, &[0x70, 0x20, unit]) {
+        let broken = |unit| match read(HOST_POWERSHELL, &[0x70, 0x20, unit], false) {
             Command::Code(file, _) => file.sha256,
             other => panic!("{other:?}"),
         };

@@ -276,6 +276,10 @@ impl Table {
         lock(&self.processes).get(&process).cloned()
     }
 
+    pub fn host(&self, process: u64) -> Option<u32> {
+        self.get(process).map(|process| process.host())
+    }
+
     /// Looks at everything that runs already. The driver tells about the rest.
     pub fn find_running(&self) {
         lock(&self.processes).clear();
