@@ -62,7 +62,12 @@ Invoke-Program icacls.exe "$home_\db" /q /grant '*S-1-5-20:(OI)(CI)F' | Out-Null
 Copy-Item "$PSScriptRoot\*" $home_ -Recurse
 Get-ChildItem $home_ -Recurse -File | Unblock-File
 foreach ($name in 'Root', 'TrustedPublisher') {
-    Import-Certificate "$home_\test.cer" -CertStoreLocation "Cert:\LocalMachine\$name" | Out-Null
+    # Windows 11 once said "Access is denied" here, 20 seconds after it had started, and
+    # not in the runs before and after. Why is not known.
+    Wait-For "Windows to take the test certificate" 60 {
+        try { Import-Certificate "$home_\test.cer" -CertStoreLocation "Cert:\LocalMachine\$name" | Out-Null; $true }
+        catch { Write-Host "  $($_.Exception.Message) Trying again."; Start-Sleep 5; $false }
+    }
 }
 
 Write-Host '2/6 Starting the database'
