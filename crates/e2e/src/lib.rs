@@ -37,6 +37,8 @@ pub struct Server {
     pub app: Arc<App>,
     pub folder: TempDir,
     pub client: reqwest::Client,
+    /// Its certificate and the key for that, as PEM.
+    certificate: [String; 2],
 }
 
 pub struct Admin<'a> {
@@ -46,6 +48,28 @@ pub struct Admin<'a> {
 
 impl Server {
     pub async fn start() -> Self {
+        // Nobody listens there.
+        Self::start_with("localhost:1".into()).await
+    }
+
+    /// Starts a relay as well.
+    pub async fn start_with_relay(limits: relay::Limits) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Self::start_with(format!("localhost:{port}")).await;
+        let [certificate, key] = &server.certificate;
+        let tls = relay::link::as_relay(certificate.as_bytes(), key.as_bytes()).unwrap();
+        let relay = Arc::new(relay::Relay::new(server.app.store.key.public(), limits));
+        tokio::spawn(relay.serve(listener, tls));
+        server
+    }
+
+    /// The certificate authority that the server and the relay have theirs from.
+    pub fn ca(&self) -> Vec<u8> {
+        std::fs::read(self.folder.path().join("ca.pem")).unwrap()
+    }
+
+    async fn start_with(relay: String) -> Self {
         let base = std::env::var("DATABASE_URL").expect("set DATABASE_URL");
         let name = format!("allowlist_test_{}", random_hex(6));
         let setup = PgPool::connect(&base).await.expect("connect to PostgreSQL");
@@ -63,7 +87,7 @@ impl Server {
             poll_seconds: 1,
             secure_cookies: true,
             sites_per_client: 1000,
-            relays: vec!["localhost:1".into()],
+            relays: vec![relay],
         });
 
         let folder = tempfile::tempdir().unwrap();
@@ -71,8 +95,8 @@ impl Server {
         std::fs::write(folder.path().join("ca.pem"), &ca).unwrap();
         drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
-            certificate.into_bytes(),
-            key.into_bytes(),
+            certificate.clone().into_bytes(),
+            key.clone().into_bytes(),
         )
         .await
         .unwrap();
@@ -93,6 +117,7 @@ impl Server {
             app,
             folder,
             client,
+            certificate: [certificate, key],
         }
     }
 

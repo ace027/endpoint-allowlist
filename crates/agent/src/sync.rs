@@ -34,7 +34,7 @@ const MAX_ANSWER: u64 = 64 << 20;
 const MAX_WAITING: usize = 50;
 const MAX_WAITING_EACH: usize = 5;
 
-struct Client {
+pub struct Client {
     agent: ureq::Agent,
     server: String,
 }
@@ -47,7 +47,7 @@ fn is_loopback(server: &str) -> bool {
 }
 
 impl Client {
-    fn new(server: &str, ca_file: Option<&Path>) -> Result<Self> {
+    pub fn new(server: &str, ca_file: Option<&Path>) -> Result<Self> {
         ensure!(
             server.starts_with("https://") || is_loopback(server),
             "the server address must start with https://"
@@ -121,6 +121,34 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Asks for something that goes by the time and not by the counter, so that many
+    /// such requests can be on their way at once.
+    pub fn ask<T: DeserializeOwned>(
+        &self,
+        agent: &Agent,
+        path: &str,
+        request: &impl Serialize,
+    ) -> Result<T> {
+        let body = serde_json::to_vec(request)?;
+        let device = &agent.state.device_id;
+        let time = Utc::now().timestamp();
+        let message = signing_input("POST", path, device, time, &body);
+        self.call(
+            path,
+            &[
+                (HEADER_DEVICE, device.clone()),
+                (HEADER_SEQUENCE, time.to_string()),
+                (
+                    HEADER_SIGNATURE,
+                    BASE64_STANDARD.encode(agent.key.sign_request(&message)),
+                ),
+            ],
+            &body,
+        )
+    }
+}
+
 pub struct Enrollment {
     pub server: String,
     pub ca_file: Option<PathBuf>,
@@ -169,6 +197,7 @@ pub fn enroll(dir: &Path, options: Enrollment) -> Result<()> {
             challenge: None,
             recovered_at: 0,
             proven_network: String::new(),
+            gateway: false,
             requests: Default::default(),
         },
     )
@@ -400,6 +429,7 @@ impl Agent {
         if !report.network.is_empty() {
             self.state.proven_network.clone_from(&report.network);
         }
+        self.state.gateway = answer.gateway;
         batch.confirm(self)?;
         if had_sites || !sites.is_empty() {
             sites.learn(&asked, &answer.sites, Utc::now());

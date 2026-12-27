@@ -28,6 +28,7 @@ mod other;
 mod python;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod quic;
+mod remote;
 mod run;
 mod state;
 mod sync;

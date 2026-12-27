@@ -94,7 +94,6 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    #[cfg(windows)]
     pub fn judge(&self) -> Arc<Judge> {
         self.judge
             .read()
@@ -130,7 +129,8 @@ impl Shared {
     pub fn cannot_check(&self, what: String) {
         const MAX: usize = 1000;
         let mut unreadable = lock(&self.unreadable);
-        if unreadable.len() < MAX {
+        // Some programs try again every second.
+        if unreadable.len() < MAX && !unreadable.contains(&what) {
             log(format!("cannot check {what}"));
             unreadable.push(what);
         }
@@ -305,6 +305,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
     });
     let watcher = shared.clone();
     thread::spawn(move || watch_policy(&watcher));
+    let leading = shared.clone();
+    thread::spawn(move || crate::remote::run(&leading));
     #[cfg(windows)]
     {
         let guard = shared.clone();
