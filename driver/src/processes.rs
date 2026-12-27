@@ -112,6 +112,22 @@ pub fn recall(process: usize) -> Option<About> {
     })
 }
 
+/// The process that is running now is this kind of host from here on, too.
+pub fn becomes(host: u32) {
+    if host == 0 || current().is_none() {
+        return;
+    }
+    // SAFETY: always safe to call.
+    let process = unsafe { PsGetCurrentProcessId() } as usize;
+    let slot = &slot(process).process;
+    let entry = slot.load(SeqCst);
+    if entry >> 32 == process as u64 {
+        // Fails when somebody else changes the entry. What the agent says from now on has
+        // this host in it already.
+        let _ = slot.compare_exchange(entry, entry | u64::from(host), SeqCst, SeqCst);
+    }
+}
+
 /// The same for the process that is running now. If it started while no agent
 /// was connected, the agent is asked. `None` means that there was no answer.
 pub fn current() -> Option<About> {

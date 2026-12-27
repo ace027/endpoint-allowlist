@@ -11,6 +11,7 @@ computer, by design, and it is not ready to be installed on one.**
 | Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences and to the storage, network and web rules. |
 | Agent | `crates/agent` | Answers the driver from the signed policy, reports what ran, carries access requests. |
 | Server | `crates/server` | Stores rules, signs policies, takes check-ins, serves the admin screen. Needs PostgreSQL. |
+| Relay | `crates/relay` | Passes on connections for access without a VPN. Cannot read them. |
 | Shared | `crates/proto`, `crates/driver-abi` | Policy rules, signatures, and the messages between the parts. |
 | Tests | `crates/e2e` | Runs the real parts together, and measures load. |
 
@@ -54,6 +55,8 @@ when one of these opens it:
 | Windows Script Host | `.vbs` `.vbe` `.js` `.jse` `.wsf` `.wsh` `.wsc` `.sct` |
 | HTML applications (`mshta`) | the same, and `.hta` `.htm` `.html` |
 | Python | `.py` `.pyw` `.pyc` `.pth` `._pth`, archives (`.pyz` `.pyzw` `.zip` `.egg` `.whl`), and programs with an archive at their end |
+| Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` (also `.node_modules`, `.node_libraries` and `lib\node`) but other `.json` files |
+| Java | classes, archives that hold classes (`.jar` and any other name), Java's own library, and `.java` |
 
 Copying or renaming one of these programs does not help, because the agent goes
 by the name inside the program.
@@ -86,12 +89,51 @@ approval. Record them in learning first. Besides that:
 - A program that carries its own Python inside counts as a program, and scripts
   that it loads are not checked.
 
+**Node:**
+
+- `-e`, `-p`, `-i` and an open prompt need approval like PowerShell without a script. So
+  does every option that the agent does not know, together with the rest of the line.
+- `node FILE` and `-r FILE` are refused when the file has another ending, such as `.txt`.
+- Compiled copies (`node-compile-cache`) and what `npm` keeps in `_cacache` differ on
+  every computer, so they are refused while programs are blocked. Node then uses the
+  original. `npm install` does not work while programs are blocked.
+- A start is refused when `NODE_OPTIONS` holds an option that the agent does not know.
+- A start is refused when `NODE_PATH` is set. Some package managers, such as `pnpm`, set
+  it for the programs that they start, and those do not run then.
+- **A known way around this:** the agent goes by the names in the table, and Node runs a
+  file with any name. So an approved script that asks for a module with a dot in its name,
+  as in the common `require("socket.io")`, can be made to run unchecked code by anyone who
+  can start it. They copy the script into a folder of their own and make `node_modules`
+  there a link to another folder. Node then opens the file under that folder's name. The
+  same goes for a script that loads a file with an unusual ending.
+
+**Java:**
+
+- The agent looks into every file that Java opens, whatever its name.
+- `java CLASS` needs approval once for each class, whatever comes after its name, because
+  some of Java's own classes run other code.
+- `jshell`, `jrunscript` and `jcmd` need approval for the whole command line, because
+  `jcmd` can open a running Java to others. Commands in a file (`-f FILE`) are refused.
+- Options in a file (`@FILE`), and options in the environment that open Java to a
+  debugger or to management from outside, are refused. On the command line of `java`,
+  those two need approval.
+- Every program that loads Java's library (`jvm.dll`) counts as Java from then on, such as
+  `jar`, `jps` and the compiler, and also programs that bring their own Java. Such a
+  program cannot load the library when it passes on one of the options above. An approved
+  program with Java inside that keeps classes of its own on each computer needs those
+  approved too.
+- `jar` cannot list or unpack an archive with classes that has no approval.
+- Developers compile new classes all the time, and each would need approval.
+
+Programs that carry their own Node inside, such as Electron apps, count as programs. The
+scripts that they load are not checked.
+
 **Files on network shares** are opened with the rights of the person whose program uses
 them, because the computer itself often has none there. If the agent cannot open a file
 that way, for example because the program acts as yet another person, the file is refused
-while programs are blocked. For Python that means every file, even plain data.
+while programs are blocked. For Python and Java that means every file, even plain data.
 
-**Not covered:** other languages (Node, Java and so on), macros in Office one by
+**Not covered:** other languages (Ruby, Perl, PHP, Deno, Bun and so on), macros in Office one by
 one (a group can turn them all off, see below), and approved programs that can
 run other code. The rules for Windows below refuse the best known of those. An
 approved script can also fetch and run other code.
@@ -449,6 +491,71 @@ category of a site that is new to it, whether the list has it or not. So nobody 
 tell from it what another client visits, unless sorting is off or takes longer than
 that.
 
+## Access without a VPN
+
+**This works on Linux only so far. On Windows a computer can be a gateway, but cannot
+use a rule yet: the agent refuses every connection there, because it cannot tell yet who
+makes it. It has not been tried over the internet.**
+
+A remote access rule lets the computers of a lab group reach one service inside the
+client's network from anywhere: a name such as `files.corp.example`, its TCP ports, and
+the people it is for. No port is opened in a firewall. Another computer of the same
+client, the gateway, makes the last step to the service. Both computers dial out to a
+relay, which passes on what they send.
+
+On the computer that wants to connect, the agent gives each host an address inside that
+computer, such as `127.80.12.34`, and listens there on the rule's ports.
+`allowlist-agent status` shows them. Names do not lead there by themselves yet.
+
+- **Every connection needs its own ticket** from the server. It is signed, names the
+  exact host, port, gateway and the key of the computer that asked, works once and runs
+  out after a minute.
+- Only a rule of the computer's own group counts, and only a gateway of the same client.
+- Only admins make these rules. Approvers can remove them. Going back to an older policy
+  version does not bring back access that was taken away.
+- The rule's page shows who connected from which computer, when, and how much was sent.
+  The server writes this down itself when it gives out the ticket. The gateway only adds
+  how the connection went. It is kept for a year.
+- **Taking access away ends open connections**, usually within 40 seconds. Gateways report
+  every half minute and learn then which ones have to end, because a rule was changed or
+  removed, or a computer was removed. Changing a rule ends all its connections. A gateway
+  that cannot reach the server for 4 minutes closes everything, so it never takes longer
+  than 5 minutes.
+- The gateway believes nobody but the server. It checks the ticket's signature, time,
+  client, host and port and the caller's key, and takes each ticket once. It looks up the
+  name itself. The caller accepts only the gateway whose key the server named.
+- The network rules of both computers still count, each time a connection is made. A
+  rule that starts to block later does not end a connection that is already open.
+- Everybody on a computer can reach the addresses inside it. So the agent asks the
+  system which program and person is behind each connection, and refuses if it cannot
+  tell.
+- The computer says who asks. One that somebody has taken over could name the wrong
+  person.
+- A gateway never leads to services that only listen inside itself, nor to link-local
+  addresses.
+- TCP only. One computer can have 200 connections open.
+
+### The relay
+
+```sh
+allowlist-server show-key                  # prints the server's public key
+allowlist-relay --listen 0.0.0.0:443 --tls-cert CERT --tls-key KEY --server-key PUBLIC_KEY
+allowlist-server serve --relay relay.example.com:443
+```
+
+It keeps nothing on disk and needs no database. It serves only computers with a pass that
+the server signed for their key: a gateway's lasts 5 minutes and is renewed, and a
+caller's is for one connection. It never connects one client to another.
+
+- **What it sees:** which computer of which client talks to which gateway, from which
+  addresses, when, and how much. It does not see the host, the port or the person, and it
+  cannot read or change the data. The two computers encrypt that between themselves.
+- **Limits:** 20,000 connections in all (`--connections`; each call takes two), 200 calls
+  for a computer, 5,000 for a client, and 10 seconds for each step before a connection is
+  made. These numbers are guesses, not measured. Somebody without a pass can still take up
+  places for 10 seconds each, so a relay on the internet needs a limit in front of it.
+- It reads its certificate only when it starts, and restarting it ends all connections.
+
 ## Try it without a driver
 
 This works on Linux with PostgreSQL installed. `exec`, `visit` and `elevate`
@@ -537,6 +644,12 @@ The `Restart` workflow starts Microsoft's evaluation copy of Windows Server 2022
 in a virtual machine (`scripts/vm`), installs everything there, and restarts it
 while it blocks, cuts its power, plugs in virtual USB drives, refuses all websites,
 and removes everything from Safe Mode.
+
+Started with `test: update`, it installs the newest cumulative updates for Windows and .NET
+there instead, while programs are blocked. Allowed are the ready-made Windows rules, and what
+the agent saw while Windows only looked for updates. That takes about an hour. During an update the agent logs driver files
+"opened inside a transaction", which it cannot check and refuses. The updates went in all the
+same.
 
 The `Windows 11` workflow installs Microsoft's trial copy of Windows 11 in a virtual
 machine, and tests administrator rights at its desktop. It takes about an hour.

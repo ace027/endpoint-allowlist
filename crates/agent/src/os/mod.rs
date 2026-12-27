@@ -16,30 +16,27 @@ use crate::version;
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    Permissions, can_search_catalogs, enable_privilege, protect_folder, signers, wide,
+    Permissions, behind, can_search_catalogs, enable_privilege, protect_folder, signers, wide,
 };
 
 #[cfg(not(windows))]
-mod other {
-    use super::*;
-    use proto::policy::Signer;
+mod other;
+#[cfg(not(windows))]
+pub use other::{behind, protect_folder, signers};
 
-    /// Publisher checks exist only on Windows so far.
-    pub fn signers(_file: &mut fs::File, _path: &Path, _catalogs: bool) -> Vec<Signer> {
-        vec![]
-    }
+/// Who made a connection inside this computer, as the system knows it.
+pub struct Behind {
+    pub name: String,
+    pub sid: String,
+    pub program: std::path::PathBuf,
+}
 
-    /// Keeps other users out of the agent's folder.
-    pub fn protect_folder(folder: &Path) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        Ok(fs::set_permissions(
-            folder,
-            fs::Permissions::from_mode(0o700),
-        )?)
+impl Behind {
+    /// Whether they are, or are in, what a rule names. `None` if there is no telling.
+    pub fn is(&self, who: &str) -> Option<bool> {
+        Some(who == self.name || who == self.sid)
     }
 }
-#[cfg(not(windows))]
-pub use other::{protect_folder, signers};
 
 pub fn hash(file: &mut fs::File) -> Result<String> {
     let mut digest = Sha256::new();

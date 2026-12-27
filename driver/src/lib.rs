@@ -344,7 +344,9 @@ fn decide(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS, using: Use) -
         if !network && stream.as_ref().is_some_and(|s| s.is_allowed(using, epoch)) {
             return Answer::Allow;
         }
-        answer = ports::ask(data, objects, network, using);
+        let becomes;
+        (answer, becomes) = ports::ask(data, objects, network, using);
+        processes::becomes(becomes);
         let Some(stream) = &stream else { break };
         if Some(stream.generation()) != generation {
             // Written while the agent was reading it. A file that never settles
@@ -354,7 +356,7 @@ fn decide(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS, using: Use) -
             }
             continue;
         }
-        if answer == Answer::Allow && !network && !has_writable_mapping(objects) {
+        if answer == Answer::Allow && becomes == 0 && !network && !has_writable_mapping(objects) {
             stream.remember_allowed(using, epoch, generation.unwrap_or_default());
         }
         break;
