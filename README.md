@@ -108,16 +108,25 @@ within seconds if somebody changes it, and puts the old setting back when the gr
 turns this off or the agent is removed. Office reads the policy when a program
 starts, so a program that is open keeps its macros until it is closed.
 
-**Microsoft 365 Apps for business can ignore this.** Microsoft supports [policies
-only in Microsoft 365 Apps for enterprise][office-policies]. On other computers
-macros may still run although the group shows "Office macros off", and the agent
-does not tell which Office is there.
+**Microsoft 365 Business Standard and Premium ignore this policy.** Microsoft supports
+[policies for macros][office-policies] only in Microsoft 365 Apps for enterprise. So while
+the group also blocks programs, the driver refuses `VBE7.DLL`, the library that runs the
+macros, whatever the rules say.
+
+- While the group only learns or watches, nothing is refused, so macros still run there
+  in those editions.
+- A program that has loaded the library already keeps it until it is closed.
+- Other programs with Visual Basic macros, such as some for drawing and design, use the
+  same library and lose their macros too.
+- The agent's log says when the library was refused. The admin screen does not.
 
 [office-policies]: https://learn.microsoft.com/microsoft-365-apps/security/internet-macros-blocked
 
-The tests check the setting, not Office itself, which is not on the test machines.
-The older Excel 4.0 macros have a setting of their own in Office, which this leaves
-alone. Only the installed agent does this.
+**Not tested with Office itself**, which is not on the test machines. The tests check the
+policy, and refuse another library with the same name. What Office shows when it cannot
+load the library is not known yet. The older Excel 4.0 macros do not need it. They have a
+setting of their own in Office, which this leaves alone. Only the installed agent sets the
+policy.
 
 ## Rules for Windows
 
