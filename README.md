@@ -11,6 +11,7 @@ computer, by design, and it is not ready to be installed on one.**
 | Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences and to the storage, network and web rules. |
 | Agent | `crates/agent` | Answers the driver from the signed policy, reports what ran, carries access requests. |
 | Server | `crates/server` | Stores rules, signs policies, takes check-ins, serves the admin screen. Needs PostgreSQL. |
+| Relay | `crates/relay` | Passes on connections for access without a VPN. Cannot read them. |
 | Shared | `crates/proto`, `crates/driver-abi` | Policy rules, signatures, and the messages between the parts. |
 | Tests | `crates/e2e` | Runs the real parts together, and measures load. |
 
@@ -486,14 +487,19 @@ that.
 
 ## Access without a VPN
 
-**Only the server's part is here yet. Until the relay and the agent's part are added, a
-rule leads nowhere.**
+**This works on Linux only so far. On Windows a computer can be a gateway, but cannot
+use a rule yet: the agent refuses every connection there, because it cannot tell yet who
+makes it. It has not been tried over the internet.**
 
 A remote access rule lets the computers of a lab group reach one service inside the
 client's network from anywhere: a name such as `files.corp.example`, its TCP ports, and
 the people it is for. No port is opened in a firewall. Another computer of the same
 client, the gateway, makes the last step to the service. Both computers dial out to a
-relay (`allowlist-server serve --relay HOST:PORT`), which passes on what they send.
+relay, which passes on what they send.
+
+On the computer that wants to connect, the agent gives each host an address inside that
+computer, such as `127.80.12.34`, and listens there on the rule's ports.
+`allowlist-agent status` shows them. Names do not lead there by themselves yet.
 
 - **Every connection needs its own ticket** from the server. It is signed, names the
   exact host, port, gateway and the key of the computer that asked, works once and runs
@@ -504,13 +510,45 @@ relay (`allowlist-server serve --relay HOST:PORT`), which passes on what they se
 - The rule's page shows who connected from which computer, when, and how much was sent.
   The server writes this down itself when it gives out the ticket. The gateway only adds
   how the connection went. It is kept for a year.
-- Gateways report every half minute and learn then which connections have to end, because
-  a rule was changed or removed, or a computer was removed. Changing a rule ends all its
-  connections.
+- **Taking access away ends open connections**, usually within 40 seconds. Gateways report
+  every half minute and learn then which ones have to end, because a rule was changed or
+  removed, or a computer was removed. Changing a rule ends all its connections. A gateway
+  that cannot reach the server for 4 minutes closes everything, so it never takes longer
+  than 5 minutes.
+- The gateway believes nobody but the server. It checks the ticket's signature, time,
+  client, host and port and the caller's key, and takes each ticket once. It looks up the
+  name itself. The caller accepts only the gateway whose key the server named.
+- The network rules of both computers still count, each time a connection is made. A
+  rule that starts to block later does not end a connection that is already open.
+- Everybody on a computer can reach the addresses inside it. So the agent asks the
+  system which program and person is behind each connection, and refuses if it cannot
+  tell.
 - The computer says who asks. One that somebody has taken over could name the wrong
   person.
 - A gateway never leads to services that only listen inside itself, nor to link-local
   addresses.
+- TCP only. One computer can have 200 connections open.
+
+### The relay
+
+```sh
+allowlist-server show-key                  # prints the server's public key
+allowlist-relay --listen 0.0.0.0:443 --tls-cert CERT --tls-key KEY --server-key PUBLIC_KEY
+allowlist-server serve --relay relay.example.com:443
+```
+
+It keeps nothing on disk and needs no database. It serves only computers with a pass that
+the server signed for their key: a gateway's lasts 5 minutes and is renewed, and a
+caller's is for one connection. It never connects one client to another.
+
+- **What it sees:** which computer of which client talks to which gateway, from which
+  addresses, when, and how much. It does not see the host, the port or the person, and it
+  cannot read or change the data. The two computers encrypt that between themselves.
+- **Limits:** 20,000 connections in all (`--connections`; each call takes two), 200 calls
+  for a computer, 5,000 for a client, and 10 seconds for each step before a connection is
+  made. These numbers are guesses, not measured. Somebody without a pass can still take up
+  places for 10 seconds each, so a relay on the internet needs a limit in front of it.
+- It reads its certificate only when it starts, and restarting it ends all connections.
 
 ## Try it without a driver
 
@@ -600,6 +638,12 @@ The `Restart` workflow starts Microsoft's evaluation copy of Windows Server 2022
 in a virtual machine (`scripts/vm`), installs everything there, and restarts it
 while it blocks, cuts its power, plugs in virtual USB drives, refuses all websites,
 and removes everything from Safe Mode.
+
+Started with `test: update`, it installs the newest cumulative updates for Windows and .NET
+there instead, while programs are blocked. Allowed are the ready-made Windows rules, and what
+the agent saw while Windows only looked for updates. That takes about an hour. During an update the agent logs driver files
+"opened inside a transaction", which it cannot check and refuses. The updates went in all the
+same.
 
 The `Windows 11` workflow installs Microsoft's trial copy of Windows 11 in a virtual
 machine, and tests administrator rights at its desktop. It takes about an hour.
