@@ -4,6 +4,7 @@
 
 mod admin_api;
 pub mod audit;
+pub mod dangers;
 mod device_api;
 mod error;
 pub mod rule_sets;

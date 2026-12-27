@@ -170,6 +170,54 @@ pub struct SortedSite {
     pub category: Category,
 }
 
+/// How much of the changes to the list of dangerous sites a computer has. The changes
+/// are in order of their generation, and then of the mark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DangersSeen {
+    /// Nothing that changed up to this generation is missing. In the middle of a first
+    /// copy, this is the generation at which the copy began.
+    pub since: i64,
+    /// Where it is in the changes. Zero for none yet.
+    pub generation: i64,
+    pub mark: i64,
+}
+
+/// The next changes to the list of dangerous sites.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DangersChange {
+    /// What the computer has is of no use, so it starts with an empty list.
+    pub restart: bool,
+    #[serde(with = "marks")]
+    pub added: Vec<i64>,
+    #[serde(with = "marks")]
+    pub removed: Vec<i64>,
+    /// How much the computer has after this.
+    pub seen: DangersSeen,
+    /// Whether to ask for the rest at once.
+    pub more: bool,
+}
+
+/// Writes marks in little space.
+mod marks {
+    use base64::{Engine, prelude::BASE64_STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(marks: &[i64], out: S) -> Result<S::Ok, S::Error> {
+        let raw: Vec<u8> = marks.iter().flat_map(|mark| mark.to_le_bytes()).collect();
+        out.serialize_str(&BASE64_STANDARD.encode(raw))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<i64>, D::Error> {
+        let text = String::deserialize(input)?;
+        let raw = BASE64_STANDARD.decode(text).map_err(D::Error::custom)?;
+        let (marks, rest) = raw.as_chunks();
+        if !rest.is_empty() {
+            return Err(D::Error::custom("a mark has 8 bytes"));
+        }
+        Ok(marks.iter().map(|mark| i64::from_le_bytes(*mark)).collect())
+    }
+}
+
 /// A program that somebody started with administrator rights. Every start is
 /// reported by itself.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -259,6 +307,9 @@ pub struct CheckinRequest {
     /// network.
     #[serde(default)]
     pub sites: Vec<String>,
+    /// There if this computer has rules about dangerous sites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dangers: Option<DangersSeen>,
     #[serde(default)]
     pub requests: Vec<AccessRequest>,
     #[serde(default)]
@@ -291,6 +342,9 @@ pub struct CheckinResponse {
     /// version knows is left out.
     #[serde(default, deserialize_with = "known_only")]
     pub sites: Vec<SortedSite>,
+    /// Not there if the computer has everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dangers: Option<DangersChange>,
     pub poll_seconds: u64,
 }
 

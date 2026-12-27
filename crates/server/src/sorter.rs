@@ -57,15 +57,14 @@ impl JsonSchema for Choice {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        let mut names: Vec<_> = Category::ALL.iter().map(|one| one.as_str()).collect();
+        let mut names: Vec<_> = Category::sortable().map(Category::as_str).collect();
         names.push(UNSURE);
         json_schema!({"type": "string", "enum": names})
     }
 }
 
 fn instructions() -> String {
-    let list: String = Category::ALL
-        .iter()
+    let list: String = Category::sortable()
         .map(|one| format!("- {}: {}\n", one.as_str(), one.about()))
         .collect();
     format!(
@@ -86,7 +85,9 @@ fn read<'a>(sites: &'a [String], answers: &Answers) -> HashMap<&'a str, Option<C
         let site = answer.number.checked_sub(1).and_then(|at| sites.get(at));
         let category = match answer.category.0.as_str() {
             UNSURE => Some(None),
-            text => text.parse().ok().map(Some),
+            text => Category::sortable()
+                .find(|one| one.as_str() == text)
+                .map(Some),
         };
         if let (Some(site), Some(category)) = (site, category)
             && let Some(other) = sorted.insert(site.as_str(), category)
@@ -257,6 +258,7 @@ mod tests {
             {"number": 4, "category": "news"},
             {"number": 0, "category": "games"},
             {"number": 5, "category": "games"},
+            {"number": 2, "category": "dangerous"},
         ]}))
         .unwrap();
         let sorted = read(&sites, &answers);

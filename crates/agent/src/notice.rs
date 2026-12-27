@@ -24,7 +24,9 @@ pub struct Notice {
 impl Notice {
     /// `None` if this rule blocks without a word.
     pub fn new(rule: &WebRule, visit: &Visit) -> Option<Self> {
-        let category = visit.category.filter(|_| rule.goes_by_category(visit));
+        let category = rule
+            .category_of(visit)
+            .filter(|_| rule.goes_by_category(visit));
         // Nobody opens these. Other pages bring them along.
         let unasked = matches!(
             category,
@@ -43,6 +45,9 @@ impl Notice {
 
     pub fn text(&self, program: &str) -> String {
         let why = match self.category {
+            Some(Category::Dangerous) => " It is on a list of dangerous sites, such as fake \
+                 sign-in pages. If you typed a password there, tell your IT support now."
+                .into(),
             Some(category) => format!(" It counts as: {}.", category.as_str().replace('_', " ")),
             None => String::new(),
         };
@@ -102,6 +107,7 @@ mod tests {
         let visit = Visit {
             host: "www.a.com",
             category,
+            dangerous: false,
             internal: false,
         };
         Notice::new(&serde_json::from_value(all).unwrap(), &visit)

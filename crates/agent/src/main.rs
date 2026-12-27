@@ -4,6 +4,7 @@
 
 #[cfg_attr(not(windows), expect(dead_code))]
 mod commands;
+mod dangers;
 mod events;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod first;
@@ -37,6 +38,7 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use proto::elevation::{Start, Wanted, choose};
 
+use dangers::Dangers;
 use events::{Pending, spool};
 use judge::Judge;
 use state::Agent;
@@ -260,7 +262,13 @@ fn lab_visit(dir: &Path, host: &str, port: u16, address: Option<IpAddr>) -> Resu
         address,
     };
     let judge = Judge::load(dir)?;
-    let Some(outcome) = judge.visit(&Sites::load(dir)?, &place, true, |_| None) else {
+    let Some(outcome) = judge.visit(
+        &Sites::load(dir)?,
+        &Dangers::load(dir)?,
+        &place,
+        true,
+        |_| None,
+    ) else {
         println!("no web rule is about this");
         return Ok(ExitCode::SUCCESS);
     };

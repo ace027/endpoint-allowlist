@@ -14,12 +14,14 @@ use proto::{
     elevation::Wanted,
     random_hex,
     sign::{PrivateKey, PublicKey},
+    web::Category,
     wire::*,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
 
 use crate::{
+    dangers::Dangers,
     events::Batch,
     os,
     state::{Agent, State, VERSION, lock, read_json, write_json},
@@ -334,6 +336,11 @@ impl Agent {
         } else {
             vec![]
         };
+        let dangerous = policy.as_ref().is_ok_and(|policy| {
+            let mut rules = policy.web.iter();
+            rules.any(|rule| rule.categories.contains(&Category::Dangerous))
+        });
+        let mut dangers = Dangers::load(&self.dir).unwrap_or_default();
         let folder = self.dir.join("requests");
         let requests = waiting_requests(&folder)?;
         let request = CheckinRequest {
@@ -352,6 +359,7 @@ impl Agent {
             browsed: batch.browsed.clone(),
             visited: batch.visited.clone(),
             sites: asked.clone(),
+            dangers: dangerous.then_some(dangers.seen),
             open_requests: self
                 .state
                 .requests
@@ -415,7 +423,15 @@ impl Agent {
         if let Some(envelope) = &answer.policy {
             self.accept(envelope)?;
         }
-        if batch.more {
+        let mut more = batch.more;
+        if !dangerous {
+            Dangers::forget(&self.dir)?;
+        } else if let Some(change) = answer.dangers {
+            more |= change.more;
+            dangers.change(change);
+            dangers.save(&self.dir)?;
+        }
+        if more {
             return Ok(Duration::from_secs(1));
         }
         Ok(Duration::from_secs(answer.poll_seconds.clamp(1, 86_400)))
