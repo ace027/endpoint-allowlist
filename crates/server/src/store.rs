@@ -16,6 +16,7 @@ use proto::{
     random_hex,
     sign::{Envelope, PrivateKey, Purpose},
     storage::StorageRule,
+    web::WebRule,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -25,6 +26,7 @@ use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions, types::Json};
 use crate::{
     audit::{self, SERVICE},
     error::{Result, bad, missing},
+    sites,
 };
 
 // Any fixed numbers work here; they only have to differ from each other.
@@ -99,8 +101,8 @@ impl Access {
     }
 }
 
-/// What a group can have besides rules: fences, and storage, network and elevation
-/// rules. They are kept in the same way, each in tables of their own.
+/// What a group can have besides rules: fences, and storage, network, elevation and
+/// web rules. They are kept in the same way, each in tables of their own.
 pub trait Limit: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
     const TABLE: &str;
     /// Where the things it refused or allowed are, and the column there that names it.
@@ -173,6 +175,22 @@ impl Limit for ElevationRule {
     const WORD: &str = "elevation rule";
     const KEEP: &str = "1 year";
     const LAB_ONLY: bool = true;
+
+    fn prepare(&mut self, id: &str) -> anyhow::Result<()> {
+        self.id = id.into();
+        self.validate()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Limit for WebRule {
+    const TABLE: &str = "web_rules";
+    const EVENTS: (&str, &str) = ("web_events", "rule_id");
+    const KIND: &str = "web";
+    const WORD: &str = "web rule";
 
     fn prepare(&mut self, id: &str) -> anyhow::Result<()> {
         self.id = id.into();
@@ -404,6 +422,12 @@ impl Store {
         .bind(group)
         .fetch_all(&mut *db)
         .await?;
+        let web: Vec<(Json<WebRule>,)> = sqlx::query_as(
+            "SELECT body FROM web_rules WHERE group_id=$1 AND revoked_at IS NULL ORDER BY id",
+        )
+        .bind(group)
+        .fetch_all(&mut *db)
+        .await?;
         let bundle = Bundle {
             schema: SCHEMA,
             group_id: group.into(),
@@ -416,6 +440,7 @@ impl Store {
             storage: storage.into_iter().map(|(rule,)| rule.0).collect(),
             network: network.into_iter().map(|(rule,)| rule.0).collect(),
             elevation: elevation.into_iter().map(|(rule,)| rule.0).collect(),
+            web: web.into_iter().map(|(rule,)| rule.0).collect(),
         };
         let envelope = self.key.sign_policy(serde_json::to_vec(&bundle)?)?;
         // Read it back the way an agent will, so a policy that agents would
@@ -441,7 +466,7 @@ impl Store {
             actor,
             "policy.publish",
             group,
-            json!({"version": version, "mode": mode, "protect": protect, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "storage": bundle.storage.len(), "network": bundle.network.len(), "elevation": bundle.elevation.len(), "reason": reason}),
+            json!({"version": version, "mode": mode, "protect": protect, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "storage": bundle.storage.len(), "network": bundle.network.len(), "elevation": bundle.elevation.len(), "web": bundle.web.len(), "reason": reason}),
         )
         .await?;
         Ok(())
@@ -698,6 +723,7 @@ impl Store {
             (StorageRule::EVENTS, StorageRule::KEEP),
             (NetworkRule::EVENTS, NetworkRule::KEEP),
             (ElevationRule::EVENTS, ElevationRule::KEEP),
+            (WebRule::EVENTS, WebRule::KEEP),
         ] {
             sqlx::query(&format!(
                 "DELETE FROM {events} WHERE last_seen < now() - interval '{keep}'"
@@ -705,7 +731,7 @@ impl Store {
             .execute(&self.db)
             .await?;
         }
-        Ok(())
+        sites::forget_old(&self.db).await
     }
 
     /// Republishes an older rule set under a new, higher version, because agents
@@ -749,6 +775,12 @@ impl Store {
             &mut tx,
             group,
             old.network.iter().map(|rule| &rule.id).collect(),
+        )
+        .await?;
+        restore::<WebRule>(
+            &mut tx,
+            group,
+            old.web.iter().map(|rule| &rule.id).collect(),
         )
         .await?;
         // Administrator rights that somebody took away stay away.

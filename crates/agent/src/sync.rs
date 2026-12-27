@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use chrono::Utc;
 use proto::{
     random_hex,
     sign::{PrivateKey, PublicKey},
@@ -21,6 +22,7 @@ use crate::{
     events::Batch,
     os,
     state::{Agent, State, VERSION, lock, read_json, write_json},
+    web::Sites,
 };
 
 const MAX_ANSWER: u64 = 64 << 20;
@@ -234,6 +236,15 @@ impl Agent {
             error = format!("{problem:#} {error}").trim().into();
         }
         let batch = Batch::next(self)?;
+        let mut sites = Sites::load(&self.dir).unwrap_or_default();
+        let had_sites = !sites.is_empty();
+        sites.note(&batch.visited, Utc::now());
+        let watches = policy.as_ref().is_ok_and(|policy| !policy.web.is_empty());
+        let asked = if watches {
+            sites.due(Utc::now())
+        } else {
+            vec![]
+        };
         let folder = self.dir.join("requests");
         let requests = waiting_requests(&folder)?;
         let request = CheckinRequest {
@@ -249,6 +260,9 @@ impl Agent {
             stored: batch.stored.clone(),
             connected: batch.connected.clone(),
             elevated: batch.elevated.clone(),
+            browsed: batch.browsed.clone(),
+            visited: batch.visited.clone(),
+            sites: asked.clone(),
             open_requests: self
                 .state
                 .requests
@@ -290,6 +304,10 @@ impl Agent {
             self.state.proven_network.clone_from(&report.network);
         }
         batch.confirm(self)?;
+        if had_sites || !sites.is_empty() {
+            sites.learn(&asked, &answer.sites, Utc::now());
+            sites.save(&self.dir)?;
+        }
         for sent in &request.requests {
             self.state
                 .requests

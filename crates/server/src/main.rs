@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use axum_server::{Handle, tls_rustls::RustlsConfig};
 use clap::{Args, Parser, Subcommand};
 use proto::sign::PrivateKey;
-use server::{App, store::Store};
+use server::{App, sorter::Sorter, store::Store};
 
 /// The central service for the endpoint allowlist.
 #[derive(Parser)]
@@ -58,6 +58,14 @@ enum Command {
         /// Most database connections to hold open.
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
         connections: u32,
+        /// Have websites sorted into categories by this Claude model. That costs
+        /// money, and needs the key of an account in ANTHROPIC_API_KEY. Without it
+        /// sites stay unsorted.
+        #[arg(long)]
+        sort_sites_with: Option<String>,
+        /// Most sites to send out for sorting in a day.
+        #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(i64).range(1..))]
+        sort_per_day: i64,
     },
 }
 
@@ -100,6 +108,8 @@ async fn main() -> Result<()> {
             tls_key,
             poll,
             connections,
+            sort_sites_with,
+            sort_per_day,
         } => {
             let tls = tls_cert.zip(tls_key);
             if tls.is_none() && !listen.ip().is_loopback() {
@@ -121,6 +131,15 @@ async fn main() -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(3600)).await;
                 }
             });
+            if let Some(model) = sort_sites_with {
+                let sorter = Sorter {
+                    db: app.store.db.clone(),
+                    ai: anthropic::Client::from_env().context("set up the sorting of sites")?,
+                    model,
+                    per_day: sort_per_day,
+                };
+                tokio::spawn(async move { sorter.run().await });
+            }
             let service = server::router(app).into_make_service();
             let handle = Handle::new();
             tokio::spawn(stop_on_signal(handle.clone()));

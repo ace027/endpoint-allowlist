@@ -6,6 +6,7 @@ pub mod network;
 pub mod policy;
 pub mod sign;
 pub mod storage;
+pub mod web;
 pub mod wire;
 
 use rand::{RngCore, rngs::OsRng};

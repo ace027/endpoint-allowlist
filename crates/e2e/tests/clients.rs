@@ -9,7 +9,7 @@ use proto::{
     storage::Access,
     wire::{
         AccessRequest, CheckinRequest, ElevationEvent, Event, FenceEvent, NetworkEvent, Outcome,
-        StorageEvent,
+        SiteVisits, StorageEvent, WebEvent,
     },
 };
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ struct Client<'a> {
     storage: String,
     network: String,
     elevation: String,
+    web: String,
     request: String,
     computer: RawComputer<'a>,
 }
@@ -72,6 +73,11 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
         .post(&format!("{base}/elevation"), json!({ "rule": elevation }))
         .await;
     let elevation = text(elevation, "id");
+    let web = json!({"name": name, "action": "deny", "sites": ["*"], "watch": true});
+    let web = staff
+        .post(&format!("{base}/web"), json!({ "rule": web }))
+        .await;
+    let web = text(web, "id");
     let computer = server
         .raw_computer(&staff.token(&group, 1).await, true)
         .await;
@@ -82,7 +88,7 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
             1,
             &activity(
                 name,
-                [&fence, &storage, &network, &elevation],
+                [&fence, &storage, &network, &elevation, &web],
                 &request,
                 now,
             ),
@@ -97,6 +103,7 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
         storage,
         network,
         elevation,
+        web,
         request,
         computer,
     }
@@ -104,7 +111,7 @@ async fn set_up<'a>(server: &'a Server, staff: &Admin<'_>, name: &str) -> Client
 
 fn activity(
     name: &str,
-    [fence, storage, network, elevation]: [&str; 4],
+    [fence, storage, network, elevation, web]: [&str; 5],
     request: &str,
     now: chrono::DateTime<Utc>,
 ) -> CheckinRequest {
@@ -167,6 +174,26 @@ fn activity(
             reason: String::new(),
             at: now,
         }],
+        browsed: vec![WebEvent {
+            rule_id: web.into(),
+            outcome: Outcome::WouldBlock,
+            host: format!("{}.example.com", name.to_lowercase()),
+            category: None,
+            program: format!("{name}.exe"),
+            person: name.into(),
+            sid: "S-1-5-21-1".into(),
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+        }],
+        visited: vec![SiteVisits {
+            site: format!("{}.com", name.to_lowercase()),
+            internal: false,
+            count: 1,
+            first_seen: now,
+            last_seen: now,
+        }],
+        sites: vec![format!("{}.com", name.to_lowercase())],
         requests: vec![AccessRequest {
             id: request.into(),
             file: file(name),
@@ -221,6 +248,7 @@ async fn no_route_reaches_another_client() {
         "storage" => json!({ "rule": storage }),
         "network" => json!({"rule": {"name": "x", "direction": "in"}}),
         "elevation" => json!({"rule": {"name": "x", "program": {"sha256": "f".repeat(64)}}}),
+        "web" => json!({"rule": {"name": "x", "action": "deny", "sites": ["x.com"]}}),
         "mode" => json!({"mode": "audit"}),
         "protect" => json!({"protect": false}),
         "rollback" => json!({"version": 1}),
@@ -245,6 +273,7 @@ async fn no_route_reaches_another_client() {
             "storage" => &whose.storage,
             "network" => &whose.network,
             "elevation" => &whose.elevation,
+            "web" => &whose.web,
             "devices" => &whose.computer.id,
             "people" => "ann",
             _ => "",
@@ -259,7 +288,7 @@ async fn no_route_reaches_another_client() {
     let before = staff.get(&format!("audit?client={}", north.id)).await;
     for (method, route) in routes() {
         // These are about whoever asks, or the same for everyone.
-        if ["login", "logout", "me", "rules/windows"].contains(&route.as_str()) {
+        if ["login", "logout", "me", "rules/windows", "web/categories"].contains(&route.as_str()) {
             continue;
         }
         let path = named(&route, &north);
@@ -286,7 +315,7 @@ async fn no_route_reaches_another_client() {
                 let (_, answer) = sue.try_get(&format!("{path}{query}")).await;
                 let text = answer.to_string();
                 assert!(
-                    !text.contains("North") && !text.contains(&north.id),
+                    !text.to_lowercase().contains("north") && !text.contains(&north.id),
                     "{path}: {text}"
                 );
             }
@@ -302,6 +331,8 @@ async fn no_route_reaches_another_client() {
         "storage",
         "network",
         "elevation",
+        "web",
+        "sites",
         "versions",
         "unapproved",
     ] {
@@ -313,6 +344,7 @@ async fn no_route_reaches_another_client() {
         format!("storage/{}/events", south.storage),
         format!("network/{}/events", south.network),
         format!("elevation/{}/events", south.elevation),
+        format!("web/{}/events", south.web),
         "devices".into(),
         "requests".into(),
         "groups".into(),
@@ -356,6 +388,7 @@ async fn a_computer_cannot_mislead_another_client() {
             &north.storage,
             &north.network,
             &north.elevation,
+            &north.web,
         ],
         "request-2",
         Utc::now(),
@@ -367,6 +400,7 @@ async fn a_computer_cannot_mislead_another_client() {
         format!("storage/{}/events", north.storage),
         format!("network/{}/events", north.network),
         format!("elevation/{}/events", north.elevation),
+        format!("web/{}/events", north.web),
     ] {
         let events = staff.get(&path).await;
         assert_eq!(events.as_array().unwrap().len(), 1);
