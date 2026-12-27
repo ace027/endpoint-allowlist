@@ -23,7 +23,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::pipe;
+use super::{macros, pipe};
 use crate::{
     os::{enable_privilege, wide},
     sync::{Enrollment, enroll},
@@ -165,6 +165,7 @@ fn remove_everything(manager: &Manager) -> Result<()> {
         service.stop()?;
         service.delete()?;
     }
+    macros::turn(false).context("give macros in Office back")?;
     if let Some(service) = manager.find(DRIVER)? {
         if service.state()? != SERVICE_STOPPED {
             unload_driver()?;
@@ -236,7 +237,7 @@ fn set_text(key: &str, name: &str, text: &str) -> Result<()> {
     set_value(key, name, REG_SZ, &data)
 }
 
-fn set_number(key: &str, name: &str, number: u32) -> Result<()> {
+pub fn set_number(key: &str, name: &str, number: u32) -> Result<()> {
     set_value(key, name, REG_DWORD, &number.to_le_bytes())
 }
 

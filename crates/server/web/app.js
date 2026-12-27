@@ -274,7 +274,7 @@ async function groupPage(group) {
     : [`Anything signed by ${rule.signer.publisher}`, rule.note && el("span", { className: "sub" }, rule.note), el("span", { className: "sub" }, `Issuer ${rule.signer.issuer_tbs}`)];
   return [
     button("All groups", () => go("groups"), "quiet"),
-    el("div", { className: "bar" }, el("h1", {}, group.name), modeTag(group.mode), group.lab && tag("Lab"), group.protect && tag("Tamper protection", "good"), `Policy version ${group.current_version}`),
+    el("div", { className: "bar" }, el("h1", {}, group.name), modeTag(group.mode), group.lab && tag("Lab"), group.protect && tag("Tamper protection", "good"), group.macros_off && tag("Office macros off", "good"), `Policy version ${group.current_version}`),
     can("admin") && el("div", { className: "bar" },
       group.mode !== "learning" && button("Switch to learning", setMode("learning", "Computers record new programs and block nothing.")),
       group.mode !== "audit" && button("Switch to audit", setMode("audit", "Computers record what would have been blocked and block nothing.")),
@@ -283,6 +283,11 @@ async function groupPage(group) {
         const text = group.protect ? "Administrators of these computers will be able to stop or remove the agent again."
           : "Administrators of these computers will need an unlock code to stop, change or remove the agent.";
         if (await ask(group.protect ? "Turn off tamper protection?" : "Turn on tamper protection?", text, [], group.protect ? "Turn off" : "Turn on")) act(() => api(`${base}/protect`, { protect: !group.protect }), "Tamper protection changed.");
+      }),
+      group.lab && button(group.macros_off ? "Leave Office macros alone" : "Turn off Office macros", async () => {
+        const text = group.macros_off ? "Office on these computers goes back to its settings from before."
+          : "Word, Excel and the other Office programs will run no macros at all, not even signed ones. It counts when a program starts, so open ones have to be closed. Access and add-ins with macros may stop working.";
+        if (await ask(group.macros_off ? "Leave Office macros alone?" : "Turn off Office macros?", text, [], group.macros_off ? "Leave alone" : "Turn off")) act(() => api(`${base}/macros`, { off: !group.macros_off }), "Office macros changed.");
       }),
       button("New enrollment token", async () => {
         const answer = await ask("New enrollment token", "Computers use it once each to join this group.",
