@@ -255,7 +255,9 @@ async fn an_ordinary_user_starts_one_program_as_an_administrator() {
     // From a folder that the user can change, a copy runs somewhere else.
     let ran = read(&report("one"), "program");
     assert!(ran.contains("EndpointAllowlist Elevated"), "{ran}");
-    assert!(read(&report("one"), "temp").contains(r"\run_"));
+    // Windows gives the short form of the folder's name, RUN_20~1.
+    let temp = read(&report("one"), "temp").to_lowercase();
+    assert!(temp.contains(r"\run_"), "{temp}");
     // Nor did anything else start it on the program's behalf.
     tokio::time::sleep(Duration::from_secs(5)).await;
     let running = elevated();
