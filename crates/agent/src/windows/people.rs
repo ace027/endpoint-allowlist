@@ -145,8 +145,10 @@ fn token_of(process: u64, access: TOKEN_ACCESS_MASK) -> Option<OwnedHandle> {
 
 /// Does something with the rights of the user that a process runs as, or not at all.
 ///
-/// Only for opening files. Windows would take certificates and settings from that user
-/// as well, so nothing can be judged this way.
+/// Only for opening files, and only by the kernel's own names. Names that start with
+/// `\\?\` or a drive letter can mean something else for that user, who may have made it
+/// so. Windows would also take certificates and settings from that user, so nothing can
+/// be judged this way.
 pub fn acting_as<T>(process: u64, action: impl FnOnce() -> T) -> Option<T> {
     /// Gives the thread its own rights back, also after a panic.
     struct Back;
