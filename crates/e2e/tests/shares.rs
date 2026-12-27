@@ -79,9 +79,17 @@ def lead_astray(name, target):
         folder += "\\" + part
         make(ntdll.NtCreateDirectoryObject, folder)
     make(ntdll.NtCreateSymbolicLinkObject, folder + "\\" + last, ctypes.byref(text(target)))
-    RAW = 1
-    if not kernel32.DefineDosDeviceW(RAW, "GLOBALROOT", r"\??\decoy"):
+    # Windows keeps a person's own names in a folder for this sign-in. DefineDosDevice
+    # refuses this one, but nothing stops the person from putting it there directly.
+    token, numbers, length = wintypes.HANDLE(), (wintypes.DWORD * 14)(), wintypes.DWORD()
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    QUERY, STATISTICS = 8, 10
+    if not (advapi32.OpenProcessToken(wintypes.HANDLE(kernel32.GetCurrentProcess()), QUERY, ctypes.byref(token))
+            and advapi32.GetTokenInformation(token, STATISTICS, numbers, ctypes.sizeof(numbers), ctypes.byref(length))):
         raise ctypes.WinError(ctypes.get_last_error())
+    own = rf"\Sessions\0\DosDevices\{numbers[3]:08x}-{numbers[2]:08x}"
+    make(ntdll.NtCreateSymbolicLinkObject, own + r"\GLOBALROOT", ctypes.byref(text(r"\??\decoy")))
     with open("\\\\?\\GLOBALROOT" + name) as file:
         assert "good" in file.read(), "the name still means the same"
     print("the name leads somewhere else now")
