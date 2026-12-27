@@ -1,7 +1,7 @@
 name: Driver
-on:
-  push:
-    paths-ignore: ["**.md"]
+# Windows machines cost money, so this runs only when somebody starts it. The README
+# tells when that is needed.
+on: workflow_dispatch
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
