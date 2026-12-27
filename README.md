@@ -188,7 +188,8 @@ macros, whatever the rules say.
 - A program that has loaded the library already keeps it until it is closed.
 - Other programs with Visual Basic macros, such as some for drawing and design, use the
   same library and lose their macros too.
-- The agent's log says when the library was refused. The admin screen does not.
+- The group's page tells how often the library was refused and on how many computers, but
+  not for which document.
 
 [office-policies]: https://learn.microsoft.com/microsoft-365-apps/security/internet-macros-blocked
 
@@ -381,9 +382,8 @@ The program must still be allowed to run. The computer reports who asks, so a co
 that somebody has taken over could name the wrong person. The rights then still count
 on that computer only.
 
-**Before this leaves lab groups:** each yes takes one of the group's 200 rules, and
-every computer in the group gets all of them, so each can read who has rights where.
-Rules for one computer should then go to that computer only.
+Each yes makes a rule for that computer, and only that computer gets it. A computer can
+have 200 of these rules, together with the ones for its whole group.
 
 ## Which websites people may visit
 
@@ -679,6 +679,10 @@ same. Tamper protection is off in that test.
 
 The `Windows 11` workflow installs Microsoft's trial copy of Windows 11 in a virtual
 machine, and tests administrator rights at its desktop. It takes about an hour.
+
+The `Runtimes` workflow runs scripts with every version of Python, Node and Java that
+GitHub's machine has, 32-bit and virtual environments included, and through `npm` and the
+Java compiler. Start it after a change to how scripts are checked.
 
 ## If a policy blocks too much
 

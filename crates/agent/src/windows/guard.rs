@@ -19,7 +19,10 @@ use driver_abi::{
     HOST_MANAGEMENT, HOST_NODE, HOST_OTHER_LANGUAGE, HOST_PYTHON, REPORT_CONNECT, REPORT_CONTROL,
     REPORT_RULE, hosts_of,
 };
-use proto::policy::{File, Mode};
+use proto::{
+    policy::{File, Mode},
+    wire::Outcome,
+};
 
 use super::{
     driver::{About, Driver, Question, global, open_for},
@@ -119,6 +122,7 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
             connected: true,
             blocking: wants_blocking(&judge),
             protecting: shared.wants_protection(&judge),
+            version,
         };
         // Signers can decide who a fence is for, and are not known at first.
         let state = Some((version, wanted, shared.known.can_search()));
@@ -480,7 +484,9 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
                 && path.as_deref().is_some_and(engine)
             {
                 driver.answer(question, false, About::default());
-                return log(format!("blocked {shown}, which runs macros"));
+                log(format!("blocked {shown}, which runs macros"));
+                let shown = shown.into_owned();
+                return lock(&shared.events).see(file, shown, Outcome::Blocked);
             }
             // The same goes for these.
             if let Some(scripts) = scripts

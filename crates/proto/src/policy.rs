@@ -231,8 +231,8 @@ impl Bundle {
                 .with_context(|| format!("elevation rule {}", rule.name))?;
         }
         ensure!(
-            bundle.elevation.len() <= elevation::MAX_RULES,
-            "a group can have {} elevation rules",
+            elevation::most_for_one(&bundle.elevation) <= elevation::MAX_RULES,
+            "a computer can have {} elevation rules, together with those of its group",
             elevation::MAX_RULES
         );
         for rule in &bundle.web {
