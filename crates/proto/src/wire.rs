@@ -12,6 +12,7 @@ use crate::{
     policy::{File, Mode},
     sign::Envelope,
     storage::Access,
+    web::Category,
 };
 
 pub const PATH_ENROLL: &str = "/v1/enroll";
@@ -25,6 +26,8 @@ pub const MAX_BODY: usize = 1 << 20;
 pub const MAX_EVENTS: usize = 500;
 pub const MAX_REQUESTS: usize = 20;
 pub const MAX_OPEN_REQUESTS: usize = 100;
+/// How many sites one check-in may ask about.
+pub const MAX_SITES: usize = 500;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnrollRequest {
@@ -130,6 +133,42 @@ pub struct NetworkEvent {
     pub last_seen: DateTime<Utc>,
 }
 
+/// A website that a web rule refused, or would have refused.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebEvent {
+    pub rule_id: String,
+    pub outcome: Outcome,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<Category>,
+    /// The path of the program that asked for it.
+    pub program: String,
+    /// The user's name, or the SID again if there is no name.
+    pub person: String,
+    pub sid: String,
+    pub count: i64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+/// A website that somebody on this computer visited. It does not say who, and
+/// computers without web rules report none.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SiteVisits {
+    /// As `web::site` gives it. Something inside the network has its whole name.
+    pub site: String,
+    pub internal: bool,
+    pub count: i64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SortedSite {
+    pub site: String,
+    pub category: Category,
+}
+
 /// A program that somebody started with administrator rights. Every start is
 /// reported by itself.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -209,6 +248,14 @@ pub struct CheckinRequest {
     #[serde(default)]
     pub elevated: Vec<ElevationEvent>,
     #[serde(default)]
+    pub browsed: Vec<WebEvent>,
+    #[serde(default)]
+    pub visited: Vec<SiteVisits>,
+    /// Sites whose category this computer wants to know. Never anything inside the
+    /// network.
+    #[serde(default)]
+    pub sites: Vec<String>,
+    #[serde(default)]
     pub requests: Vec<AccessRequest>,
     #[serde(default)]
     pub open_requests: Vec<String>,
@@ -228,6 +275,9 @@ pub struct CheckinResponse {
     pub policy: Option<Envelope>,
     #[serde(default)]
     pub requests: Vec<RequestStatus>,
+    /// Those of the sites it asked about that have a category.
+    #[serde(default)]
+    pub sites: Vec<SortedSite>,
     pub poll_seconds: u64,
 }
 

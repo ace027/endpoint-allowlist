@@ -18,8 +18,8 @@ use proto::{
     random_hex,
     storage::Access,
     wire::{
-        ElevationEvent, Event, FenceEvent, MAX_BODY, MAX_EVENTS, NetworkEvent, Outcome,
-        StorageEvent,
+        ElevationEvent, Event, FenceEvent, MAX_BODY, MAX_EVENTS, NetworkEvent, Outcome, SiteVisits,
+        StorageEvent, WebEvent,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -30,8 +30,8 @@ use crate::state::{Agent, read_json, write_json};
 const MAX_PENDING: usize = 20_000;
 const MAX_SPOOL_FILES: usize = 2_000;
 const EVENTS_PER_FILE: usize = 100;
-/// How many events from fences, storage and network rules one computer may save in an
-/// hour. A program can touch any number of new files.
+/// How many events from fences and from storage, network and web rules one computer
+/// may save in an hour. A program can touch any number of new files.
 const LIMITED_PER_HOUR: usize = 5_000;
 
 /// Events with the same file and outcome become one, with a count.
@@ -43,6 +43,8 @@ pub struct Pending {
     connected: HashMap<(String, Direction, Outcome, String, IpAddr, u16), NetworkEvent>,
     /// Every one of these counts by itself.
     elevated: Vec<ElevationEvent>,
+    browsed: HashMap<(String, Outcome, String, String, String), WebEvent>,
+    visited: HashMap<String, SiteVisits>,
     /// The start of the current hour and how many events it has had.
     hour: Option<(Instant, usize)>,
     pub dropped: u64,
@@ -59,6 +61,10 @@ struct Spooled {
     connected: Vec<NetworkEvent>,
     #[serde(default)]
     elevated: Vec<ElevationEvent>,
+    #[serde(default)]
+    browsed: Vec<WebEvent>,
+    #[serde(default)]
+    visited: Vec<SiteVisits>,
 }
 
 impl Pending {
@@ -150,6 +156,40 @@ impl Pending {
         }
     }
 
+    pub fn add_browsed(&mut self, event: WebEvent) {
+        let key = (
+            event.rule_id.clone(),
+            event.outcome,
+            event.host.clone(),
+            event.program.clone(),
+            event.sid.clone(),
+        );
+        match self.browsed.entry(key) {
+            Entry::Occupied(mut known) => {
+                let known = known.get_mut();
+                known.count = (known.count + event.count).min(1_000_000);
+                known.first_seen = known.first_seen.min(event.first_seen);
+                known.last_seen = known.last_seen.max(event.last_seen);
+                known.category = event.category;
+            }
+            Entry::Vacant(slot) => drop(slot.insert(event)),
+        }
+    }
+
+    pub fn add_visited(&mut self, visits: SiteVisits) {
+        match self.visited.entry(visits.site.clone()) {
+            Entry::Occupied(mut known) => {
+                let known = known.get_mut();
+                known.count = (known.count + visits.count).min(1_000_000);
+                known.first_seen = known.first_seen.min(visits.first_seen);
+                known.last_seen = known.last_seen.max(visits.last_seen);
+                // Nothing that ever was inside the network is asked about.
+                known.internal |= visits.internal;
+            }
+            Entry::Vacant(slot) => drop(slot.insert(visits)),
+        }
+    }
+
     #[cfg_attr(not(any(windows, test)), expect(dead_code))]
     pub fn see_elevated(&mut self, event: ElevationEvent) {
         self.elevated.push(event);
@@ -171,7 +211,14 @@ impl Pending {
         self.see_limited(|pending| pending.add_connected(event));
     }
 
-    #[cfg_attr(not(windows), expect(dead_code))]
+    /// A visit to a website, and what a web rule had to say about it.
+    pub fn see_visit(&mut self, visits: SiteVisits, event: Option<WebEvent>) {
+        self.see_limited(|pending| pending.add_visited(visits));
+        if let Some(event) = event {
+            self.see_limited(|pending| pending.add_browsed(event));
+        }
+    }
+
     fn see_limited(&mut self, add: impl FnOnce(&mut Self)) {
         let hour = self.hour.get_or_insert((Instant::now(), 0));
         if hour.0.elapsed() > Duration::from_secs(3600) {
@@ -181,8 +228,13 @@ impl Pending {
             self.dropped += 1;
             return;
         }
-        let count =
-            |pending: &Self| pending.fenced.len() + pending.stored.len() + pending.connected.len();
+        let count = |pending: &Self| {
+            pending.fenced.len()
+                + pending.stored.len()
+                + pending.connected.len()
+                + pending.browsed.len()
+                + pending.visited.len()
+        };
         let before = count(self);
         add(self);
         let new = count(self) - before;
@@ -197,6 +249,8 @@ impl Pending {
             && self.stored.is_empty()
             && self.connected.is_empty()
             && self.elevated.is_empty()
+            && self.browsed.is_empty()
+            && self.visited.is_empty()
     }
 
     fn drain(&mut self) -> Spooled {
@@ -206,6 +260,8 @@ impl Pending {
             stored: self.stored.drain().map(|(_, event)| event).collect(),
             connected: self.connected.drain().map(|(_, event)| event).collect(),
             elevated: std::mem::take(&mut self.elevated),
+            browsed: self.browsed.drain().map(|(_, event)| event).collect(),
+            visited: self.visited.drain().map(|(_, visits)| visits).collect(),
         }
     }
 }
@@ -248,11 +304,27 @@ pub fn spool(dir: &Path, pending: &mut Pending) -> Result<()> {
             elevated: chunk.to_vec(),
             ..Spooled::default()
         });
+    let browsed = drained
+        .browsed
+        .chunks(EVENTS_PER_FILE)
+        .map(|chunk| Spooled {
+            browsed: chunk.to_vec(),
+            ..Spooled::default()
+        });
+    let visited = drained
+        .visited
+        .chunks(EVENTS_PER_FILE)
+        .map(|chunk| Spooled {
+            visited: chunk.to_vec(),
+            ..Spooled::default()
+        });
     for part in events
         .chain(fenced)
         .chain(stored)
         .chain(connected)
         .chain(elevated)
+        .chain(browsed)
+        .chain(visited)
     {
         let name = format!(
             "{:020}-{}.json",
@@ -277,6 +349,10 @@ pub struct Batch {
     pub connected: Vec<NetworkEvent>,
     #[serde(default)]
     pub elevated: Vec<ElevationEvent>,
+    #[serde(default)]
+    pub browsed: Vec<WebEvent>,
+    #[serde(default)]
+    pub visited: Vec<SiteVisits>,
     /// The spool files these events came from.
     sources: Vec<String>,
     /// More events are waiting for the next check-in.
@@ -339,6 +415,8 @@ impl Batch {
                 merged.stored.len(),
                 merged.connected.len(),
                 merged.elevated.len(),
+                merged.browsed.len(),
+                merged.visited.len(),
             ];
             let most = most.into_iter().max().unwrap_or_default();
             if most + EVENTS_PER_FILE > MAX_EVENTS || size > MAX_BODY / 2 {
@@ -361,6 +439,12 @@ impl Batch {
                     .into_iter()
                     .for_each(|event| merged.add_connected(event));
                 merged.elevated.extend(part.elevated);
+                part.browsed
+                    .into_iter()
+                    .for_each(|event| merged.add_browsed(event));
+                part.visited
+                    .into_iter()
+                    .for_each(|visits| merged.add_visited(visits));
             }
             batch.sources.push(name);
         }
@@ -370,6 +454,8 @@ impl Batch {
         batch.stored = drained.stored;
         batch.connected = drained.connected;
         batch.elevated = drained.elevated;
+        batch.browsed = drained.browsed;
+        batch.visited = drained.visited;
         Ok(batch)
     }
 

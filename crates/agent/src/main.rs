@@ -16,15 +16,17 @@ mod state;
 mod sync;
 mod task;
 mod version;
+mod web;
 #[cfg(windows)]
 mod windows;
 
 use std::{
+    net::IpAddr,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 
 use events::{Pending, spool};
@@ -32,6 +34,7 @@ use judge::Judge;
 use state::Agent;
 use sync::{Enrollment, Report, enroll};
 use task::Task;
+use web::{Sites, Visitor};
 
 /// Keeps this computer to its list of approved programs.
 #[derive(Parser)]
@@ -82,6 +85,13 @@ enum Command {
         program: PathBuf,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<String>,
+    },
+    /// Lab only: put a website through the web rules, without going there.
+    Visit {
+        host: String,
+        /// Where the name leads.
+        #[arg(long)]
+        address: Option<IpAddr>,
     },
 }
 
@@ -134,6 +144,7 @@ fn execute(dir: &Path, command: Command) -> Result<ExitCode> {
         Command::Service => windows::service::run()?,
         Command::Task(task) => print!("{}", perform(dir, task.absolute()?)?),
         Command::Exec { program, arguments } => return lab_exec(dir, &program, &arguments),
+        Command::Visit { host, address } => return lab_visit(dir, &host, address),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -176,4 +187,33 @@ fn lab_exec(dir: &Path, program: &Path, arguments: &[String]) -> Result<ExitCode
         .args(arguments)
         .status()?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+/// The same for websites. It knows no users, so a rule for some people counts as if
+/// it could not tell who asks.
+fn lab_visit(dir: &Path, host: &str, address: Option<IpAddr>) -> Result<ExitCode> {
+    ensure!(
+        Agent::load(dir)?.state.lab,
+        "visit only works on lab computers"
+    );
+    let host = proto::web::host(host).context("that is not the name of a website")?;
+    let visitor = Visitor {
+        program: std::env::current_exe()?.to_string_lossy().into_owned(),
+        person: String::new(),
+        sid: String::new(),
+    };
+    let judge = Judge::load(dir)?;
+    let Some(outcome) = judge.visit(&Sites::load(dir)?, &host, address, visitor, |_| None) else {
+        println!("there are no web rules");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let mut pending = Pending::default();
+    pending.see_visit(outcome.visits, outcome.event);
+    spool(dir, &mut pending)?;
+    if !outcome.open {
+        eprintln!("blocked by policy: {host}");
+        return Ok(ExitCode::from(BLOCKED));
+    }
+    println!("open");
+    Ok(ExitCode::SUCCESS)
 }

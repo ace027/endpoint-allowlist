@@ -207,9 +207,47 @@ A rule against everything also stops Windows from setting its clock (port 123) a
 from getting updates. A wrong clock can break secure connections, so leave out
 `*:123`.
 
+## Which websites people may visit
+
+**Nothing on a computer enforces this yet.** The rules, the server and the admin
+screen are there, and the agent can judge a site. The part that catches the visits
+of browsers on Windows is still to be built.
+
+A web rule blocks or allows sites by name, by category, or both:
+
+- The most exact rule decides: `shop.example.com` before `example.com`, any name
+  before a category, and `*` last. Between equals, blocking wins. So an admin's own
+  rule for a site always wins over its category.
+- A site without a category stays open, unless a rule blocks "unsorted sites".
+  Computers and names inside the network never count as unsorted.
+- A new rule only watches. Blocking works only in lab groups, like all blocking.
+
+**Sorting sites into categories** is done by a Claude model, and only if the server
+is started with `--sort-sites-with MODEL` and a key in `ANTHROPIC_API_KEY`. That
+costs money. `--sort-per-day` limits how many sites go out in a day (5,000 unless
+set). It has only been tested with a stand-in, so how good the categories are is not
+known.
+
+- Only the registered name goes out, such as `example.com`: no full address, no page
+  contents, nothing about the person, computer or client. Addresses and names that
+  only work inside a network are never sent.
+- Answers count only if they are on the fixed list in `crates/proto/src/web.rs`.
+- A name alone says little about small sites, and nothing about whether a site is
+  dangerous.
+
+**What is kept:** for a group with a web rule, which sites each computer visited and
+how often, without who did. For what a rule blocked or would have blocked, also the
+person and the program. Both go after 30 days. A group without web rules reports no
+visits.
+
+The sorted list is shared by all clients. Each client waits 15 minutes for the
+category of a site that is new to it, whether the list has it or not. So nobody can
+tell from it what another client visits, unless sorting is off or takes longer than
+that.
+
 ## Try it without a driver
 
-This works on Linux with PostgreSQL installed. `exec` stands in for the driver.
+This works on Linux with PostgreSQL installed. `exec` and `visit` stand in for the driver.
 
 ```sh
 export DATABASE_URL=$(scripts/test-db.sh start)
@@ -226,6 +264,7 @@ group, and create an enrollment token. Then, in another terminal:
 allowlist-agent --dir /tmp/agent enroll --server http://127.0.0.1:8080 --lab --token TOKEN
 allowlist-agent --dir /tmp/agent sync
 allowlist-agent --dir /tmp/agent exec /usr/bin/true
+allowlist-agent --dir /tmp/agent visit example.com   # needs a web rule
 ```
 
 ## Install on a Windows test computer

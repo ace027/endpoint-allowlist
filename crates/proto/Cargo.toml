@@ -12,6 +12,7 @@ chrono.workspace = true
 data-encoding.workspace = true
 hex.workspace = true
 p256.workspace = true
+psl = "2.1.284"
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
