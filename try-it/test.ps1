@@ -1,6 +1,10 @@
 # Goes through the kit the way its instructions do. Only for GitHub's throwaway
-# machines: it makes Windows block programs.
-param([Parameter(Mandatory)][string]$Kit)
+# machines: it makes Windows block programs. With -Stage it does one part, so that the
+# machine can restart in between.
+param(
+    [Parameter(Mandatory)][string]$Kit,
+    [ValidateSet('All', 'Install', 'Try', 'Restarted', 'Remove')][string]$Stage = 'All'
+)
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'only for a throwaway machine' }
 . "$Kit\common.ps1"
 
@@ -17,8 +21,29 @@ function Test-Hello([string]$File) {
 }
 function Get-Driver { (Read-Server 'devices').driver }
 
-& "$Kit\Setup.cmd" -Yes
-if ($LASTEXITCODE) { throw 'setup failed' }
+if ($Stage -in 'All', 'Install') {
+    # A new Windows 11 can lack this store.
+    $store = 'HKLM:\SOFTWARE\Microsoft\SystemCertificates\TrustedPublisher'
+    if (Test-Path $store) { Remove-Item $store -Recurse }
+    & "$Kit\Setup.cmd" -Yes
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    if ($Stage -eq 'Install') { exit 0 }
+}
+
+if ($Stage -eq 'Restarted') {
+    Write-Host 'Everything comes back by itself'
+    $token = Get-Content "$private\sign-in-token.txt"
+    Wait-For 'the server' 180 { try { Connect-Server $token; $true } catch { $false } }
+    $mode = (Read-Server 'groups').mode
+    $wanted = if ($mode -eq 'enforce') { 'blocking' } else { 'watching' }
+    Wait-For "the driver to be $wanted" 120 { (Get-Driver) -eq $wanted }
+    Start-Sleep 10
+    Assert (Test-Hello 'hello.exe') 'the program runs'
+    Assert ((Test-Hello 'hello.cmd') -eq ($mode -ne 'enforce')) "the script is judged by the mode, $mode"
+    exit 0
+}
+
+if ($Stage -ne 'Remove') {
 Connect-Server (Get-Content "$private\sign-in-token.txt")
 $group = (Read-Server 'groups').id
 
@@ -42,7 +67,9 @@ for ($at = 0; $at -lt $rules.Count; $at += 500) {
 
 Write-Host 'A start of the computer where the database is slow'
 Stop-ScheduledTask $task
-Stop-Process -Name allowlist-server -ErrorAction SilentlyContinue
+# Not Stop-Process: it fails when the server ends by itself just then.
+cmd.exe /c 'taskkill.exe /f /im allowlist-server.exe > nul 2>&1'
+Wait-For 'the server to stop' 30 { -not (Get-Process allowlist-server -ErrorAction SilentlyContinue) }
 Stop-Service $database -Force
 Start-ScheduledTask $task
 Start-Sleep 30
@@ -68,6 +95,9 @@ Invoke-Program sc.exe stop allowlist-agent | Out-Null
 Wait-For 'blocking to end' 30 { Test-Hello 'hello.cmd' }
 Invoke-Program sc.exe start allowlist-agent | Out-Null
 Wait-For 'blocking to return' 60 { -not (Test-Hello 'hello.cmd') }
+
+}
+if ($Stage -eq 'Try') { exit 0 }
 
 Write-Host 'Removing it while it blocks'
 & "$home_\Remove.cmd" -Yes

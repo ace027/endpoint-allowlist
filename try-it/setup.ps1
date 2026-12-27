@@ -61,8 +61,14 @@ Invoke-Program icacls.exe $private /q /inheritance:r /grant '*S-1-5-18:(OI)(CI)F
 Invoke-Program icacls.exe "$home_\db" /q /grant '*S-1-5-20:(OI)(CI)F' | Out-Null
 Copy-Item "$PSScriptRoot\*" $home_ -Recurse
 Get-ChildItem $home_ -Recurse -File | Unblock-File
+$certificate = New-Object Security.Cryptography.X509Certificates.X509Certificate2 "$home_\test.cer"
 foreach ($name in 'Root', 'TrustedPublisher') {
-    Import-Certificate "$home_\test.cer" -CertStoreLocation "Cert:\LocalMachine\$name" | Out-Null
+    # Not Import-Certificate: a new Windows can lack the second store, and it says
+    # "Access is denied" then. This makes the store.
+    $store = New-Object Security.Cryptography.X509Certificates.X509Store $name, 'LocalMachine'
+    $store.Open('ReadWrite')
+    $store.Add($certificate)
+    $store.Close()
 }
 
 Write-Host '2/6 Starting the database'

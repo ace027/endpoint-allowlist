@@ -3,13 +3,17 @@
 # Usage: autopsy.sh FOLDER
 set -euo pipefail
 cd "$1"
-echo quit | nc -U -q 1 monitor > /dev/null || true
+echo quit | timeout 20 nc -U -q 1 monitor > /dev/null || true
 sleep 2
 disk=$(sudo losetup --find --show --partscan --read-only windows.img)
 sudo udevadm settle
-sudo mount -t ntfs-3g -o ro,force "${disk}p1" /mnt/windows
+# Windows is on the largest partition.
+windows=$(lsblk --bytes --noheadings --raw --output SIZE,PATH "${disk}"p* | sort -n | tail -1 | cut -d' ' -f2)
+sudo mkdir -p /mnt/windows
+sudo mount -t ntfs-3g -o ro,force "$windows" /mnt/windows
 echo "The agent's log:"
 sudo tail -n 150 "/mnt/windows/Program Files/EndpointAllowlist/data/agent.log" || true
+sudo tail -n 40 /mnt/windows/lab/setup.log || true
 echo "Crash dumps:"
 sudo ls -l /mnt/windows/Windows/Minidump /mnt/windows/Windows/MEMORY.DMP || true
 echo "Windows' own log:"
