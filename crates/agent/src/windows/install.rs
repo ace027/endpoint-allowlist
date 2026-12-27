@@ -165,7 +165,9 @@ fn remove_everything(manager: &Manager) -> Result<()> {
         service.stop()?;
         service.delete()?;
     }
-    macros::turn(false).context("give macros in Office back")?;
+    // The driver has to go even if this fails.
+    let macros = macros::turn(false)
+        .context("everything else is removed, but not the setting that turns macros off in Office");
     if let Some(service) = manager.find(DRIVER)? {
         if service.state()? != SERVICE_STOPPED {
             unload_driver()?;
@@ -178,7 +180,8 @@ fn remove_everything(manager: &Manager) -> Result<()> {
     let folder = folder();
     let own = std::env::current_exe()?;
     if !own.starts_with(&folder) {
-        return remove(&folder, |path| fs::remove_dir_all(path));
+        remove(&folder, |path| fs::remove_dir_all(path))?;
+        return macros;
     }
     // A running program cannot delete itself, so Windows does it at the next
     // start. Everything else goes now.
@@ -190,7 +193,7 @@ fn remove_everything(manager: &Manager) -> Result<()> {
         ensure!(queued != 0, io::Error::last_os_error());
     }
     println!("the last file goes when the computer restarts");
-    Ok(())
+    macros
 }
 
 fn remove(path: &Path, delete: impl Fn(&Path) -> io::Result<()>) -> Result<()> {

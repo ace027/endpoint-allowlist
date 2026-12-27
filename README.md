@@ -53,6 +53,7 @@ when one of these opens it:
 | PowerShell 5 and 7, and its editor | `.ps1` `.psm1` `.psd1` `.ps1xml` `.cdxml` `.pssc` `.psrc` |
 | Windows Script Host | `.vbs` `.vbe` `.js` `.jse` `.wsf` `.wsh` `.wsc` `.sct` |
 | HTML applications (`mshta`) | the same, and `.hta` `.htm` `.html` |
+| Python | `.py` `.pyw` `.pyc` `.pth` `._pth`, archives (`.pyz` `.pyzw` `.zip` `.egg` `.whl`), and programs with an archive at their end |
 
 Copying or renaming one of these programs does not help, because the agent goes
 by the name inside the program.
@@ -68,9 +69,27 @@ by the name inside the program.
 - These programs also cannot copy or show an unapproved script. Others can.
 - Command lines are sent to the server. They can hold passwords.
 
-**Not covered:** other languages (Python, Node, Java and so on), Office macros,
-and approved programs that can run other code. The rules for Windows below refuse
-the best known of those. An approved script can also fetch and run other code.
+**Python** loads many small files, its own library included, and each needs
+approval. Record them in learning first. Besides that:
+
+- `-c`, `-i` and an open prompt need approval like PowerShell without a script.
+- `-m NAME` needs approval once for each module, whatever comes after the name.
+- `python FOLDER`, and files with other endings, are refused.
+- The compiled copies in `__pycache__` differ on every computer, so they are not
+  used while programs are blocked. Python then reads the original, which is
+  checked. It starts more slowly that way.
+- Python runs archives with any name, so the agent looks into every file that
+  Python reads. One with an archive in it that holds Python files needs approval,
+  also when Python only wants to read it. The rest, documents included, does not.
+- Files called `.zip`, `.egg` or `.whl` always need approval.
+- A start is refused when `PYTHONINSPECT` is set.
+- A program that carries its own Python inside counts as a program, and scripts
+  that it loads are not checked.
+
+**Not covered:** other languages (Node, Java and so on), macros in Office one by
+one (a group can turn them all off, see below), and approved programs that can
+run other code. The rules for Windows below refuse the best known of those. An
+approved script can also fetch and run other code.
 
 ## Macros in Office
 
@@ -83,6 +102,13 @@ VBA for Office applications" (`VBAOff`) for Office 2013 and later, sets it again
 within seconds if somebody changes it, and puts the old setting back when the group
 turns this off or the agent is removed. Office reads the policy when a program
 starts, so a program that is open keeps its macros until it is closed.
+
+**Microsoft 365 Apps for business can ignore this.** Microsoft supports [policies
+only in Microsoft 365 Apps for enterprise][office-policies]. On other computers
+macros may still run although the group shows "Office macros off", and the agent
+does not tell which Office is there.
+
+[office-policies]: https://learn.microsoft.com/microsoft-365-apps/security/internet-macros-blocked
 
 The tests check the setting, not Office itself, which is not on the test machines.
 The older Excel 4.0 macros have a setting of their own in Office, which this leaves

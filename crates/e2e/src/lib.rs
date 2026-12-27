@@ -26,6 +26,9 @@ use server::{App, store::Store};
 use sqlx::PgPool;
 use tempfile::TempDir;
 
+#[cfg(windows)]
+pub mod shell;
+
 pub struct Server {
     pub url: String,
     pub db: PgPool,

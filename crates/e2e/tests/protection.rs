@@ -252,6 +252,25 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     assert!(!agent(&arguments).status.success());
     assert!(!folder.exists() && !driver.exists());
 
+    let office =
+        |version: &str| format!(r"HKLM\SOFTWARE\Policies\Microsoft\Office\{version}\Common");
+    let value = |version: &str| {
+        let shown = run(&format!("reg.exe query {} /v VBAOff", office(version)));
+        let shown = text(&shown);
+        shown
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("0x")?.parse::<u32>().ok())
+    };
+    // Not a number, so nothing that this agent could have set.
+    let odd = || {
+        works(&format!(
+            "reg.exe add {} /v VBAOff /t REG_SZ /d odd /f",
+            office("16.0")
+        ))
+    };
+    let problem = async || admin.get("devices").await[0]["last_error"].to_string();
+    odd();
+
     println!("Install");
     arguments[8] = &token;
     println!("  {}", agent_works(&arguments).trim());
@@ -278,16 +297,10 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     fs::remove_file(&control).unwrap();
 
     println!("Macros in Office");
+    let shown = problem().await;
+    assert!(!shown.contains("macros"), "not asked to: {shown}");
+    works(&format!("reg.exe delete {} /v VBAOff /f", office("16.0")));
     // One version is set already, by somebody else, and to the opposite.
-    let office =
-        |version: &str| format!(r"HKLM\SOFTWARE\Policies\Microsoft\Office\{version}\Common");
-    let value = |version: &str| {
-        let shown = run(&format!("reg.exe query {} /v VBAOff", office(version)));
-        let shown = text(&shown);
-        shown
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix("0x")?.parse::<u32>().ok())
-    };
     works(&format!(
         "reg.exe add {} /v VBAOff /t REG_DWORD /d 0",
         office("15.0")
@@ -333,6 +346,16 @@ async fn an_administrator_cannot_switch_it_off_without_a_code() {
     let signed = agent_works(&["check", r"C:\Windows\System32\notepad.exe"]);
     assert!(signed.contains("signed by: "), "{signed}");
 
+    println!("Macros that cannot be turned off are reported");
+    odd();
+    until("the problem is reported", PATIENCE, async || {
+        problem()
+            .await
+            .contains("macros in Office were not changed")
+    })
+    .await;
+
+    // The odd value stays, and does not stop the removal.
     println!("Uninstall");
     let (_, shown) = challenge();
     let code = admin.code(&computer, "unlock", &shown).await;

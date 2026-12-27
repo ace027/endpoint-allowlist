@@ -3,11 +3,12 @@
 //! PowerShell, the command prompt and the others are approved programs, and to
 //! Windows a script is just a file they read. So the driver keeps track of which
 //! processes are script hosts, and has a file checked when a host opens one with
-//! a name that it would run.
+//! a name that it would run. Python runs archives with any name, so everything it
+//! reads gets looked at.
 
 use core::sync::atomic::Ordering::SeqCst;
 
-use driver_abi::{FLAG_LINK, MODE_ENFORCE, MODE_OFF, hosts_of};
+use driver_abi::{FLAG_LINK, HOST_PYTHON, MODE_ENFORCE, MODE_OFF, hosts_of};
 
 use crate::{
     MODE,
@@ -18,17 +19,21 @@ use crate::{
     protect::units,
 };
 
-/// Whether this process would run a file with this name.
-fn runs(name: &[u16]) -> bool {
+/// How this process would run a file with this name, if it would.
+fn runs(name: &[u16]) -> Option<Use> {
     let hosts = hosts_of(name);
-    if hosts == 0 {
-        return false;
-    }
+    let about = processes::current();
     // Without an answer it counts as a host, so that the file gets checked.
-    processes::current().is_none_or(|about| hosts & about.host != 0)
+    if hosts != 0 && about.is_none_or(|about| hosts & about.host != 0) {
+        return Some(Use::Script);
+    }
+    // Python also runs archives, and those can have any name.
+    about
+        .is_some_and(|about| about.host & HOST_PYTHON != 0)
+        .then_some(Use::AnyName)
 }
 
-/// Whether the file has to be checked once it is open.
+/// Whether the file has to be checked once it is open, and for what.
 ///
 /// The name is the one the host used, not the file's full name. A file called
 /// `a.batch` also has a short name that ends in `.BAT`, and the host goes by
@@ -36,11 +41,14 @@ fn runs(name: &[u16]) -> bool {
 ///
 /// # Safety
 /// `data` and `objects` must belong to a create operation before it runs.
-pub unsafe fn may_be_script(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS) -> bool {
+pub unsafe fn may_be_script(
+    data: PFLT_CALLBACK_DATA,
+    objects: &FLT_RELATED_OBJECTS,
+) -> Option<Use> {
     const READS: u32 = 0x0001 | 0x0200_0000 | 0x9000_0000;
     const WRITES: u32 = 0x0002 | 0x0004 | 0x4000_0000;
     if MODE.load(SeqCst) == MODE_OFF {
-        return false;
+        return None;
     }
     // SAFETY: the caller vouches for the operation, and the security context is
     // always present.
@@ -49,10 +57,11 @@ pub unsafe fn may_be_script(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJE
         let access = (*create.SecurityContext).DesiredAccess;
         // Hosts open the scripts they run for reading only. A host that also
         // wants to write is saving a file.
-        (*data).RequestorMode != 0
-            && access & READS != 0
-            && access & WRITES == 0
-            && runs(units(&(*objects.FileObject).FileName))
+        let only_reads = access & READS != 0 && access & WRITES == 0;
+        if (*data).RequestorMode == 0 || !only_reads {
+            return None;
+        }
+        runs(units(&(*objects.FileObject).FileName))
     }
 }
 
@@ -60,16 +69,20 @@ pub unsafe fn may_be_script(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJE
 ///
 /// # Safety
 /// `data` and `objects` must belong to a create operation that has finished.
-pub unsafe fn is_refused(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS) -> bool {
+pub unsafe fn is_refused(
+    data: PFLT_CALLBACK_DATA,
+    objects: &FLT_RELATED_OBJECTS,
+    using: Use,
+) -> bool {
     const FILE_OPENED: u64 = 1;
     // SAFETY: the caller vouches for the operation.
     let answer = unsafe {
         let status = (*data).IoStatus.__bindgen_anon_1.Status;
         if status == STATUS_REPARSE {
             let link = (*data).TagData;
-            if link.is_null() || (*link).UnparsedNameLength != 0 {
-                // A folder on the way was a link. The next attempt has the same
-                // file name and comes here again.
+            if link.is_null() || (*link).UnparsedNameLength != 0 || matches!(using, Use::AnyName) {
+                // A folder on the way was a link, and the next attempt has the same
+                // file name. Or the name did not matter. It comes here again.
                 return false;
             }
             // The next attempt will have the name of the file behind the link,
@@ -85,7 +98,7 @@ pub unsafe fn is_refused(data: PFLT_CALLBACK_DATA, objects: &FLT_RELATED_OBJECTS
             {
                 return false;
             }
-            crate::decide(data, objects, Use::Script)
+            crate::decide(data, objects, using)
         }
     };
     answer == Answer::Deny && MODE.load(SeqCst) == MODE_ENFORCE
