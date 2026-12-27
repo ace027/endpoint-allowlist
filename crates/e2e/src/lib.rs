@@ -12,6 +12,7 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+use chrono::Utc;
 use proto::{
     random_hex,
     sign::PrivateKey,
@@ -21,6 +22,7 @@ use proto::{
     },
 };
 use reqwest::StatusCode;
+use serde::Serialize;
 use serde_json::{Value, json};
 use server::{App, store::Store};
 use sqlx::PgPool;
@@ -61,6 +63,7 @@ impl Server {
             poll_seconds: 1,
             secure_cookies: true,
             sites_per_client: 1000,
+            relays: vec!["localhost:1".into()],
         });
 
         let folder = tempfile::tempdir().unwrap();
@@ -385,8 +388,17 @@ impl Lab<'_> {
         }
     }
 
-    /// Approves everything seen so far, by publisher where there is one.
+    /// Approves everything seen so far, by publisher where there is one. The server shows
+    /// only so many at a time.
     pub async fn approve_all(&self) {
+        const SHOWN: usize = 1000;
+        while self.unapproved().await.len() >= SHOWN {
+            self.approve_shown().await;
+        }
+        self.approve_shown().await;
+    }
+
+    async fn approve_shown(&self) {
         let mut rules: Vec<Value> = vec![];
         for file in self.unapproved().await {
             if file["denied"] == true {
@@ -497,13 +509,38 @@ impl RawComputer<'_> {
         self.send(sequence, &body, &body).await
     }
 
+    /// Asks for something where the time takes the place of the counter.
+    pub async fn call(&self, path: &str, request: &impl Serialize) -> (StatusCode, Value) {
+        self.call_at(path, request, Utc::now().timestamp()).await
+    }
+
+    pub async fn call_at(
+        &self,
+        path: &str,
+        request: &impl Serialize,
+        time: i64,
+    ) -> (StatusCode, Value) {
+        let body = serde_json::to_vec(request).unwrap();
+        self.send_to(path, time, &body, &body).await
+    }
+
     /// Signs one body and sends another.
     pub async fn send(&self, sequence: i64, signed: &[u8], sent: &[u8]) -> (StatusCode, Value) {
-        let message = signing_input("POST", PATH_CHECKIN, &self.id, sequence, signed);
+        self.send_to(PATH_CHECKIN, sequence, signed, sent).await
+    }
+
+    async fn send_to(
+        &self,
+        path: &str,
+        sequence: i64,
+        signed: &[u8],
+        sent: &[u8],
+    ) -> (StatusCode, Value) {
+        let message = signing_input("POST", path, &self.id, sequence, signed);
         let answer = self
             .server
             .client
-            .post(format!("{}{PATH_CHECKIN}", self.server.url))
+            .post(format!("{}{path}", self.server.url))
             .header(HEADER_DEVICE, &self.id)
             .header(HEADER_SEQUENCE, sequence)
             .header(

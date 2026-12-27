@@ -79,7 +79,22 @@ enum Command {
         /// dangerous. All servers on one database need the same ones.
         #[arg(long, value_parser = list_address)]
         dangerous_sites: Vec<String>,
+        /// Host and port of a relay for access without a VPN. May be given more than
+        /// once. Without any, nobody can connect that way.
+        #[arg(long, value_parser = relay_address)]
+        relay: Vec<String>,
     },
+}
+
+fn relay_address(text: &str) -> Result<String, String> {
+    let (host, port) = text.rsplit_once(':').unwrap_or((text, ""));
+    if proto::web::host(host).as_deref() == Some(host)
+        && port.parse().is_ok_and(|port: u16| port > 0)
+    {
+        Ok(text.into())
+    } else {
+        Err("write it like relay.example.com:443".into())
+    }
 }
 
 fn list_address(text: &str) -> Result<String, String> {
@@ -154,6 +169,7 @@ async fn main() -> Result<()> {
             sort_per_day,
             sort_per_client,
             dangerous_sites,
+            relay,
         } => {
             let tls = tls_cert.zip(tls_key);
             if tls.is_none() && !listen.ip().is_loopback() {
@@ -166,6 +182,7 @@ async fn main() -> Result<()> {
                 poll_seconds: poll,
                 secure_cookies: tls.is_some(),
                 sites_per_client: sort_per_client,
+                relays: relay,
             });
             let cleaner = app.clone();
             tokio::spawn(async move {
