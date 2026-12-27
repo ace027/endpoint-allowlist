@@ -48,8 +48,8 @@ sudo qemu-system-x86_64 -daemonize -pidfile qemu.pid -display none -vga std \
     -monitor unix:monitor,server,nowait
 sudo chmod 666 monitor
 # The CD wants a key pressed at its first start. Nobody presses one later, so Windows
-# then starts from the disk.
-for _ in $(seq 20); do
-    echo 'sendkey ret' | nc -U -q 1 monitor > /dev/null || true
+# then starts from the disk. Not Enter, which would press Setup's Cancel button.
+for _ in $(seq 15); do
+    echo 'sendkey x' | nc -U -q 1 monitor > /dev/null || true
     sleep 1
 done

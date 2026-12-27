@@ -30,7 +30,7 @@ restart() {
     wait_for 'Windows is back' 900 'exit 0'
 }
 
-wait_for 'Windows 11 is installed' 2400 'if not exist C:\Users\Administrator\Desktop exit 1'
+wait_for 'Windows 11 is installed' 2100 'if not exist C:\Users\Administrator\Desktop exit 1'
 windows 'ver & type C:\lab\setup.log & reg.exe query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" /v DisplayVersion & reg.exe query HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy /v VerifiedAndReputablePolicyState & manage-bde.exe -status C: & bcdedit.exe'
 timeout 600 scp -P 2222 "${options[@]}" -r "$kit" Administrator@127.0.0.1:C:/lab/kit
 timeout 60 scp -P 2222 "${options[@]}" "$(dirname "$0")/test.ps1" Administrator@127.0.0.1:C:/lab/
