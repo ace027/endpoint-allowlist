@@ -629,15 +629,13 @@ pub fn visit(
     port: u16,
     sent: &[u16],
     length: usize,
-    last: bool,
+    flags: u32,
 ) -> Option<Message> {
     let mut message = Message::new(ASK_VISIT, process, sent)?;
     let request = message.request();
     add_address(address, port, request);
     request.other = length as u64;
-    if last {
-        request.flags |= FLAG_LAST;
-    }
+    request.flags |= flags;
     Some(message)
 }
 

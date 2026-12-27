@@ -104,9 +104,11 @@ const fn sublayer_name(number: u8) -> GUID {
 pub struct Place {
     pub layer: GUID,
     pub check: Check,
-    /// For a place that is only about connections which `FwpsFlowAssociateContext0`
-    /// was called for. Runs when such a connection is over.
+    /// For a place that is about connections which `FwpsFlowAssociateContext0` was
+    /// called for. Runs when such a connection is over.
     pub ended: FWPS_CALLOUT_FLOW_DELETE_NOTIFY_FN0,
+    /// Whether to call it for all other connections as well.
+    pub for_all: bool,
     pub action: u32,
     /// Leaves out everything without this value.
     pub only: Option<Only>,
@@ -134,6 +136,8 @@ pub struct Hook<const N: usize> {
     /// Keeps the names of several hooks apart.
     first_name: u8,
     places: [Place; N],
+    /// Ends what still keeps a callout in use.
+    let_go: fn(),
     callouts: [AtomicU32; N],
     engine: AtomicPtr<c_void>,
     /// Set while a command changes the connection.
@@ -145,6 +149,7 @@ const fn authorized(layer: GUID) -> Place {
         layer,
         check,
         ended: None,
+        for_all: true,
         // It may allow, block, or leave the decision to others.
         action: FWP_ACTION_CALLOUT_UNKNOWN,
         only: None,
@@ -181,6 +186,7 @@ static HOOK: Hook<4> = Hook::new(
             [0xb8, 0x7e, 0xce, 0xe9, 0xc4, 0x83, 0x25, 0x7f],
         )),
     ],
+    || {},
 );
 
 /// # Safety
@@ -212,7 +218,7 @@ pub unsafe fn start(driver: PDRIVER_OBJECT) -> NTSTATUS {
 /// # Safety
 /// Call only while loading fails or while unloading.
 pub unsafe fn stop() {
-    HOOK.disconnect(|| {});
+    HOOK.disconnect();
     let device = DEVICE.swap(null_mut(), SeqCst);
     if !device.is_null() {
         // SAFETY: created in `start`, and no callout uses it any more.
@@ -253,10 +259,11 @@ pub fn pause(milliseconds: i64) {
 }
 
 impl<const N: usize> Hook<N> {
-    pub const fn new(first_name: u8, places: [Place; N]) -> Self {
+    pub const fn new(first_name: u8, places: [Place; N], let_go: fn()) -> Self {
         Self {
             first_name,
             places,
+            let_go,
             callouts: [const { AtomicU32::new(0) }; N],
             engine: AtomicPtr::new(null_mut()),
             busy: AtomicBool::new(false),
@@ -277,7 +284,7 @@ impl<const N: usize> Hook<N> {
         if needed && self.engine.load(SeqCst).is_null() {
             status = self.connect();
             if status < 0 {
-                self.disconnect(|| {});
+                self.disconnect();
             }
         }
         self.busy.store(false, SeqCst);
@@ -300,7 +307,7 @@ impl<const N: usize> Hook<N> {
                 callout.classifyFn = Some(place.check);
                 callout.notifyFn = Some(changed);
                 callout.flowDeleteFn = place.ended;
-                if place.ended.is_some() {
+                if !place.for_all {
                     callout.flags = FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW;
                 }
                 let mut number = 0;
@@ -358,8 +365,8 @@ impl<const N: usize> Hook<N> {
     }
 
     /// Removes the filters first, because a filter whose callout is gone blocks
-    /// everything. `let_go` has to end what still keeps a callout in use.
-    pub fn disconnect(&self, let_go: impl Fn()) {
+    /// everything.
+    pub fn disconnect(&self) {
         let engine = self.engine.swap(null_mut(), SeqCst);
         // SAFETY: both were returned by their registration, and each is used once.
         unsafe {
@@ -370,7 +377,7 @@ impl<const N: usize> Hook<N> {
                 let id = id.swap(0, SeqCst);
                 // The driver must not go away before Windows has let go of it.
                 while id != 0 && FwpsCalloutUnregisterById0(id) == STATUS_DEVICE_BUSY {
-                    let_go();
+                    (self.let_go)();
                     pause(10);
                 }
             }

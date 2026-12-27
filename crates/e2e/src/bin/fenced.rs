@@ -287,7 +287,8 @@ mod windows {
         format!("GET / HTTP/1.1\r\nHost: {name}\r\nUser-Agent: test\r\n\r\n").into()
     }
 
-    /// The start of an encrypted connection, in TLS 1.2.
+    /// The start of an encrypted connection, in TLS 1.3 or 1.2. Our own server closes
+    /// connections without a word if they cannot do 1.3.
     fn hello(name: &str) -> Vec<u8> {
         let long = |bytes: &[u8]| [&(bytes.len() as u16).to_be_bytes()[..], bytes].concat();
         let mut extensions = [
@@ -297,13 +298,17 @@ mod windows {
             &long(&[1, 0]),
             &[0, 13],
             &long(&long(&[4, 3, 8, 4, 4, 1])),
+            &[0, 43],
+            &long(&[4, 3, 4, 3, 3]),
+            &[0, 51],
+            &long(&long(&[&[0, 29][..], &long(&[9; 32])].concat())),
         ]
         .concat();
         if name != "-" {
             let entry = [&[0][..], &long(name.as_bytes())].concat();
             extensions.extend([&[0, 0][..], &long(&long(&entry))].concat());
         }
-        let ciphers = [0xC0, 0x2B, 0xC0, 0x2F, 0xC0, 0x2C, 0xC0, 0x30];
+        let ciphers = [0x13, 1, 0xC0, 0x2B, 0xC0, 0x2F, 0xC0, 0x2C, 0xC0, 0x30];
         let body = [
             &[3, 3][..],
             &[7; 32],

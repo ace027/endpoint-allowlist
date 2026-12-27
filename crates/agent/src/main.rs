@@ -13,6 +13,8 @@ mod names;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod network;
 mod os;
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+mod quic;
 mod run;
 mod state;
 mod sync;

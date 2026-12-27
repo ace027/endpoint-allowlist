@@ -7,8 +7,9 @@
 //! it to the agent, and holds back whatever the website answers until the agent has
 //! decided. Nothing here reads what was sent, apart from its first byte.
 //!
-//! HTTP/3 hides the name. While rules refuse websites, the driver stops it, and
-//! browsers then use an ordinary connection.
+//! HTTP/3 goes over UDP. While rules refuse websites, the driver stops it, and browsers
+//! then use an ordinary connection. While rules only watch, the driver shows its first
+//! packets to the agent as well and holds nothing back.
 
 use core::{
     ffi::c_void,
@@ -18,7 +19,8 @@ use core::{
 };
 
 use driver_abi::{
-    Command, MAX_VISIT_BYTES, MODE_ENFORCE, MODE_OFF, VISIT_MORE, may_be_visit, starts_quic,
+    Command, FLAG_LAST, FLAG_PACKETS, MAX_VISIT_BYTES, MODE_ENFORCE, MODE_OFF, VISIT_MORE,
+    VISIT_PACKET_HEADER, may_be_visit, starts_quic,
 };
 
 use crate::{
@@ -30,6 +32,7 @@ use crate::{
 
 const TAG: u32 = u32::from_le_bytes(*b"AlwW");
 const TCP: u8 = 6;
+const UDP: u8 = 17;
 const HTTPS: u16 = 443;
 
 /// Whether there are web rules.
@@ -39,13 +42,14 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// A page can open a hundred connections at once.
 static QUESTIONS: Queue = Queue::new(1024);
 
-const fn begun(layer: GUID) -> Place {
+const fn begun(layer: GUID, only: Only) -> Place {
     Place {
         layer,
         check: connected,
         ended: None,
+        for_all: true,
         action: FWP_ACTION_CALLOUT_INSPECTION,
-        only: Some(Only::Protocol(TCP)),
+        only: Some(only),
     }
 }
 const fn stream(layer: GUID) -> Place {
@@ -53,6 +57,7 @@ const fn stream(layer: GUID) -> Place {
         layer,
         check: passes,
         ended: Some(ended),
+        for_all: false,
         action: FWP_ACTION_CALLOUT_UNKNOWN,
         only: None,
     }
@@ -61,32 +66,40 @@ const fn packet(layer: GUID) -> Place {
     Place {
         layer,
         check: packet_leaves,
-        ended: None,
+        ended: Some(ended),
+        // Blocking is also about those that began before this driver looked.
+        for_all: true,
         action: FWP_ACTION_CALLOUT_UNKNOWN,
         only: Some(Only::Port(HTTPS)),
     }
 }
 
-/// Where the places for [`passes`] are in this list.
+const BEGUN_V4: GUID = guid(
+    0xaf80470a,
+    0x5596,
+    0x4c13,
+    [0x99, 0x92, 0x53, 0x9e, 0x6f, 0xe5, 0x79, 0x67],
+);
+const BEGUN_V6: GUID = guid(
+    0x7021d2b3,
+    0xdfa4,
+    0x406e,
+    [0xaf, 0xeb, 0x6a, 0xfa, 0xf7, 0xe7, 0x0e, 0xfd],
+);
+
+/// Where the places for [`passes`] and [`packet_leaves`] are in this list.
 const STREAM_V4: usize = 2;
 const STREAM_V6: usize = 3;
+const PACKET_V4: usize = 4;
+const PACKET_V6: usize = 5;
 
-/// New connections, what goes through them, and UDP packets, each for IPv4 and IPv6.
-static HOOK: Hook<6> = Hook::new(
+/// New connections, what goes through them, UDP packets, and the first of those to each
+/// address, each for IPv4 and IPv6.
+static HOOK: Hook<8> = Hook::new(
     0x10,
     [
-        begun(guid(
-            0xaf80470a,
-            0x5596,
-            0x4c13,
-            [0x99, 0x92, 0x53, 0x9e, 0x6f, 0xe5, 0x79, 0x67],
-        )),
-        begun(guid(
-            0x7021d2b3,
-            0xdfa4,
-            0x406e,
-            [0xaf, 0xeb, 0x6a, 0xfa, 0xf7, 0xe7, 0x0e, 0xfd],
-        )),
+        begun(BEGUN_V4, Only::Protocol(TCP)),
+        begun(BEGUN_V6, Only::Protocol(TCP)),
         stream(guid(
             0x3b89653c,
             0xc170,
@@ -111,15 +124,20 @@ static HOOK: Hook<6> = Hook::new(
             0x4427,
             [0x87, 0xfc, 0x57, 0xb9, 0xa4, 0xb1, 0x0d, 0x00],
         )),
+        begun(BEGUN_V4, Only::Protocol(UDP)),
+        begun(BEGUN_V6, Only::Protocol(UDP)),
     ],
+    let_go,
 );
 
 const UNDECIDED: u32 = 0;
 const OPEN: u32 = 1;
 const REFUSED: u32 = 2;
 
-/// One connection. Windows keeps its address until the connection ends.
+/// One connection, or the UDP packets between two addresses. Windows keeps its address
+/// until the connection ends.
 struct Flow {
+    is_udp: bool,
     /// One for Windows and one for the thread that asks about it.
     uses: AtomicU32,
     state: AtomicU32,
@@ -193,24 +211,31 @@ pub unsafe fn stop() {
     while !QUESTIONS.is_empty() {
         pause(10);
     }
-    HOOK.disconnect(let_go);
+    HOOK.disconnect();
 }
 
 /// Makes Windows drop the addresses of all connections.
 fn let_go() {
+    let mut skipped = 0;
     loop {
-        let first = FLOWS.read(|first| {
+        let next = FLOWS.read(|first| {
+            let mut flow = first.load(SeqCst);
             // SAFETY: a connection leaves the list before it is freed.
-            let flow = unsafe { first.load(SeqCst).as_ref() }?;
-            Some((flow.id, flow.layer, flow.callout))
+            unsafe {
+                for _ in 0..skipped {
+                    flow = flow.as_ref()?.next.load(SeqCst);
+                }
+                let flow = flow.as_ref()?;
+                Some((flow.id, flow.layer, flow.callout))
+            }
         });
-        let Some((id, layer, callout)) = first else {
+        let Some((id, layer, callout)) = next else {
             return;
         };
         // SAFETY: plain numbers. This calls `ended`, or Windows does so soon if it
         // is just looking at the connection.
         if unsafe { FwpsFlowRemoveContext0(id, layer, callout) } != STATUS_SUCCESS {
-            return;
+            skipped += 1;
         }
     }
 }
@@ -219,8 +244,8 @@ fn may_refuse() -> bool {
     HOLD.load(SeqCst) && MODE.load(SeqCst) == MODE_ENFORCE
 }
 
-/// Runs when a TCP connection has been made, at any level up to the one where
-/// threads cannot wait.
+/// Runs when a connection has been made, for UDP with the first packet, at any level up
+/// to the one where threads cannot wait.
 unsafe extern "C" fn connected(
     values: *const FWPS_INCOMING_VALUES0,
     about: *const FWPS_INCOMING_METADATA_VALUES0,
@@ -263,6 +288,11 @@ unsafe extern "C" fn connected(
             V4::FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_FLAGS,
             V6::FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_FLAGS,
         );
+        let protocol = pick(
+            V4::FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_PROTOCOL,
+            V6::FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_PROTOCOL,
+        );
+        let is_udp = protocol.__bindgen_anon_1.uint8 == UDP;
         let port = pick(
             V4::FWPS_FIELD_ALE_FLOW_ESTABLISHED_V4_IP_REMOTE_PORT,
             V6::FWPS_FIELD_ALE_FLOW_ESTABLISHED_V6_IP_REMOTE_PORT,
@@ -276,19 +306,25 @@ unsafe extern "C" fn connected(
         {
             return;
         }
+        let port = port.__bindgen_anon_1.uint16;
+        if is_udp && port != HTTPS {
+            return;
+        }
         let Some(address) = address(other, long) else {
             return;
         };
-        let (layer, place) = if long {
-            (Layer::FWPS_LAYER_STREAM_V6, STREAM_V6)
-        } else {
-            (Layer::FWPS_LAYER_STREAM_V4, STREAM_V4)
+        let (layer, place) = match (is_udp, long) {
+            (false, false) => (Layer::FWPS_LAYER_STREAM_V4, STREAM_V4),
+            (false, true) => (Layer::FWPS_LAYER_STREAM_V6, STREAM_V6),
+            (true, false) => (Layer::FWPS_LAYER_DATAGRAM_DATA_V4, PACKET_V4),
+            (true, true) => (Layer::FWPS_LAYER_DATAGRAM_DATA_V6, PACKET_V6),
         };
         let Some(flow) = allocate::<Flow>(size_of::<Flow>()) else {
             return;
         };
         let (id, layer, callout) = ((*about).flowHandle, layer as u16, HOOK.callout(place));
         flow.write(Flow {
+            is_udp,
             uses: AtomicU32::new(1),
             state: AtomicU32::new(UNDECIDED),
             resumed: AtomicBool::new(false),
@@ -297,7 +333,7 @@ unsafe extern "C" fn connected(
             callout,
             process,
             address,
-            port: port.__bindgen_anon_1.uint16,
+            port,
             sent: Table::new(Sent {
                 bytes: null_mut(),
                 length: 0,
@@ -309,7 +345,8 @@ unsafe extern "C" fn connected(
             next: AtomicFlow::new(null_mut()),
         });
         add_to_list(flow);
-        if FwpsFlowAssociateContext0(id, layer, callout, flow as u64) < 0 {
+        // If the connection has an address already, that is no error but a notice.
+        if FwpsFlowAssociateContext0(id, layer, callout, flow as u64) != STATUS_SUCCESS {
             remove_from_list(flow);
             release(flow);
         }
@@ -500,6 +537,82 @@ impl Flow {
         Next::HoldBack
     }
 
+    /// The program sends UDP packets. All of them go out.
+    ///
+    /// # Safety
+    /// `packet` must be the first one of a list that Windows passed, or null.
+    unsafe fn shows(&self, mut packet: *mut NET_BUFFER) {
+        if self.state.load(SeqCst) != UNDECIDED {
+            return;
+        }
+        self.sent.change(|sent| {
+            // SAFETY: the caller vouches for the list.
+            while let Some(one) = unsafe { packet.as_mut() }
+                && self.state.load(SeqCst) == UNDECIDED
+            {
+                // SAFETY: Windows fills in this side of both unions.
+                packet = unsafe { one.__bindgen_anon_1.__bindgen_anon_1.Next };
+                self.show(sent, one);
+            }
+        });
+    }
+
+    fn show(&self, sent: &mut Sent, packet: &mut NET_BUFFER) {
+        // SAFETY: a packet that Windows passed. The memory has room for
+        // `MAX_VISIT_BYTES`, which `room` never goes beyond.
+        unsafe {
+            // Too short for anything here.
+            let Some(first) = first_bytes(packet) else {
+                return;
+            };
+            if sent.length == 0 && !starts_quic(first) {
+                self.state.store(OPEN, SeqCst);
+                return;
+            }
+            const LONG_HEADER: u8 = 0x80;
+            if first[0] & LONG_HEADER == 0 {
+                // Both sides are past the start.
+                sent.last = true;
+                self.ask(sent);
+                return;
+            }
+            if sent.bytes.is_null() {
+                let Some(bytes) = allocate(MAX_VISIT_BYTES) else {
+                    self.give_up();
+                    return;
+                };
+                sent.bytes = bytes;
+            }
+            let length = packet.__bindgen_anon_1.__bindgen_anon_1.__bindgen_anon_1;
+            // The header in front of the contents makes room for the length.
+            const _: () = assert!(UDP_HEADER == VISIT_PACKET_HEADER);
+            let room = MAX_VISIT_BYTES - sent.length;
+            let taken = room.min(length.DataLength as usize);
+            if taken > UDP_HEADER {
+                let place = sent.bytes.add(sent.length);
+                let start = NdisGetDataBuffer(packet, taken as u32, place.cast(), 1, 0);
+                if start.is_null() {
+                    return;
+                }
+                let start = start.cast::<u8>();
+                if start != place {
+                    place.copy_from_nonoverlapping(start, taken);
+                }
+                let contents = (taken - UDP_HEADER) as u64;
+                place
+                    .cast::<[u8; UDP_HEADER]>()
+                    .write(contents.to_le_bytes());
+                sent.length += taken;
+            }
+            sent.last |= taken == room;
+        }
+        self.ask(sent);
+    }
+
+    fn may_refuse(&self) -> bool {
+        !self.is_udp && may_refuse()
+    }
+
     /// Has a thread ask the agent, unless one is at it. That one looks for news
     /// before it stops.
     fn ask(&self, sent: &mut Sent) -> Next {
@@ -518,7 +631,7 @@ impl Flow {
 
     /// What cannot be checked cannot be allowed.
     fn give_up(&self) -> Next {
-        if may_refuse() {
+        if self.may_refuse() {
             self.state.store(REFUSED, SeqCst);
             Next::End
         } else {
@@ -538,14 +651,12 @@ impl Flow {
                     slice::from_raw_parts(sent.bytes.cast::<u16>(), sent.length.div_ceil(2))
                 };
                 let length = sent.length;
-                let question = ports::visit(
-                    self.process,
-                    self.address,
-                    self.port,
-                    units,
-                    length,
-                    sent.last,
-                );
+                let mut flags = if sent.last { FLAG_LAST } else { 0 };
+                if self.is_udp {
+                    flags |= FLAG_PACKETS;
+                }
+                let question =
+                    ports::visit(self.process, self.address, self.port, units, length, flags);
                 (question, length, sent.last)
             });
             let (answer, about) = question.map_or((Answer::Deny, None), |it| it.send());
@@ -556,7 +667,7 @@ impl Flow {
                     sent.asking = has_more;
                     return if has_more { None } else { Some(None) };
                 }
-                let refused = answer == Answer::Deny && may_refuse();
+                let refused = answer == Answer::Deny && self.may_refuse();
                 let state = if refused { REFUSED } else { OPEN };
                 self.state.store(state, SeqCst);
                 sent.asking = false;
@@ -589,7 +700,7 @@ impl Flow {
 impl Sent {
     fn free(&mut self) {
         if !self.bytes.is_null() {
-            // SAFETY: allocated in `sends`, and forgotten right after.
+            // SAFETY: allocated in `sends` or `show`, and forgotten right after.
             unsafe { ExFreePoolWithTag(self.bytes.cast(), TAG) };
             self.bytes = null_mut();
         }
@@ -614,6 +725,24 @@ unsafe extern "C" fn ask(item: PFLT_GENERIC_WORKITEM, _filter: PVOID, context: P
     }
 }
 
+/// What is ahead of the contents in a UDP packet that leaves.
+const UDP_HEADER: usize = 8;
+
+/// The first of the contents, or `None` if the packet is shorter.
+///
+/// # Safety
+/// Windows must have passed `packet` just now, as one that leaves.
+unsafe fn first_bytes(packet: *mut NET_BUFFER) -> Option<[u8; 5]> {
+    let mut storage = [0u8; UDP_HEADER + 5];
+    let length = storage.len() as u32;
+    // SAFETY: the storage is as long as stated. Returns null if the packet is not.
+    unsafe {
+        let start = NdisGetDataBuffer(packet, length, storage.as_mut_ptr().cast(), 1, 0);
+        let start = start.cast::<u8>();
+        (!start.is_null()).then(|| start.add(UDP_HEADER).cast::<[u8; 5]>().read())
+    }
+}
+
 /// Runs for each UDP packet to or from the port for websites.
 unsafe extern "C" fn packet_leaves(
     values: *const FWPS_INCOMING_VALUES0,
@@ -621,20 +750,21 @@ unsafe extern "C" fn packet_leaves(
     packet: *mut c_void,
     _context: *const c_void,
     _filter: *const FWPS_FILTER1,
-    _flow: u64,
+    flow: u64,
     out: *mut FWPS_CLASSIFY_OUT0,
 ) {
     use FWPS_BUILTIN_LAYERS_ as Layer;
     use FWPS_FIELDS_DATAGRAM_DATA_V4_ as V4;
     use FWPS_FIELDS_DATAGRAM_DATA_V6_ as V6;
-    /// What is ahead of the contents in a packet that leaves.
-    const UDP_HEADER: usize = 8;
 
-    if !may_refuse() {
+    let flow = flow as *const Flow;
+    let refuse = may_refuse();
+    if !refuse && flow.is_null() {
         return;
     }
     // SAFETY: Windows passes valid records, whose values have the types that belong
-    // to the layer, and for this layer a list of packets.
+    // to the layer, and for this layer a list of packets and the address that
+    // `connected` gave it, which stays valid during the call.
     unsafe {
         let long = i32::from((*values).layerId) == Layer::FWPS_LAYER_DATAGRAM_DATA_V6;
         let (direction, flags) = if long {
@@ -654,7 +784,6 @@ unsafe extern "C" fn packet_leaves(
         };
         if number(direction) != FWP_DIRECTION_::FWP_DIRECTION_OUTBOUND as u32
             || number(flags) & FWP_CONDITION_FLAG_IS_LOOPBACK != 0
-            || (*out).rights & FWPS_RIGHT_ACTION_WRITE == 0
         {
             return;
         }
@@ -665,15 +794,13 @@ unsafe extern "C" fn packet_leaves(
         if first.is_null() {
             return;
         }
-        let mut storage = [0u8; UDP_HEADER + 5];
-        let length = storage.len() as u32;
-        // Returns null if the packet is shorter than that.
-        let start = NdisGetDataBuffer(first, length, storage.as_mut_ptr().cast(), 1, 0);
-        if start.is_null() {
-            return;
-        }
-        let start = start.cast::<u8>().add(UDP_HEADER).cast::<[u8; 5]>().read();
-        if starts_quic(start) {
+        if !refuse {
+            if let Some(flow) = flow.as_ref() {
+                flow.shows(first);
+            }
+        } else if (*out).rights & FWPS_RIGHT_ACTION_WRITE != 0
+            && first_bytes(first).is_some_and(starts_quic)
+        {
             (*out).actionType = FWP_ACTION_BLOCK;
             (*out).rights &= !FWPS_RIGHT_ACTION_WRITE;
         }
