@@ -268,7 +268,6 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     for line in TOOLS {
         shell.works(&full(line));
     }
-    shell.works("cmd.exe /c npm.cmd ls --all --global");
     // These get approval, but not what they load.
     let away = |name: &str| (folder.path().join(name), folder.path().join("away"));
     let (helper, elsewhere) = away("node_modules");
@@ -276,20 +275,13 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     assert_ne!(shell.run("node.exe loads.js"), RAN);
     assert_ne!(shell.run("node.exe dotted.js"), RAN);
     fs::rename(&elsewhere, &helper).unwrap();
-    // What npm opens makes for a long list, and the next one waits behind it.
-    everything_reported(&lab).await;
     lab.learn_postgres().await;
     for seen in ["\\good.js", "\\goodbin", "\\good.jar", "\\Good.java"] {
         lab.sees(seen).await;
     }
     everything_reported(&lab).await;
-    let mut kinds = BTreeMap::<String, u32>::new();
     for file in lab.unapproved().await {
         let shown = file["path"].as_str().unwrap();
-        if shown.contains(r"\node_modules\") {
-            let ending = Path::new(shown).extension().unwrap_or_default();
-            *kinds.entry(ending.to_string_lossy().into()).or_default() += 1;
-        }
         for other in [
             "\\bad",
             "evil",
@@ -303,9 +295,19 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
             assert!(!shown.contains(other), "{shown}");
         }
     }
-    println!("  npm's files in module folders: {kinds:?}");
     let kept = folder.path().join("kept");
     println!("  Node keeps compiled copies: {}", kept.is_dir());
+    lab.approve_all().await;
+    // This opens so many files that the list would not show the others.
+    shell.works("cmd.exe /c npm.cmd ls --all --global");
+    everything_reported(&lab).await;
+    let mut kinds = BTreeMap::<String, u32>::new();
+    for file in lab.unapproved().await {
+        let ending = Path::new(file["path"].as_str().unwrap()).extension();
+        let ending = ending.unwrap_or_default().to_string_lossy();
+        *kinds.entry(ending.into()).or_default() += 1;
+    }
+    println!("  the files of npm by their ending: {kinds:?}");
     lab.approve_all().await;
 
     println!("Blocking");
