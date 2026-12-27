@@ -115,23 +115,23 @@ fn http(bytes: &[u8]) -> First {
 }
 
 /// Takes pieces off the front. `None` means that there is not enough.
-struct Reader<'a>(&'a [u8]);
+pub struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+    pub fn take(&mut self, count: usize) -> Option<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(count)?;
         self.0 = rest;
         Some(taken)
     }
 
     /// A number of so many bytes.
-    fn number(&mut self, bytes: usize) -> Option<usize> {
+    pub fn number(&mut self, bytes: usize) -> Option<usize> {
         let all = self.take(bytes)?.iter();
         Some(all.fold(0, |number, byte| number << 8 | usize::from(*byte)))
     }
 
     /// A piece that starts with its length, which takes so many bytes.
-    fn piece(&mut self, bytes: usize) -> Option<Reader<'a>> {
+    pub fn piece(&mut self, bytes: usize) -> Option<Reader<'a>> {
         let length = self.number(bytes)?;
         self.take(length).map(Reader)
     }
@@ -156,11 +156,16 @@ fn hello(bytes: &[u8]) -> First {
             break;
         }
     }
+    hello_message(&message)
+}
+
+/// The same without records, as far as there is any of it.
+pub fn hello_message(message: &[u8]) -> First {
     const CLIENT_HELLO: u8 = 1;
     if message.first().is_some_and(|kind| *kind != CLIENT_HELLO) {
         return First::Other;
     }
-    let mut all = Reader(&message);
+    let mut all = Reader(message);
     let Some(length) = all.take(1).and_then(|_| all.number(3)) else {
         return First::More;
     };
@@ -200,7 +205,7 @@ fn server_name(mut body: Reader<'_>) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn long(bytes: &[u8]) -> Vec<u8> {
@@ -208,7 +213,7 @@ mod tests {
     }
 
     /// The message by itself, without records.
-    fn message(name: Option<&str>) -> Vec<u8> {
+    pub fn message(name: Option<&str>) -> Vec<u8> {
         let mut extensions = [&[0x0A, 0x0A][..], &long(&[1; 1500])].concat();
         if let Some(name) = name {
             let entry = [&[0][..], &long(name.as_bytes())].concat();

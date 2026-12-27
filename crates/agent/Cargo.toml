@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+# What the TLS below uses anyway.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true

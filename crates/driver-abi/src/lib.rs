@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 7;
+pub const ABI_VERSION: u32 = 8;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -58,6 +58,10 @@ pub const FLAG_INCOMING: u32 = 128;
 /// For [`ASK_VISIT`]: this is all there will be to go by, because the other
 /// computer has already begun to answer.
 pub const FLAG_LAST: u32 = 256;
+/// For [`ASK_VISIT`]: the program sent UDP packets. Each comes after its length, which
+/// takes [`VISIT_PACKET_HEADER`] bytes. The driver only watches these, so the verdict
+/// changes nothing.
+pub const FLAG_PACKETS: u32 = 512;
 
 /// A file is about to be mapped as executable code.
 pub const ASK_CODE: u32 = 1;
@@ -99,6 +103,7 @@ pub const ASK_VISIT: u32 = 11;
 pub const VISIT_MORE: u32 = 1;
 /// The most bytes that a program can send before the website has to be clear.
 pub const MAX_VISIT_BYTES: usize = 16_384;
+pub const VISIT_PACKET_HEADER: usize = 8;
 
 /// Not known, so ask again next time.
 pub const DRIVE_UNKNOWN: u32 = 0;

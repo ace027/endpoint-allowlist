@@ -265,9 +265,11 @@ covers every program and every port, not only browsers.
   Nothing tells them yet that a rule did it.
 - What the program sends first does go out, which for a site without encryption can be
   a filled-in form. Only the answer never arrives.
-- While a rule refuses sites, HTTP/3 is stopped (QUIC, UDP port 443), because it hides
-  the name. Browsers then use an ordinary connection. Windows file shares over QUIC stop
-  working. Rules that only watch leave HTTP/3 alone and so miss visits over it.
+- While a rule refuses sites, HTTP/3 is stopped (QUIC, UDP port 443), because its
+  packets cannot be held back until the agent has decided. Browsers then use an ordinary
+  connection. Windows file shares over QUIC stop working.
+- Rules that only watch leave HTTP/3 alone. The agent then reads the name from its first
+  packets, for versions 1 and 2 of QUIC on port 443.
 - A site without a name, or something unknown on port 80 or 443, counts as a visit to
   the address.
 
