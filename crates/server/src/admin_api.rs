@@ -966,8 +966,7 @@ async fn list_unapproved(
         .fetch_optional(&app.store.db)
         .await?;
     let (version,) = row.ok_or_else(|| missing("no such group"))?;
-    let envelope = app.store.envelope(&group, version).await?;
-    let bundle = app.store.key.public().open_policy(&envelope)?;
+    let bundle = app.store.bundle(&group, version).await?;
     let mut files: Vec<Unapproved> = sqlx::query_as(
         "SELECT f.sha256, f.name, f.signers, min(o.path) AS path, count(DISTINCT o.device_id) AS devices,
            sum(o.count)::bigint AS runs, max(o.last_seen) AS last_seen

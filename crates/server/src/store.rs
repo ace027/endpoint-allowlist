@@ -41,7 +41,13 @@ pub struct Store {
     pub db: PgPool,
     pub key: PrivateKey,
     /// Published policies never change, so they can be cached without expiry.
-    policies: Mutex<HashMap<(String, i64), Arc<Envelope>>>,
+    policies: Mutex<HashMap<(String, i64), Arc<Published>>>,
+}
+
+struct Published {
+    envelope: Envelope,
+    /// Only if it has rules that are for a single computer.
+    split: Option<Bundle>,
 }
 
 pub fn new_id(prefix: &str) -> String {
@@ -597,7 +603,26 @@ impl Store {
         Ok(())
     }
 
-    pub async fn envelope(&self, group: &str, version: i64) -> Result<Arc<Envelope>> {
+    /// The policy for one computer. The rules for other single computers are left out,
+    /// so that nobody can read there who has administrator rights where.
+    pub async fn policy_for(&self, group: &str, version: i64, device: &str) -> Result<Envelope> {
+        let published = self.published(group, version).await?;
+        let Some(all) = &published.split else {
+            return Ok(published.envelope.clone());
+        };
+        let mut own = all.clone();
+        own.elevation
+            .retain(|rule| rule.computer.as_deref().is_none_or(|only| only == device));
+        Ok(self.key.sign_policy(serde_json::to_vec(&own)?)?)
+    }
+
+    /// Everything the group's policy says.
+    pub async fn bundle(&self, group: &str, version: i64) -> Result<Bundle> {
+        let published = self.published(group, version).await?;
+        Ok(self.key.public().open_policy(&published.envelope)?)
+    }
+
+    async fn published(&self, group: &str, version: i64) -> Result<Arc<Published>> {
         let key = (group.to_owned(), version);
         if let Some(found) = self.policies.lock().expect("not poisoned").get(&key) {
             return Ok(found.clone());
@@ -608,13 +633,19 @@ impl Store {
                 .bind(version)
                 .fetch_one(&self.db)
                 .await?;
-        let envelope = Arc::new(envelope.0);
+        let envelope = envelope.0;
+        let bundle: Bundle = serde_json::from_slice(&envelope.payload)?;
+        let single = bundle.elevation.iter().any(|rule| rule.computer.is_some());
+        let published = Arc::new(Published {
+            envelope,
+            split: single.then_some(bundle),
+        });
         let mut policies = self.policies.lock().expect("not poisoned");
         if policies.len() >= CACHED_POLICIES {
             policies.clear();
         }
-        policies.insert(key, envelope.clone());
-        Ok(envelope)
+        policies.insert(key, published.clone());
+        Ok(published)
     }
 
     pub async fn set_mode(&self, actor: &str, group: &str, mode: Mode) -> Result<()> {

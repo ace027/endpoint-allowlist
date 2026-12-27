@@ -4,6 +4,8 @@
 //! These rules only ever add something, unlike the others. So what cannot be
 //! told counts against a rule here.
 
+use std::collections::HashMap;
+
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -13,7 +15,7 @@ use crate::{
     policy::File,
 };
 
-/// For one group.
+/// For one computer: those of its group, and those for this computer only.
 pub const MAX_RULES: usize = 200;
 const MAX_ITEMS: usize = 500;
 const MAX_TEXT: usize = 500;
@@ -49,6 +51,17 @@ pub struct ElevationRule {
     /// When it ends. Never if missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
+}
+
+/// How many rules a computer of the group gets at most. Rules for a single computer go to
+/// that one only.
+pub fn most_for_one(rules: &[ElevationRule]) -> usize {
+    let mut own = HashMap::<_, usize>::new();
+    for computer in rules.iter().filter_map(|rule| rule.computer.as_deref()) {
+        *own.entry(computer).or_default() += 1;
+    }
+    let all = rules.iter().filter(|rule| rule.computer.is_none()).count();
+    all + own.into_values().max().unwrap_or_default()
 }
 
 /// What somebody wants to start with administrator rights.
@@ -293,6 +306,20 @@ mod tests {
             computer: "here",
             now: DateTime::UNIX_EPOCH + chrono::TimeDelta::hours(1),
         }
+    }
+
+    #[test]
+    fn counts_what_one_computer_gets() {
+        let rule = |computer: Option<&str>| -> ElevationRule {
+            serde_json::from_value(serde_json::json!({
+                "name": "x", "program": {}, "computer": computer,
+            }))
+            .unwrap()
+        };
+        let mut rules = vec![rule(None), rule(None)];
+        assert_eq!(most_for_one(&rules), 2);
+        rules.extend([rule(Some("a")), rule(Some("b")), rule(Some("b"))]);
+        assert_eq!(most_for_one(&rules), 4);
     }
 
     #[test]
