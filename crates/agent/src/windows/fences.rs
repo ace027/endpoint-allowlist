@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -25,8 +25,8 @@ use anyhow::{Result, ensure};
 use chrono::Utc;
 use driver_abi::{
     ABI_VERSION, ASK_KEY, ASK_PROCESS, Command, FLAG_FILE_INDEX, HOST_JAVA, HOST_JAVA_CONSOLE,
-    HOST_JAVA_TOOL, MAX_PROCESSES, MODE_ENFORCE, MODE_MONITOR, OPEN_READ, OPEN_SHARE, OPEN_WRITE,
-    Process as Entry, Range,
+    HOST_JAVA_TOOL, HOST_OTHER_LANGUAGE, MAX_PROCESSES, MODE_ENFORCE, MODE_MONITOR, OPEN_READ,
+    OPEN_SHARE, OPEN_WRITE, Process as Entry, Range,
 };
 use proto::{
     fence::{Deed, Fence, Identity, MAX_FENCES},
@@ -57,7 +57,7 @@ use crate::{
     commands,
     judge::Judge,
     names::{self, Drives},
-    os,
+    os, other,
     run::{Shared, lock, log},
     version,
 };
@@ -132,8 +132,8 @@ pub struct Process {
     images: Vec<Arc<Image>>,
     /// The command line, if it started while this agent was there.
     command: Option<Vec<u16>>,
-    /// Whether it has loaded Java's library.
-    java: AtomicBool,
+    /// The kinds of host that it became by loading a library.
+    loaded: AtomicU32,
     since: Instant,
 }
 
@@ -149,19 +149,23 @@ impl Process {
         Self {
             images,
             command: None,
-            java: AtomicBool::new(false),
+            loaded: AtomicU32::new(0),
             since: Instant::now(),
         }
     }
 
     pub fn host(&self) -> u32 {
         const JAVA: u32 = HOST_JAVA | HOST_JAVA_CONSOLE;
-        let named = commands::host(&self.images[0].name);
-        if named & JAVA == 0 && self.java.load(Ordering::SeqCst) {
-            named | HOST_JAVA_TOOL
-        } else {
-            named
-        }
+        let named = self.named_host();
+        let loaded = self.loaded.load(Ordering::SeqCst);
+        // These have rules of their own.
+        let known = if named & JAVA == 0 { 0 } else { HOST_JAVA_TOOL };
+        named | loaded & !known
+    }
+
+    /// The same without what it has loaded, which is what its start was judged by.
+    fn named_host(&self) -> u32 {
+        commands::host(&self.images[0].name)
     }
 
     /// The fences around this process with their numbers.
@@ -305,17 +309,18 @@ impl Table {
             .map(|process| process.images[0].name.clone())
     }
 
-    /// The process loads Java's library now. Returns what kind of host that makes it, and
-    /// its command line.
-    pub fn loads_java(&self, process: u64) -> (u32, Option<Vec<u16>>) {
+    /// The process loads the library of a language now, so it becomes this kind of host.
+    /// Returns what it is altogether, and its command line unless that was judged at its start.
+    pub fn loads(&self, process: u64, kind: u32) -> (u32, Option<Vec<u16>>) {
         // Locked, so that nothing older reaches the driver after the answer.
         let processes = lock(&self.processes);
-        processes
-            .get(&process)
-            .map_or((HOST_JAVA_TOOL, None), |process| {
-                process.java.store(true, Ordering::SeqCst);
-                (process.host(), process.command.clone())
-            })
+        processes.get(&process).map_or((kind, None), |process| {
+            process.loaded.fetch_or(kind, Ordering::SeqCst);
+            let host = process.host();
+            // It can try again after a refusal, so what happened before does not count.
+            let is_new = host & kind & !process.named_host() != 0;
+            (host, process.command.clone().filter(|_| is_new))
+        })
     }
 
     /// Looks at everything that runs already. The driver tells about the rest.
@@ -334,7 +339,7 @@ impl Table {
             // Older ones come first, so a parent that is not there yet is not the
             // real one but has only been given its number.
             let mut process = Process::new(Image::new(path, id, index), &[self.get(parent)]);
-            process.java = has_java(id).into();
+            process.loaded = loaded(id).into();
             lock(&self.processes).entry(id).or_insert(Arc::new(process));
         }
     }
@@ -397,8 +402,8 @@ impl Table {
         process.command = question.command.clone();
         if request.ask == ASK_PROCESS {
             let known = self.get(request.process_id);
-            let java = known.is_some_and(|known| known.java.load(Ordering::SeqCst));
-            process.java = (java || has_java(request.process_id)).into();
+            let before = known.map_or(0, |known| known.loaded.load(Ordering::SeqCst));
+            process.loaded = (before | loaded(request.process_id)).into();
         }
         let process = Arc::new(process);
         lock(&self.processes).insert(request.process_id, process.clone());
@@ -714,21 +719,29 @@ fn running() -> Vec<(u64, u64)> {
     found
 }
 
-/// Whether this library is Java itself. `recorded` is the name that its maker gave it.
-pub fn is_java(file: &str, recorded: &str) -> bool {
-    const LIBRARY: &str = "jvm.dll";
-    file.eq_ignore_ascii_case(LIBRARY) || recorded.eq_ignore_ascii_case(LIBRARY)
+/// The kind of host that a program becomes when it loads this library, or zero. `recorded`
+/// is the name that its maker gave it.
+pub fn language(file: &str, recorded: &str) -> u32 {
+    const JAVA: &str = "jvm.dll";
+    if file.eq_ignore_ascii_case(JAVA) || recorded.eq_ignore_ascii_case(JAVA) {
+        HOST_JAVA_TOOL
+    } else if other::is_library(file) {
+        HOST_OTHER_LANGUAGE
+    } else {
+        0
+    }
 }
 
-/// Whether the process has loaded Java's library.
-fn has_java(process: u64) -> bool {
+/// The kinds of host that the process is because of the libraries it has loaded.
+fn loaded(process: u64) -> u32 {
+    let mut kinds = 0;
     // SAFETY: the snapshot is owned here, and the entry knows its own size.
     unsafe {
         let which = TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32;
         let snapshot = CreateToolhelp32Snapshot(which, process as u32);
         if snapshot == INVALID_HANDLE_VALUE {
             // A process of the kernel, a protected one, or one that is gone.
-            return false;
+            return 0;
         }
         let snapshot = OwnedHandle::from_raw_handle(snapshot);
         let mut entry = MODULEENTRY32W {
@@ -739,13 +752,11 @@ fn has_java(process: u64) -> bool {
         while more != 0 {
             let length = entry.szModule.iter().position(|unit| *unit == 0);
             let name = &entry.szModule[..length.unwrap_or(entry.szModule.len())];
-            if is_java(&String::from_utf16_lossy(name), "") {
-                return true;
-            }
+            kinds |= language(&String::from_utf16_lossy(name), "");
             more = Module32NextW(snapshot.as_raw_handle(), &mut entry);
         }
     }
-    false
+    kinds
 }
 
 /// The program that a process runs, by the kernel's name, and when it started.

@@ -23,6 +23,8 @@ mod node;
 mod notice;
 mod os;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
+mod other;
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod python;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod quic;

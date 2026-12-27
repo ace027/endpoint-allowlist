@@ -145,6 +145,8 @@ pub const HOST_JAVA_CONSOLE: u32 = 256;
 pub const HOST_INSTALLER: u32 = 512;
 /// Windows' management console. Its files can hold scripts.
 pub const HOST_MANAGEMENT: u32 = 1024;
+/// Programs for other languages, such as Ruby, Perl and PHP.
+pub const HOST_OTHER_LANGUAGE: u32 = 2048;
 /// These also run files whose name does not tell.
 pub const HOSTS_ANY_NAME: u32 =
     HOST_PYTHON | HOST_JAVA | HOST_JAVA_TOOL | HOST_JAVA_CONSOLE | HOST_INSTALLER | HOST_MANAGEMENT;
@@ -154,9 +156,12 @@ pub const ASK_AGAIN: u32 = 1 << 31;
 
 const HTML: u32 = HOST_HTML_APPLICATION;
 const SCRIPT: u32 = HOST_SCRIPT_HOST | HOST_HTML_APPLICATION;
+const OTHER: u32 = HOST_OTHER_LANGUAGE;
+/// Bun and Deno run these too.
+const NODE: u32 = HOST_NODE | OTHER;
 
 /// The endings of the files that each host runs, in lower case.
-const SCRIPTS: [(&str, u32); 38] = [
+const SCRIPTS: [(&str, u32); 62] = [
     ("bat", HOST_COMMAND_PROMPT),
     ("cmd", HOST_COMMAND_PROMPT),
     ("ps1", HOST_POWERSHELL),
@@ -169,7 +174,7 @@ const SCRIPTS: [(&str, u32); 38] = [
     ("psrc", HOST_POWERSHELL),
     ("vbs", SCRIPT),
     ("vbe", SCRIPT),
-    ("js", SCRIPT | HOST_NODE),
+    ("js", SCRIPT | NODE),
     ("jse", SCRIPT),
     ("wsf", SCRIPT),
     ("wsh", SCRIPT),
@@ -192,12 +197,37 @@ const SCRIPTS: [(&str, u32); 38] = [
     ("egg", HOST_PYTHON),
     ("whl", HOST_PYTHON),
     ("exe", HOST_PYTHON),
-    ("mjs", HOST_NODE),
-    ("cjs", HOST_NODE),
-    ("ts", HOST_NODE),
-    ("mts", HOST_NODE),
-    ("cts", HOST_NODE),
-    ("wasm", HOST_NODE),
+    ("mjs", NODE),
+    ("cjs", NODE),
+    ("ts", NODE),
+    ("mts", NODE),
+    ("cts", NODE),
+    ("wasm", NODE),
+    ("jsx", OTHER),
+    ("tsx", OTHER),
+    ("rb", OTHER),
+    ("rbw", OTHER),
+    ("ru", OTHER),
+    ("gemspec", OTHER),
+    ("pl", OTHER),
+    ("pm", OTHER),
+    ("ph", OTHER),
+    ("al", OTHER),
+    ("php", OTHER),
+    ("phtml", OTHER),
+    ("phar", OTHER),
+    ("inc", OTHER),
+    ("lua", OTHER),
+    ("tcl", OTHER),
+    ("r", OTHER),
+    ("jl", OTHER),
+    ("ahk", OTHER),
+    ("au3", OTHER),
+    ("a3x", OTHER),
+    // Settings of PHP, R and Bun that can name a script to run first.
+    ("ini", OTHER),
+    ("rprofile", OTHER),
+    ("toml", OTHER),
     // Java compiles these on the spot.
     ("java", HOST_JAVA | HOST_JAVA_CONSOLE),
 ];
@@ -505,7 +535,9 @@ mod tests {
             (r"\a\python313._pth", HOST_PYTHON),
             (r"\a.bat\b.txt", 0),
             (r"\a\bat", HOST_NODE),
-            (r"\a\b.mJs", HOST_NODE),
+            (r"\a\b.mJs", HOST_NODE | HOST_OTHER_LANGUAGE),
+            (r"\a\b.pl", HOST_OTHER_LANGUAGE),
+            (r"\b\.Rprofile", HOST_OTHER_LANGUAGE),
             (r"\a\Package.json", HOST_NODE),
             (r"\a\other.json", 0),
             (r"\Node_Modules\socket.io", HOST_NODE),

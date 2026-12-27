@@ -11,13 +11,13 @@
 
 use driver_abi::{
     HOST_COMMAND_PROMPT, HOST_HTML_APPLICATION, HOST_INSTALLER, HOST_JAVA, HOST_JAVA_CONSOLE,
-    HOST_JAVA_TOOL, HOST_MANAGEMENT, HOST_NODE, HOST_POWERSHELL, HOST_PYTHON, HOST_SCRIPT_HOST,
-    hosts_of,
+    HOST_JAVA_TOOL, HOST_MANAGEMENT, HOST_NODE, HOST_OTHER_LANGUAGE, HOST_POWERSHELL, HOST_PYTHON,
+    HOST_SCRIPT_HOST, hosts_of,
 };
 use proto::policy::File;
 use sha2::{Digest, Sha256};
 
-use crate::{java, node, python};
+use crate::{java, node, other, python};
 
 /// Long enough to recognize a command by, short enough to show in a list.
 const MAX_SHOWN: usize = 900;
@@ -49,6 +49,7 @@ pub fn host(original_name: &str) -> u32 {
         "java.exe" | "javaw.exe" => HOST_JAVA,
         "jshell.exe" | "jrunscript.exe" | "jjs.exe" => HOST_JAVA_CONSOLE,
         name if is_python(name) => HOST_PYTHON,
+        name if other::is_program(name) => HOST_OTHER_LANGUAGE,
         _ => 0,
     }
 }
@@ -77,6 +78,7 @@ pub fn read(host: u32, line: &[u16], by_same: bool) -> Command {
         HOST_NODE => node::read(line, arguments, &words),
         HOST_JAVA => java::read(line, arguments, &words),
         HOST_JAVA_TOOL => java::read_tool(arguments),
+        HOST_OTHER_LANGUAGE => other::read(line, arguments, &words),
         HOST_JAVA_CONSOLE => code("Java console", host, line, arguments),
         HOST_SCRIPT_HOST if script_host_runs_a_script(&words) => Command::ScriptsOnly,
         HOST_SCRIPT_HOST => Command::Unknown("not a plain script file"),
