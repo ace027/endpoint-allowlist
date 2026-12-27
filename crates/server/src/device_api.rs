@@ -452,6 +452,7 @@ pub async fn checkin(
         sites: sorted,
         dangers,
         gateway,
+        relays: app.relays.clone(),
         poll_seconds: app.poll_seconds,
     }))
 }

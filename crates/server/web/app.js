@@ -597,7 +597,7 @@ async function networkPage(group, rule) {
 async function editRemote(group, base, old) {
   const body = old?.body ?? { name: "", host: "", ports: [], people: [] };
   const answer = await ask(old ? "Change the remote access rule" : "New remote access rule",
-    "Computers in this group are to reach one service inside the network from anywhere. In this version only Linux computers can do so. Another computer of the client, the gateway, makes the last step to it. Saving a change ends the connections that are open now.",
+    "Computers in this group can then reach one service inside the network from anywhere. Another computer of the client, the gateway, makes the last step to it. Saving a change ends the connections that are open now.",
     [["name", "Name", { maxLength: 100, value: body.name }],
       ["host", "The name that people use for it, such as files.corp.example", { maxLength: 253, value: body.host }],
       ["address", "Its address, if the gateway cannot find it by that name", { required: false, value: body.address ?? "" }],

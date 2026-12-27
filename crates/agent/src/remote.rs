@@ -30,6 +30,7 @@ use rand::Rng;
 use relay::link::{self, Hello, News, SILENCE, Stay, receive, receive_soon, send};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use socket2::{Domain, Socket, Type};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional, split},
     net::{TcpListener, TcpStream},
@@ -46,6 +47,13 @@ use crate::{
     state::Agent,
     sync::Client,
 };
+
+#[cfg(windows)]
+use crate::windows::remote as system;
+#[cfg(not(windows))]
+mod other;
+#[cfg(not(windows))]
+use other as system;
 
 /// Addresses inside this computer that nothing else is likely to use.
 const NETWORK: [u8; 2] = [127, 80];
@@ -68,14 +76,26 @@ pub struct Way {
     pub address: SocketAddrV4,
 }
 
+fn is_relay(relays: &[String], host: &str) -> bool {
+    let hosts = relays.iter().filter_map(|relay| relay.rsplit_once(':'));
+    hosts
+        .filter_map(|(host, _)| proto::web::host(host))
+        .any(|relay| relay == host)
+}
+
 /// The rules that count here.
-fn rules<'a>(agent: &'a Agent, policy: &'a Bundle) -> impl Iterator<Item = &'a RemoteRule> {
-    // The way to the server itself must never lead through here.
+fn rules<'a>(
+    agent: &'a Agent,
+    relays: &'a [String],
+    policy: &'a Bundle,
+) -> impl Iterator<Item = &'a RemoteRule> {
+    // The ways to the server and to a relay must never lead through here.
     let server = first::place(&agent.state.server).and_then(|(host, _)| proto::web::host(host));
     policy.remote.iter().filter(move |rule| {
         agent.state.lab
             && rule.gateway != agent.state.device_id
             && server.as_ref() != Some(&rule.host)
+            && !is_relay(relays, &rule.host)
     })
 }
 
@@ -96,9 +116,9 @@ fn spread<'a>(hosts: impl Iterator<Item = &'a str>) -> Vec<Ipv4Addr> {
 }
 
 /// All that this computer can reach.
-pub fn ways(agent: &Agent, policy: &Bundle) -> Vec<Way> {
+pub fn ways(agent: &Agent, relays: &[String], policy: &Bundle) -> Vec<Way> {
     let mut ports: BTreeMap<&str, HashSet<u16>> = BTreeMap::new();
-    for rule in rules(agent, policy) {
+    for rule in rules(agent, relays, policy) {
         ports.entry(&rule.host).or_default().extend(&rule.ports);
     }
     let addresses = spread(ports.keys().copied());
@@ -155,6 +175,7 @@ struct Base {
     agent: Agent,
     client: Client,
     relay: relay::link::TlsConnector,
+    there: Mutex<HashSet<Way>>,
 }
 
 impl Base {
@@ -169,6 +190,7 @@ impl Base {
             shared: shared.clone(),
             client: Client::new(&agent.state.server, ca_file)?,
             relay: link::to_relay(verifier, &agent.key)?,
+            there: Mutex::default(),
             agent,
         })
     }
@@ -184,17 +206,53 @@ impl Base {
     }
 }
 
+fn bind(address: SocketAddrV4) -> std::io::Result<TcpListener> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    #[cfg(windows)]
+    system::keep_others_off(&socket)?;
+    // Means something else on Windows.
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
+/// Counts an address as there for as long as somebody listens on it. Names must not lead
+/// to an address where another program could be.
+struct There(Arc<Base>, Way);
+
+impl There {
+    fn new(base: &Arc<Base>, way: &Way) -> Self {
+        lock(&base.there).insert(way.clone());
+        Self(base.clone(), way.clone())
+    }
+}
+
+impl Drop for There {
+    fn drop(&mut self) {
+        lock(&self.0.there).remove(&self.1);
+    }
+}
+
 /// Takes what programs here send to one of the addresses.
 async fn listen(base: Arc<Base>, way: Way, room: Arc<tokio::sync::Semaphore>) {
+    let mut last = String::new();
     let listener = loop {
-        match TcpListener::bind(way.address).await {
+        match bind(way.address) {
             Ok(listener) => break listener,
             Err(error) => {
-                log(format!("{}:{} is not there: {error}", way.host, way.port));
-                sleep(Duration::from_secs(60)).await;
+                let problem = format!("{}:{} is not there: {error}", way.host, way.port);
+                if problem != last {
+                    log(&problem);
+                }
+                last = problem;
+                sleep(Duration::from_secs(10)).await;
             }
         }
     };
+    let _there = There::new(&base, &way);
     // Connections end with this task, when no rule leads there any more.
     let mut open = tokio::task::JoinSet::new();
     loop {
@@ -221,21 +279,21 @@ async fn lead(base: &Arc<Base>, way: &Way, mut local: TcpStream, from: SocketAdd
     local.set_nodelay(true)?;
     let to = way.address;
     // Everybody on this computer can come here, so who it is has to be clear.
-    let who = spawn_blocking(move || os::behind(from, to))
+    let shared = base.shared.clone();
+    let who = spawn_blocking(move || system::who(&shared, from, to))
         .await?
         .context("it is not known who asks")?;
     let judge = base.shared.judge();
     let policy = judge.policy.as_ref().context("there is no policy")?;
-    let rule = rules(&base.agent, policy)
-        .find(|rule| rule.allows(&way.host, way.port, |name| who.is(name)))
+    let rule = rules(&base.agent, &judge.relays, policy)
+        .find(|rule| rule.allows(&way.host, way.port, |name| who.is(&base.shared, name)))
         .with_context(|| format!("no rule is for {}", who.name))?;
-    let program = who.program.clone();
     let request = ConnectRequest {
         id: random_hex(16),
         rule: rule.id.clone(),
         port: way.port,
-        person: who.name,
-        sid: who.sid,
+        person: who.name.clone(),
+        sid: who.sid.clone(),
         program: who.program.to_string_lossy().into_owned(),
     };
     let answer: ConnectAnswer = base.ask(PATH_CONNECT, request).await?;
@@ -251,11 +309,11 @@ async fn lead(base: &Arc<Base>, way: &Way, mut local: TcpStream, from: SocketAdd
         Say::No(why) => bail!("the gateway: {why}"),
         _ => bail!("the gateway said something odd"),
     };
-    let (judge, port) = (base.shared.judge(), way.port);
-    let check = move || refused(&judge, address, port, || os::inspect(&program).ok());
+    let (shared, port) = (base.shared.clone(), way.port);
+    let check = move || who.may_reach(&shared, &shared.judge(), address, port);
     ensure!(
-        !spawn_blocking(check).await?,
-        "a network rule of this computer refuses {address}"
+        spawn_blocking(check).await?,
+        "a rule of this computer refuses {address}"
     );
     send(&mut far, &Say::Go).await?;
     match timeout(link::PATIENCE * 2, receive(&mut far)).await?? {
@@ -270,14 +328,42 @@ async fn lead(base: &Arc<Base>, way: &Way, mut local: TcpStream, from: SocketAdd
 
 /// Keeps the addresses in step with the policy.
 struct Callers {
+    /// Why names do not lead there.
+    #[cfg(windows)]
+    problem: String,
     listening: HashMap<Way, AbortHandle>,
     room: Arc<tokio::sync::Semaphore>,
 }
 
 impl Callers {
+    /// Leads names there. Only the installed agent does, because another cannot promise
+    /// to undo it.
+    #[cfg(windows)]
+    fn lead_names(&mut self, base: &Base, wanted: &[Way]) {
+        if !base.shared.installed {
+            return;
+        }
+        let there = lock(&base.there);
+        let mut entries: Vec<_> = wanted
+            .iter()
+            .filter(|way| there.contains(way))
+            .map(|way| (*way.address.ip(), way.host.clone()))
+            .collect();
+        drop(there);
+        entries.dedup();
+        let problem = match crate::hosts::set(&entries) {
+            Ok(()) => String::new(),
+            Err(error) => format!("names do not lead to their services: {error:#}"),
+        };
+        if !problem.is_empty() && problem != self.problem {
+            log(&problem);
+        }
+        self.problem = problem;
+    }
+
     fn follow(&mut self, base: &Arc<Base>, judge: &Judge) {
         let wanted = match &judge.policy {
-            Some(policy) => ways(&base.agent, policy),
+            Some(policy) => ways(&base.agent, &judge.relays, policy),
             None => vec![],
         };
         self.listening.retain(|way, task| {
@@ -287,6 +373,8 @@ impl Callers {
             }
             keep
         });
+        #[cfg(windows)]
+        self.lead_names(base, &wanted);
         for way in wanted {
             self.listening.entry(way.clone()).or_insert_with(|| {
                 tokio::spawn(listen(base.clone(), way, self.room.clone())).abort_handle()
@@ -624,6 +712,8 @@ async fn pour(
 async fn follow(shared: &Arc<Shared>) -> Result<()> {
     let base = Arc::new(Base::new(shared)?);
     let mut callers = Callers {
+        #[cfg(windows)]
+        problem: String::new(),
         listening: HashMap::new(),
         room: Arc::new(tokio::sync::Semaphore::new(MAX_OPEN)),
     };
@@ -653,6 +743,13 @@ async fn follow(shared: &Arc<Shared>) -> Result<()> {
 
 /// Runs for as long as the agent does.
 pub fn run(shared: &Arc<Shared>) {
+    // Left over if the agent crashed, and nobody listens there now.
+    #[cfg(windows)]
+    if shared.installed
+        && let Err(error) = crate::hosts::set(&[])
+    {
+        log(format!("names lead nowhere: {error:#}"));
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -683,6 +780,13 @@ mod tests {
         unless_alone(reached, close, sleep(ALONE)).await;
         let took = closed.get().unwrap();
         assert!(took >= ALONE && took < Duration::from_secs(300), "{took:?}");
+    }
+
+    #[test]
+    fn the_name_of_a_relay_stays_where_it_is() {
+        let relays = ["Relay.example.com:443".into(), "10.0.0.1:443".into()];
+        assert!(is_relay(&relays, "relay.example.com"));
+        assert!(!is_relay(&relays, "example.com"));
     }
 
     #[test]

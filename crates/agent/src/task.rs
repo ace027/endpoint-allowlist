@@ -116,7 +116,7 @@ fn status(dir: &Path, report: &Report) -> Result<String> {
         writeln!(text, "          nothing is being blocked")?;
     }
     if let Ok(policy) = &policy {
-        for way in ways(&agent, policy) {
+        for way in ways(&agent, &agent.state.relays, policy) {
             writeln!(
                 text,
                 "reaches:  {}:{} at {}",

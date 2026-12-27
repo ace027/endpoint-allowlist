@@ -8,6 +8,7 @@ mod dangers;
 mod events;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod first;
+mod hosts;
 mod judge;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod names;
