@@ -1,29 +1,29 @@
-name: Probe
+name: Windows 11
 on: { push: { branches: [run-windows-11] } }
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
+# The license allows one Windows at a time.
+concurrency: windows-11
+env: { GIT_DEFAULT_HASH: sha256 }
 jobs:
-  probe:
+  kit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 120
     steps:
-      - run: |
-          sudo apt-get update -q; sudo apt-get install -qy --no-install-recommends aria2 wimtools p7zip-full > /dev/null
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          cd $RUNNER_TEMP
-          aria2c -q -x 16 -s 16 -k 16M --file-allocation=none -o w.iso 'https://go.microsoft.com/fwlink/?LinkId=2382600&clcid=0x409&culture=en-us&country=us'
-          ls -l w.iso; sha256sum w.iso
-          mkdir iso; sudo mount -o loop,ro w.iso iso; ls iso iso/sources | head -200
-          wiminfo iso/sources/install.wim | head -40
-          wimdir iso/sources/install.wim 1 | grep -i 'licen.*\.rtf\|eula' | head -30
-          mkdir lic
-          wimextract iso/sources/install.wim 1 /Windows/System32/license.rtf --dest-dir=lic --no-acls || true
-          wimextract iso/sources/install.wim 1 /Windows/System32/en-US/Licenses --dest-dir=lic --no-acls || true
-          find lic -name '*.rtf' | head
-          for f in $(find lic -name '*.rtf' | tr ' ' '?'); do echo "=== $f"; python3 - "$f" <<'P'
-          import re,sys
-          t=open(sys.argv[1],encoding='cp1252',errors='replace').read()
-          t=re.sub(r"\\'([0-9a-f]{2})",lambda m:bytes.fromhex(m[1]).decode('cp1252','replace'),t)
-          t=re.sub(r'\\par[d]?\b','\n',t); t=re.sub(r'\{\\\*[^{}]*\}','',t); t=re.sub(r'\\[a-z]+-?\d* ?','',t); t=re.sub(r'[{}]','',t)
-          print(re.sub(r'\n\s*\n+','\n',t))
-          P
-          done
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with: { name: allowlist-try-it, path: kit, run-id: 52060555124, github-token: "${{ github.token }}" }
+      - name: Get ready
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools genisoimage ntfs-3g netpbm netcat-openbsd aria2 > /dev/null
+          df -h /
+      - name: Start installing Windows 11
+        run: ./scripts/vm/make-11.sh "$RUNNER_TEMP/vm"
+      - name: Go through the kit
+        run: ./try-it/test-11.sh "$RUNNER_TEMP/vm" kit
+      - name: Show what went wrong
+        if: failure()
+        run: |
+          ./scripts/vm/screen.sh "$RUNNER_TEMP/vm" || true
+          ./scripts/vm/autopsy.sh "$RUNNER_TEMP/vm" || true

@@ -1,4 +1,6 @@
-# Runs once inside the virtual machine, before its first real start.
+# Runs once inside the virtual machine, before its first real start. With -AsNew it
+# leaves test signing off, as it is on a new computer.
+param([switch]$AsNew)
 $ErrorActionPreference = 'Stop'
 
 Move-Item C:\lab\OpenSSH-Win64 "$env:ProgramFiles\OpenSSH"
@@ -21,7 +23,7 @@ $updates = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
 New-Item $updates -Force | Out-Null
 Set-ItemProperty $updates NoAutoUpdate 1 -Type DWord
 
-bcdedit.exe /set testsigning on
+if (-not $AsNew) { bcdedit.exe /set testsigning on }
 bcdedit.exe /set '{default}' recoveryenabled no
 if (Test-Path C:\lab\test.cer) {
     foreach ($name in 'Root', 'TrustedPublisher') {
