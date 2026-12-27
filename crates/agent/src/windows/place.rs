@@ -33,6 +33,9 @@ use super::{known::TRUSTED_INSTALLER, people};
 
 /// Windows itself, the administrators' group, and what installs Windows' updates.
 const TRUSTED: [&str; 3] = ["S-1-5-18", "S-1-5-32-544", TRUSTED_INSTALLER];
+/// Services with an account of their own begin like this. Windows gives some of them a
+/// file in System32, such as `tls_branding_config.xml`, so there they count as Windows.
+const SERVICES: &str = "S-1-5-80-";
 /// Stands for the owner, who is one of those.
 const OWNER_RIGHTS: &str = "S-1-3-4";
 /// A guess. System32 has around 5,000.
@@ -66,9 +69,9 @@ pub fn check(file: &File, path: &Path) -> Result<()> {
     let mut above: Vec<&Path> = own.ancestors().skip(1).collect();
     above.reverse();
     for folder in above {
-        only_trusted(folder, IN_FOLDER)?;
+        only_trusted(folder, IN_FOLDER, false)?;
     }
-    only_trusted(own, IN_OWN_FOLDER)?;
+    only_trusted(own, IN_OWN_FOLDER, false)?;
 
     let redirection = path.with_added_extension("local");
     let in_windows = own.ancestors().any(|folder| same(folder, windows));
@@ -77,13 +80,13 @@ pub fn check(file: &File, path: &Path) -> Result<()> {
         let entry = entry?;
         let next = entry.path();
         if entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            only_trusted(&next, IN_FILE)?;
+            only_trusted(&next, IN_FILE, in_windows)?;
         } else if !in_windows || same(&next, &redirection) {
             // Windows' own folders have some that everybody may add to.
-            only_trusted(&next, IN_OWN_FOLDER)?;
+            only_trusted(&next, IN_OWN_FOLDER, false)?;
         }
     }
-    only_trusted(path, IN_FILE)
+    only_trusted(path, IN_FILE, false)
 }
 
 fn same(one: &Path, other: &Path) -> bool {
@@ -122,7 +125,8 @@ fn volume(file: &File) -> Result<Vec<u16>> {
 }
 
 /// Fails if anybody else owns it or has one of these rights to it.
-fn only_trusted(path: &Path, rights: u32) -> Result<()> {
+fn only_trusted(path: &Path, rights: u32, services: bool) -> Result<()> {
+    let trusted = |who: &str| TRUSTED.contains(&who) || services && who.starts_with(SERVICES);
     let file = open(path)?;
     let shown = path.display();
     ensure!(
@@ -148,7 +152,7 @@ fn only_trusted(path: &Path, rights: u32) -> Result<()> {
             Err("everybody".into())
         } else {
             match people::text(owner) {
-                Some(owner) if TRUSTED.contains(&&*owner) => others(list, rights),
+                Some(owner) if trusted(&owner) => others(list, rights, trusted),
                 owner => Err(owner.unwrap_or_default()),
             }
         };
@@ -164,7 +168,11 @@ fn only_trusted(path: &Path, rights: u32) -> Result<()> {
 ///
 /// # Safety
 /// `list` must point to a valid list.
-unsafe fn others(list: *const ACL, rights: u32) -> Result<(), String> {
+unsafe fn others(
+    list: *const ACL,
+    rights: u32,
+    trusted: impl Fn(&str) -> bool,
+) -> Result<(), String> {
     const ALLOWED: u8 = 0;
     // Entries that only take rights away, alone or with conditions.
     const DENIED: [u8; 4] = [1, 6, 10, 12];
@@ -189,7 +197,7 @@ unsafe fn others(list: *const ACL, rights: u32) -> Result<(), String> {
                 continue;
             }
             let who = people::text((&raw mut (*entry).SidStart).cast()).unwrap_or_default();
-            if who != OWNER_RIGHTS && !TRUSTED.contains(&&*who) {
+            if who != OWNER_RIGHTS && !trusted(&who) {
                 return Err(who);
             }
         }

@@ -456,6 +456,12 @@ async fn an_ordinary_user_starts_one_program_as_an_administrator() {
     // Without the user's desktop it would have ended at once.
     let running = elevated();
     println!("  running: {running:?}");
+    let copies = installed().with_file_name("EndpointAllowlist Elevated");
+    let copies = fs::read_dir(copies).map_or(0, Iterator::count);
+    assert_eq!(
+        copies, 0,
+        "a copy lacks the files that Windows keeps next to it"
+    );
     let process = running
         .iter()
         .find_map(|one| {
