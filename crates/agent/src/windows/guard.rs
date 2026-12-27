@@ -14,15 +14,19 @@ use std::{
 
 use anyhow::Result;
 use driver_abi::{
-    ASK_CODE, ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, ASK_VISIT,
-    FLAG_ANY_NAME, HOST_JAVA, HOST_JAVA_CONSOLE, HOST_JAVA_TOOL, HOST_NODE, HOST_PYTHON,
-    REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
+    ASK_AGAIN, ASK_CODE, ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START,
+    ASK_VISIT, FLAG_ANY_NAME, HOST_INSTALLER, HOST_JAVA, HOST_JAVA_CONSOLE, HOST_JAVA_TOOL,
+    HOST_MANAGEMENT, HOST_NODE, HOST_OTHER_LANGUAGE, HOST_PYTHON, REPORT_CONNECT, REPORT_CONTROL,
+    REPORT_RULE, hosts_of,
 };
-use proto::policy::{File, Mode};
+use proto::{
+    policy::{File, Mode},
+    wire::Outcome,
+};
 
 use super::{
     driver::{About, Driver, Question, global, open_for},
-    environment, fences,
+    engines, environment, fences,
     known::belongs_to_windows,
     macros,
 };
@@ -30,7 +34,7 @@ use crate::{
     commands::{self, Command},
     contents, java,
     judge::Judge,
-    node, os, python,
+    node, os, other, python,
     run::{Driver as Told, Shared, lock, log},
     version,
 };
@@ -118,6 +122,7 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
             connected: true,
             blocking: wants_blocking(&judge),
             protecting: shared.wants_protection(&judge),
+            version,
         };
         // Signers can decide who a fence is for, and are not known at first.
         let state = Some((version, wanted, shared.known.can_search()));
@@ -295,12 +300,56 @@ fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
     }
 }
 
+/// A program loads the library of a language, and is a host for its scripts or classes from
+/// here on. Returns whether it may go on, going by its command line and its environment.
+fn answer_language(
+    shared: &Shared,
+    judge: &Judge,
+    question: &Question,
+    kind: u32,
+) -> (bool, About) {
+    let process = question.request.process_id;
+    let (host, command) = shared.fences.loads(process, kind);
+    let about = About {
+        host,
+        ..About::default()
+    };
+    // Without one it was judged before, or the program is older than this agent.
+    let Some(line) = command else {
+        return (true, about);
+    };
+    let read = match environment_refuses(kind, process) {
+        Some(why) => Command::Unknown(why),
+        None => commands::read(kind, &line, false),
+    };
+    let run = match read {
+        Command::ScriptsOnly => true,
+        Command::Code(file, shown) => {
+            let (run, outcome) = judge.outcome(&judge.decide(&file));
+            if !run {
+                log(format!("blocked {shown}"));
+            }
+            if let Some(outcome) = outcome {
+                lock(&shared.events).see(file, shown, outcome);
+            }
+            run
+        }
+        Command::Unknown(why) => {
+            let line = String::from_utf16_lossy(&line[..line.len().min(500)]);
+            shared.cannot_check(format!("{why}: {line}"));
+            !wants_blocking(judge)
+        }
+    };
+    (run, about)
+}
+
 /// Why nobody can tell what a program would run, if the reason is in its environment.
 fn environment_refuses(host: u32, process: u64) -> Option<&'static str> {
     let refuses = match host {
         HOST_PYTHON => python::refuses,
         HOST_NODE => node::refuses,
-        HOST_JAVA | HOST_JAVA_TOOL | HOST_JAVA_CONSOLE => java::refuses,
+        HOST_JAVA | HOST_JAVA_CONSOLE | HOST_JAVA_TOOL => java::refuses,
+        HOST_OTHER_LANGUAGE => other::refuses,
         _ => return None,
     };
     match environment::read(process) {
@@ -363,6 +412,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         return driver.answer(question, run, About::default());
     }
     let judge = shared.judge();
+    let mut only_here = false;
     let checked = path
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no usable path"))
@@ -370,7 +420,16 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
             let script = question.request.ask == ASK_SCRIPT;
             let mut file = question.open(path)?;
             if any_name && !contents::holds_code(&mut file)? {
-                return Ok(None);
+                if !contents::is_for_windows(&mut file)? {
+                    return Ok(None);
+                }
+                let host = shared.fences.host(question.request.process_id);
+                if host.is_some_and(|host| host & (HOST_INSTALLER | HOST_MANAGEMENT) == 0) {
+                    only_here = true;
+                    return Ok(None);
+                }
+                // A signature covers all of it.
+                return check(shared, file, path, false).map(Some);
             }
             file.rewind()?;
             check(shared, file, path, script).map(Some)
@@ -379,9 +438,35 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         || "a file without a path".into(),
         |path| path.to_string_lossy(),
     );
+    let recorded = match &checked {
+        Ok(Some(checked)) => &checked.file.name,
+        _ => "",
+    };
+    let name = path
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy());
+    let name = name.filter(|_| question.request.ask == ASK_CODE);
+    let language = name
+        .as_ref()
+        .map_or(0, |name| fences::language(name, recorded));
+    let scripts = name.and_then(|name| engines::Engine::of(&name, recorded));
+    only_here |= scripts.is_some();
+    let again = About {
+        host: if only_here { ASK_AGAIN } else { 0 },
+        ..About::default()
+    };
+    let (may_go_on, about) = if language != 0 {
+        answer_language(shared, &judge, question, language)
+    } else {
+        (true, again)
+    };
+    if !may_go_on {
+        return driver.answer(question, false, about);
+    }
     match checked {
         // This one is only read.
-        Ok(None) => driver.answer(question, true, About::default()),
+        Ok(None) => driver.answer(question, true, about),
         Ok(Some(Checked {
             file,
             complete,
@@ -399,7 +484,21 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
                 && path.as_deref().is_some_and(engine)
             {
                 driver.answer(question, false, About::default());
-                return log(format!("blocked {shown}, which runs macros"));
+                log(format!("blocked {shown}, which runs macros"));
+                let shown = shown.into_owned();
+                return lock(&shared.events).see(file, shown, Outcome::Blocked);
+            }
+            // The same goes for these.
+            if let Some(scripts) = scripts
+                && wants_blocking(&judge)
+            {
+                let process = question.request.process_id;
+                let [program, file] = shared.fences.names(process);
+                if !scripts.may_run_in(&program, &file) {
+                    driver.answer(question, false, about);
+                    let what = "would run a script that nobody checked";
+                    return shared.cannot_check(format!("{shown}: {file} {what}"));
+                }
             }
             let decision = judge.decide(&file);
             let (mut run, mut outcome) = judge.outcome(&decision);
@@ -414,7 +513,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
                     log(format!("allowed {shown}, a part of Windows, unchecked"));
                 }
             }
-            driver.answer(question, run, About::default());
+            driver.answer(question, run, about);
             if !run && question.request.ask == ASK_SCRIPT {
                 log(format!("blocked {shown}, opened as a script"));
             } else if !run {
@@ -429,7 +528,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         }
         Err(error) => {
             // What cannot be checked cannot be allowed.
-            driver.answer(question, !wants_blocking(&judge), About::default());
+            driver.answer(question, !wants_blocking(&judge), about);
             shared.cannot_check(format!("{shown} ({error:#})"));
         }
     }

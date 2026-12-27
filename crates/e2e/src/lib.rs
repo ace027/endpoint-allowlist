@@ -12,6 +12,7 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+use chrono::Utc;
 use proto::{
     random_hex,
     sign::PrivateKey,
@@ -21,6 +22,7 @@ use proto::{
     },
 };
 use reqwest::StatusCode;
+use serde::Serialize;
 use serde_json::{Value, json};
 use server::{App, store::Store};
 use sqlx::PgPool;
@@ -28,6 +30,8 @@ use tempfile::TempDir;
 
 #[cfg(windows)]
 pub mod shell;
+#[cfg(target_os = "linux")]
+pub mod vm;
 
 pub struct Server {
     pub url: String,
@@ -35,6 +39,8 @@ pub struct Server {
     pub app: Arc<App>,
     pub folder: TempDir,
     pub client: reqwest::Client,
+    /// Its certificate and the key for that, as PEM.
+    certificate: [String; 2],
 }
 
 pub struct Admin<'a> {
@@ -44,6 +50,28 @@ pub struct Admin<'a> {
 
 impl Server {
     pub async fn start() -> Self {
+        // Nobody listens there.
+        Self::start_with("localhost:1".into()).await
+    }
+
+    /// Starts a relay as well.
+    pub async fn start_with_relay(limits: relay::Limits) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Self::start_with(format!("localhost:{port}")).await;
+        let [certificate, key] = &server.certificate;
+        let tls = relay::link::as_relay(certificate.as_bytes(), key.as_bytes()).unwrap();
+        let relay = Arc::new(relay::Relay::new(server.app.store.key.public(), limits));
+        tokio::spawn(relay.serve(listener, tls));
+        server
+    }
+
+    /// The certificate authority that the server and the relay have theirs from.
+    pub fn ca(&self) -> Vec<u8> {
+        std::fs::read(self.folder.path().join("ca.pem")).unwrap()
+    }
+
+    async fn start_with(relay: String) -> Self {
         let base = std::env::var("DATABASE_URL").expect("set DATABASE_URL");
         let name = format!("allowlist_test_{}", random_hex(6));
         let setup = PgPool::connect(&base).await.expect("connect to PostgreSQL");
@@ -61,6 +89,7 @@ impl Server {
             poll_seconds: 1,
             secure_cookies: true,
             sites_per_client: 1000,
+            relays: vec![relay],
         });
 
         let folder = tempfile::tempdir().unwrap();
@@ -68,8 +97,8 @@ impl Server {
         std::fs::write(folder.path().join("ca.pem"), &ca).unwrap();
         drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
-            certificate.into_bytes(),
-            key.into_bytes(),
+            certificate.clone().into_bytes(),
+            key.clone().into_bytes(),
         )
         .await
         .unwrap();
@@ -90,6 +119,7 @@ impl Server {
             app,
             folder,
             client,
+            certificate: [certificate, key],
         }
     }
 
@@ -333,8 +363,6 @@ impl Lab<'_> {
                 && computer["applied_version"] == computer["current_version"]
         })
         .await;
-        // The driver is told within a fraction of a second of the check-in.
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     pub async fn unapproved(&self) -> Vec<Value> {
@@ -385,8 +413,17 @@ impl Lab<'_> {
         }
     }
 
-    /// Approves everything seen so far, by publisher where there is one.
+    /// Approves everything seen so far, by publisher where there is one. The server shows
+    /// only so many at a time.
     pub async fn approve_all(&self) {
+        const SHOWN: usize = 1000;
+        while self.unapproved().await.len() >= SHOWN {
+            self.approve_shown().await;
+        }
+        self.approve_shown().await;
+    }
+
+    async fn approve_shown(&self) {
         let mut rules: Vec<Value> = vec![];
         for file in self.unapproved().await {
             if file["denied"] == true {
@@ -497,13 +534,38 @@ impl RawComputer<'_> {
         self.send(sequence, &body, &body).await
     }
 
+    /// Asks for something where the time takes the place of the counter.
+    pub async fn call(&self, path: &str, request: &impl Serialize) -> (StatusCode, Value) {
+        self.call_at(path, request, Utc::now().timestamp()).await
+    }
+
+    pub async fn call_at(
+        &self,
+        path: &str,
+        request: &impl Serialize,
+        time: i64,
+    ) -> (StatusCode, Value) {
+        let body = serde_json::to_vec(request).unwrap();
+        self.send_to(path, time, &body, &body).await
+    }
+
     /// Signs one body and sends another.
     pub async fn send(&self, sequence: i64, signed: &[u8], sent: &[u8]) -> (StatusCode, Value) {
-        let message = signing_input("POST", PATH_CHECKIN, &self.id, sequence, signed);
+        self.send_to(PATH_CHECKIN, sequence, signed, sent).await
+    }
+
+    async fn send_to(
+        &self,
+        path: &str,
+        sequence: i64,
+        signed: &[u8],
+        sent: &[u8],
+    ) -> (StatusCode, Value) {
+        let message = signing_input("POST", path, &self.id, sequence, signed);
         let answer = self
             .server
             .client
-            .post(format!("{}{PATH_CHECKIN}", self.server.url))
+            .post(format!("{}{path}", self.server.url))
             .header(HEADER_DEVICE, &self.id)
             .header(HEADER_SEQUENCE, sequence)
             .header(

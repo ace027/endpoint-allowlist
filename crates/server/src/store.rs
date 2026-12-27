@@ -14,6 +14,7 @@ use proto::{
     network::NetworkRule,
     policy::{Action, Bundle, File, Match, Mode, Rule, SCHEMA},
     random_hex,
+    remote::RemoteRule,
     sign::{Envelope, PrivateKey, Purpose},
     storage::StorageRule,
     web::WebRule,
@@ -40,7 +41,13 @@ pub struct Store {
     pub db: PgPool,
     pub key: PrivateKey,
     /// Published policies never change, so they can be cached without expiry.
-    policies: Mutex<HashMap<(String, i64), Arc<Envelope>>>,
+    policies: Mutex<HashMap<(String, i64), Arc<Published>>>,
+}
+
+struct Published {
+    envelope: Envelope,
+    /// Only if it has rules that are for a single computer.
+    split: Option<Bundle>,
 }
 
 pub fn new_id(prefix: &str) -> String {
@@ -112,8 +119,8 @@ impl Access {
     }
 }
 
-/// What a group can have besides rules: fences, and storage, network, elevation and
-/// web rules. They are kept in the same way, each in tables of their own.
+/// What a group can have besides rules: fences, and storage, network, elevation, web
+/// and remote access rules. They are kept in the same way, each in tables of their own.
 pub trait Limit: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static {
     const TABLE: &str;
     /// Where the things it refused or allowed are, and the column there that names it.
@@ -213,6 +220,24 @@ impl Limit for WebRule {
     }
 }
 
+impl Limit for RemoteRule {
+    const TABLE: &str = "remote_rules";
+    const EVENTS: (&str, &str) = ("remote_events", "rule_id");
+    const KIND: &str = "remote";
+    const WORD: &str = "remote access rule";
+    const KEEP: &str = "1 year";
+    const LAB_ONLY: bool = true;
+
+    fn prepare(&mut self, id: &str) -> anyhow::Result<()> {
+        self.id = id.into();
+        self.validate()
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// Gives it an id, and leaves the rest to do: an entry in the audit log and a new
 /// version of the policy.
 async fn insert_limit<L: Limit>(
@@ -226,7 +251,7 @@ async fn insert_limit<L: Limit>(
     limit.prepare(&id).map_err(|error| bad(error.to_string()))?;
     if L::LAB_ONLY && !locked.lab {
         return Err(bad(format!(
-            "in this version only a lab group can have an {}",
+            "in this version only lab groups can have {}s",
             L::WORD
         )));
     }
@@ -270,6 +295,20 @@ async fn restore<L: Limit>(db: &mut PgConnection, group: &str, ids: Vec<&String>
         "UPDATE {} SET revoked_at =
            CASE WHEN id = ANY($2) THEN NULL ELSE coalesce(revoked_at, now()) END
          WHERE group_id=$1",
+        L::TABLE
+    ))
+    .bind(group)
+    .bind(ids)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Takes away what the group did not have back then, and gives nothing back.
+async fn withdraw<L: Limit>(db: &mut PgConnection, group: &str, ids: Vec<&String>) -> Result<()> {
+    sqlx::query(&format!(
+        "UPDATE {} SET revoked_at=now()
+         WHERE group_id=$1 AND revoked_at IS NULL AND id <> ALL($2)",
         L::TABLE
     ))
     .bind(group)
@@ -512,6 +551,12 @@ impl Store {
         .bind(group)
         .fetch_all(&mut *db)
         .await?;
+        let remote: Vec<(Json<RemoteRule>,)> = sqlx::query_as(
+            "SELECT body FROM remote_rules WHERE group_id=$1 AND revoked_at IS NULL ORDER BY id",
+        )
+        .bind(group)
+        .fetch_all(&mut *db)
+        .await?;
         let bundle = Bundle {
             schema: SCHEMA,
             group_id: group.into(),
@@ -526,6 +571,7 @@ impl Store {
             network: network.into_iter().map(|(rule,)| rule.0).collect(),
             elevation: elevation.into_iter().map(|(rule,)| rule.0).collect(),
             web: web.into_iter().map(|(rule,)| rule.0).collect(),
+            remote: remote.into_iter().map(|(rule,)| rule.0).collect(),
         };
         let envelope = self.key.sign_policy(serde_json::to_vec(&bundle)?)?;
         // Read it back the way an agent will, so a policy that agents would
@@ -551,13 +597,32 @@ impl Store {
             actor,
             "policy.publish",
             group,
-            json!({"version": version, "mode": mode, "protect": protect, "macros_off": macros_off, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "storage": bundle.storage.len(), "network": bundle.network.len(), "elevation": bundle.elevation.len(), "web": bundle.web.len(), "reason": reason}),
+            json!({"version": version, "mode": mode, "protect": protect, "macros_off": macros_off, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "storage": bundle.storage.len(), "network": bundle.network.len(), "elevation": bundle.elevation.len(), "web": bundle.web.len(), "remote": bundle.remote.len(), "reason": reason}),
         )
         .await?;
         Ok(())
     }
 
-    pub async fn envelope(&self, group: &str, version: i64) -> Result<Arc<Envelope>> {
+    /// The policy for one computer. The rules for other single computers are left out,
+    /// so that nobody can read there who has administrator rights where.
+    pub async fn policy_for(&self, group: &str, version: i64, device: &str) -> Result<Envelope> {
+        let published = self.published(group, version).await?;
+        let Some(all) = &published.split else {
+            return Ok(published.envelope.clone());
+        };
+        let mut own = all.clone();
+        own.elevation
+            .retain(|rule| rule.computer.as_deref().is_none_or(|only| only == device));
+        Ok(self.key.sign_policy(serde_json::to_vec(&own)?)?)
+    }
+
+    /// Everything the group's policy says.
+    pub async fn bundle(&self, group: &str, version: i64) -> Result<Bundle> {
+        let published = self.published(group, version).await?;
+        Ok(self.key.public().open_policy(&published.envelope)?)
+    }
+
+    async fn published(&self, group: &str, version: i64) -> Result<Arc<Published>> {
         let key = (group.to_owned(), version);
         if let Some(found) = self.policies.lock().expect("not poisoned").get(&key) {
             return Ok(found.clone());
@@ -568,13 +633,19 @@ impl Store {
                 .bind(version)
                 .fetch_one(&self.db)
                 .await?;
-        let envelope = Arc::new(envelope.0);
+        let envelope = envelope.0;
+        let bundle: Bundle = serde_json::from_slice(&envelope.payload)?;
+        let single = bundle.elevation.iter().any(|rule| rule.computer.is_some());
+        let published = Arc::new(Published {
+            envelope,
+            split: single.then_some(bundle),
+        });
         let mut policies = self.policies.lock().expect("not poisoned");
         if policies.len() >= CACHED_POLICIES {
             policies.clear();
         }
-        policies.insert(key, envelope.clone());
-        Ok(envelope)
+        policies.insert(key, published.clone());
+        Ok(published)
     }
 
     pub async fn set_mode(&self, actor: &str, group: &str, mode: Mode) -> Result<()> {
@@ -812,6 +883,7 @@ impl Store {
             (NetworkRule::EVENTS, NetworkRule::KEEP),
             (ElevationRule::EVENTS, ElevationRule::KEEP),
             (WebRule::EVENTS, WebRule::KEEP),
+            (RemoteRule::EVENTS, RemoteRule::KEEP),
         ] {
             sqlx::query(&format!(
                 "DELETE FROM {events} WHERE last_seen < now() - interval '{keep}'"
@@ -825,7 +897,7 @@ impl Store {
     /// Republishes an older rule set under a new, higher version, because agents
     /// refuse to go back to a lower one. It never makes a group stricter than it
     /// is now: people roll back in a hurry, and that must not start blocking.
-    /// Nor does it give back administrator rights that were taken away.
+    /// Nor does it give back administrator rights or remote access that were taken away.
     pub async fn rollback(&self, actor: &str, group: &str, version: i64) -> Result<()> {
         let mut tx = self.db.begin().await?;
         let now = lock_group(&mut tx, group).await?;
@@ -871,19 +943,18 @@ impl Store {
             old.web.iter().map(|rule| &rule.id).collect(),
         )
         .await?;
-        // Administrator rights that somebody took away stay away.
-        sqlx::query(
-            "UPDATE elevation_rules SET revoked_at=now()
-             WHERE group_id=$1 AND revoked_at IS NULL AND id <> ALL($2)",
+        // Rights and ways in that somebody took away stay away.
+        withdraw::<ElevationRule>(
+            &mut tx,
+            group,
+            old.elevation.iter().map(|rule| &rule.id).collect(),
         )
-        .bind(group)
-        .bind(
-            old.elevation
-                .iter()
-                .map(|rule| &rule.id)
-                .collect::<Vec<_>>(),
+        .await?;
+        withdraw::<RemoteRule>(
+            &mut tx,
+            group,
+            old.remote.iter().map(|rule| &rule.id).collect(),
         )
-        .execute(&mut *tx)
         .await?;
         let mode = now.mode.min(old.mode);
         sqlx::query("UPDATE groups SET mode=$2 WHERE id=$1")

@@ -14,15 +14,19 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use driver_abi::{
-    ABI_VERSION, ASK_KEY, Command, FLAG_FILE_INDEX, MAX_PROCESSES, MODE_ENFORCE, MODE_MONITOR,
-    OPEN_READ, OPEN_SHARE, OPEN_WRITE, Process as Entry, Range,
+    ABI_VERSION, ASK_KEY, ASK_PROCESS, Command, FLAG_FILE_INDEX, HOST_JAVA, HOST_JAVA_CONSOLE,
+    HOST_JAVA_TOOL, HOST_OTHER_LANGUAGE, MAX_PROCESSES, MODE_ENFORCE, MODE_MONITOR, OPEN_READ,
+    OPEN_SHARE, OPEN_WRITE, Process as Entry, Range,
 };
 use proto::{
     fence::{Deed, Fence, Identity, MAX_FENCES},
@@ -34,8 +38,9 @@ use windows_sys::Win32::{
     Storage::FileSystem::QueryDosDeviceW,
     System::{
         Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
+            CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW,
+            PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPMODULE,
+            TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
         },
         Threading::{
             GetProcessTimes, OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -52,7 +57,7 @@ use crate::{
     commands,
     judge::Judge,
     names::{self, Drives},
-    os,
+    os, other,
     run::{Shared, lock, log},
     version,
 };
@@ -125,6 +130,10 @@ impl Image {
 pub struct Process {
     /// Its own program, and then the others that led to it, each once.
     images: Vec<Arc<Image>>,
+    /// The command line, if it started while this agent was there.
+    command: Option<Vec<u16>>,
+    /// The kinds of host that it became by loading a library.
+    loaded: AtomicU32,
     since: Instant,
 }
 
@@ -139,11 +148,23 @@ impl Process {
         }
         Self {
             images,
+            command: None,
+            loaded: AtomicU32::new(0),
             since: Instant::now(),
         }
     }
 
     pub fn host(&self) -> u32 {
+        const JAVA: u32 = HOST_JAVA | HOST_JAVA_CONSOLE;
+        let named = self.named_host();
+        let loaded = self.loaded.load(Ordering::SeqCst);
+        // These have rules of their own.
+        let known = if named & JAVA == 0 { 0 } else { HOST_JAVA_TOOL };
+        named | loaded & !known
+    }
+
+    /// The same without what it has loaded, which is what its start was judged by.
+    fn named_host(&self) -> u32 {
         commands::host(&self.images[0].name)
     }
 
@@ -282,6 +303,30 @@ impl Table {
         self.get(process).map(|process| process.host())
     }
 
+    /// The names of the program of this process: the one that its maker gave it, and the
+    /// one of its file.
+    pub fn names(&self, process: u64) -> [String; 2] {
+        self.get(process).map_or_else(Default::default, |process| {
+            let own = &process.images[0];
+            let file = own.path.file_name().unwrap_or_default();
+            [own.name.clone(), file.to_string_lossy().into()]
+        })
+    }
+
+    /// The process loads the library of a language now, so it becomes this kind of host.
+    /// Returns what it is altogether, and its command line unless that was judged at its start.
+    pub fn loads(&self, process: u64, kind: u32) -> (u32, Option<Vec<u16>>) {
+        // Locked, so that nothing older reaches the driver after the answer.
+        let processes = lock(&self.processes);
+        processes.get(&process).map_or((kind, None), |process| {
+            process.loaded.fetch_or(kind, Ordering::SeqCst);
+            let host = process.host();
+            // It can try again after a refusal, so what happened before does not count.
+            let is_new = host & kind & !process.named_host() != 0;
+            (host, process.command.clone().filter(|_| is_new))
+        })
+    }
+
     /// Looks at everything that runs already. The driver tells about the rest.
     pub fn find_running(&self) {
         lock(&self.processes).clear();
@@ -297,7 +342,8 @@ impl Table {
             let index = open_for(id, &path).ok().and_then(|file| file_index(&file));
             // Older ones come first, so a parent that is not there yet is not the
             // real one but has only been given its number.
-            let process = Process::new(Image::new(path, id, index), &[self.get(parent)]);
+            let mut process = Process::new(Image::new(path, id, index), &[self.get(parent)]);
+            process.loaded = loaded(id).into();
             lock(&self.processes).entry(id).or_insert(Arc::new(process));
         }
     }
@@ -356,7 +402,14 @@ impl Table {
         }
         // Whoever starts a program can say that somebody else is its parent.
         let others = [self.get(request.other), self.get(request.parent)];
-        let process = Arc::new(Process::new(own, &others));
+        let mut process = Process::new(own, &others);
+        process.command = question.command.clone();
+        if request.ask == ASK_PROCESS {
+            let known = self.get(request.process_id);
+            let before = known.map_or(0, |known| known.loaded.load(Ordering::SeqCst));
+            process.loaded = (before | loaded(request.process_id)).into();
+        }
+        let process = Arc::new(process);
         lock(&self.processes).insert(request.process_id, process.clone());
         process
     }
@@ -668,6 +721,46 @@ fn running() -> Vec<(u64, u64)> {
         }
     }
     found
+}
+
+/// The kind of host that a program becomes when it loads this library, or zero. `recorded`
+/// is the name that its maker gave it.
+pub fn language(file: &str, recorded: &str) -> u32 {
+    const JAVA: &str = "jvm.dll";
+    if file.eq_ignore_ascii_case(JAVA) || recorded.eq_ignore_ascii_case(JAVA) {
+        HOST_JAVA_TOOL
+    } else if other::is_library(file) {
+        HOST_OTHER_LANGUAGE
+    } else {
+        0
+    }
+}
+
+/// The kinds of host that the process is because of the libraries it has loaded.
+fn loaded(process: u64) -> u32 {
+    let mut kinds = 0;
+    // SAFETY: the snapshot is owned here, and the entry knows its own size.
+    unsafe {
+        let which = TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32;
+        let snapshot = CreateToolhelp32Snapshot(which, process as u32);
+        if snapshot == INVALID_HANDLE_VALUE {
+            // A process of the kernel, a protected one, or one that is gone.
+            return 0;
+        }
+        let snapshot = OwnedHandle::from_raw_handle(snapshot);
+        let mut entry = MODULEENTRY32W {
+            dwSize: size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Module32FirstW(snapshot.as_raw_handle(), &mut entry);
+        while more != 0 {
+            let length = entry.szModule.iter().position(|unit| *unit == 0);
+            let name = &entry.szModule[..length.unwrap_or(entry.szModule.len())];
+            kinds |= language(&String::from_utf16_lossy(name), "");
+            more = Module32NextW(snapshot.as_raw_handle(), &mut entry);
+        }
+    }
+    kinds
 }
 
 /// The program that a process runs, by the kernel's name, and when it started.

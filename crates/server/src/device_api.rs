@@ -20,7 +20,7 @@ use sqlx::{PgConnection, types::Json as Db};
 use crate::{
     App, audit, dangers,
     error::{Error, Result, bad, unauthorized},
-    sites,
+    remote, sites,
     store::{hash_secret, new_id},
 };
 
@@ -267,13 +267,26 @@ fn validate(request: &mut CheckinRequest) -> Result<()> {
     Ok(())
 }
 
-pub async fn checkin(
-    State(app): State<Arc<App>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Json<CheckinResponse>> {
+/// The computer that a request comes from.
+pub struct Caller {
+    pub device: String,
+    pub group: String,
+    pub client: String,
+    pub lab: bool,
+    pub key: Vec<u8>,
+    version: i64,
+    /// A counter for check-ins, and the time for everything else.
+    pub sequence: i64,
+}
+
+/// Finds out who asks. Nothing in the body may be read before.
+pub async fn recognize(
+    app: &App,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Caller> {
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
     let device = header(HEADER_DEVICE).ok_or_else(unknown_computer)?;
     let sequence: i64 = header(HEADER_SEQUENCE)
@@ -284,19 +297,46 @@ pub async fn checkin(
         .and_then(|text| BASE64_STANDARD.decode(text).ok())
         .ok_or_else(unknown_computer)?;
 
-    let row: Option<(Vec<u8>, String, String, i64)> = sqlx::query_as(
-        "SELECT d.public_key, d.group_id, g.client_id, g.current_version
+    let row: Option<(Vec<u8>, String, String, bool, i64)> = sqlx::query_as(
+        "SELECT d.public_key, d.group_id, g.client_id, d.lab, g.current_version
          FROM devices d JOIN groups g ON g.id = d.group_id
          WHERE d.id=$1 AND d.revoked_at IS NULL",
     )
     .bind(device)
     .fetch_optional(&app.store.db)
     .await?;
-    let (public_key, group, client, version) = row.ok_or_else(unknown_computer)?;
-    let message = signing_input(method.as_str(), uri.path(), device, sequence, &body);
-    if !PublicKey::from_der(&public_key)?.verify_request(&message, &signature) {
+    let (key, group, client, lab, version) = row.ok_or_else(unknown_computer)?;
+    let message = signing_input(method.as_str(), uri.path(), device, sequence, body);
+    if !PublicKey::from_der(&key)?.verify_request(&message, &signature) {
         return Err(unknown_computer());
     }
+    Ok(Caller {
+        device: device.into(),
+        group,
+        client,
+        lab,
+        key,
+        version,
+        sequence,
+    })
+}
+
+pub async fn checkin(
+    State(app): State<Arc<App>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<CheckinResponse>> {
+    let Caller {
+        device,
+        group,
+        client,
+        version,
+        sequence,
+        ..
+    } = &recognize(&app, &method, &uri, &headers, &body).await?;
+    let (version, sequence) = (*version, *sequence);
 
     // Nothing in the body is read until the signature has been checked.
     let mut request: CheckinRequest =
@@ -308,7 +348,9 @@ pub async fn checkin(
     // request cannot both pass, even on different servers.
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE devices SET seq=$2, last_seen=now(), agent_version=$3, applied_version=$4,
-           applied_mode=$5, driver=$6, last_error=$7, protection=$8
+           applied_mode=$5, driver=$6, last_error=$7, protection=$8,
+           problem=CASE WHEN $7 = '' THEN problem ELSE $7 END,
+           problem_at=CASE WHEN $7 = '' THEN problem_at ELSE now() END
          WHERE id=$1 AND seq < $2 AND revoked_at IS NULL RETURNING batch_seq",
     )
     .bind(device)
@@ -341,13 +383,13 @@ pub async fn checkin(
         && request.browsed.is_empty()
         && request.visited.is_empty();
     if !empty && request.batch_seq > last_batch {
-        save_events(&mut tx, device, &client, &group, &request.events).await?;
-        save_fenced(&mut tx, device, &group, &request.fenced).await?;
-        save_stored(&mut tx, device, &group, &request.stored).await?;
-        save_connected(&mut tx, device, &group, &request.connected).await?;
-        save_elevated(&mut tx, device, &group, &request.elevated).await?;
-        sites::save_browsed(&mut tx, device, &group, &request.browsed).await?;
-        sites::save_visited(&mut tx, device, &group, &request.visited).await?;
+        save_events(&mut tx, device, client, group, &request.events).await?;
+        save_fenced(&mut tx, device, group, &request.fenced).await?;
+        save_stored(&mut tx, device, group, &request.stored).await?;
+        save_connected(&mut tx, device, group, &request.connected).await?;
+        save_elevated(&mut tx, device, group, &request.elevated).await?;
+        sites::save_browsed(&mut tx, device, group, &request.browsed).await?;
+        sites::save_visited(&mut tx, device, group, &request.visited).await?;
         sqlx::query("UPDATE devices SET batch_seq=$2 WHERE id=$1")
             .bind(device)
             .bind(request.batch_seq)
@@ -362,7 +404,7 @@ pub async fn checkin(
         )
         .bind(device)
         .bind(&item.id)
-        .bind(&group)
+        .bind(group)
         .bind(Db(&item.file))
         .bind(&item.path)
         .bind(&item.user)
@@ -391,7 +433,7 @@ pub async fn checkin(
     let sorted = sites::categories(
         &app.store.db,
         device,
-        &client,
+        client,
         &request.sites,
         app.sites_per_client,
     )
@@ -400,16 +442,18 @@ pub async fn checkin(
         Some(seen) => dangers::changes(&app.store.db, seen).await?,
         None => None,
     };
+    let gateway = remote::is_gateway(&app.store.db, device, client).await?;
     let policy = if request.applied_version == version {
         None
     } else {
-        Some(app.store.envelope(&group, version).await?.as_ref().clone())
+        Some(app.store.policy_for(group, version, device).await?)
     };
     Ok(Json(CheckinResponse {
         policy,
         requests: decided,
         sites: sorted,
         dangers,
+        gateway,
         poll_seconds: app.poll_seconds,
     }))
 }

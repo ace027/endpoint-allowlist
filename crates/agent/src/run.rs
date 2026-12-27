@@ -57,6 +57,8 @@ pub struct Driver {
     pub connected: bool,
     pub blocking: bool,
     pub protecting: bool,
+    /// Of the policy that it has.
+    pub version: i64,
 }
 
 #[cfg(windows)]
@@ -94,7 +96,6 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    #[cfg(windows)]
     pub fn judge(&self) -> Arc<Judge> {
         self.judge
             .read()
@@ -130,7 +131,8 @@ impl Shared {
     pub fn cannot_check(&self, what: String) {
         const MAX: usize = 1000;
         let mut unreadable = lock(&self.unreadable);
-        if unreadable.len() < MAX {
+        // Some programs try again every second.
+        if unreadable.len() < MAX && !unreadable.contains(&what) {
             log(format!("cannot check {what}"));
             unreadable.push(what);
         }
@@ -175,8 +177,15 @@ impl Shared {
         } else {
             ("", "")
         };
+        // It can take a while until the driver knows every program that runs.
+        let policy = self
+            .judge()
+            .policy
+            .as_ref()
+            .map_or(0, |policy| policy.version);
+        let changing = driver.connected && driver.version != policy;
         Report {
-            driver: state.into(),
+            driver: format!("{state}{}", if changing { ", changing" } else { "" }),
             protection: protection.into(),
             error,
             #[cfg(windows)]
@@ -305,6 +314,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
     });
     let watcher = shared.clone();
     thread::spawn(move || watch_policy(&watcher));
+    let leading = shared.clone();
+    thread::spawn(move || crate::remote::run(&leading));
     #[cfg(windows)]
     {
         let guard = shared.clone();

@@ -7,7 +7,7 @@
 
 use std::{fs, path::Path, process::Command};
 
-use e2e::{Lab, Server, program, shell::PATIENCE};
+use e2e::{Lab, Server, program, shell::PATIENCE, until};
 
 const WORKED: Option<i32> = Some(0);
 const REFUSED: Option<i32> = Some(5);
@@ -75,5 +75,12 @@ async fn the_library_that_runs_macros_is_refused() {
     admin.macros(&lab.group, true).await;
     lab.settled("blocking").await;
     loads(&engine, REFUSED);
+
+    let refused = format!("groups/{}/macros-refused", lab.group);
+    until("the server knows of both refusals", PATIENCE, async || {
+        let refused = admin.get(&refused).await;
+        refused["devices"] == 1 && refused["times"] == 2
+    })
+    .await;
     drop(running);
 }

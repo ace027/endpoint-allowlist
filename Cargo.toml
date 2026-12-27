@@ -18,6 +18,7 @@ driver-abi = { path = "crates/driver-abi" }
 hex = "0.4"
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
 proto = { path = "crates/proto" }
+relay = { path = "crates/relay" }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -136,18 +136,32 @@ pub const HOST_HTML_APPLICATION: u32 = 8;
 pub const HOST_PYTHON: u32 = 16;
 pub const HOST_NODE: u32 = 32;
 pub const HOST_JAVA: u32 = 64;
-/// Java's tools that load classes from places somebody names, such as the compiler.
+/// Any other program with Java inside, such as the compiler. The agent finds out when the
+/// program loads Java's library.
 pub const HOST_JAVA_TOOL: u32 = 128;
 /// Java's own programs that run what somebody types.
 pub const HOST_JAVA_CONSOLE: u32 = 256;
+/// Windows Installer. Its packages can hold scripts and commands.
+pub const HOST_INSTALLER: u32 = 512;
+/// Windows' management console. Its files can hold scripts.
+pub const HOST_MANAGEMENT: u32 = 1024;
+/// Programs for other languages, such as Ruby, Perl and PHP.
+pub const HOST_OTHER_LANGUAGE: u32 = 2048;
 /// These also run files whose name does not tell.
-pub const HOSTS_ANY_NAME: u32 = HOST_PYTHON | HOST_JAVA | HOST_JAVA_TOOL | HOST_JAVA_CONSOLE;
+pub const HOSTS_ANY_NAME: u32 =
+    HOST_PYTHON | HOST_JAVA | HOST_JAVA_TOOL | HOST_JAVA_CONSOLE | HOST_INSTALLER | HOST_MANAGEMENT;
+/// Not a host. In the answer to [`ASK_CODE`] and [`ASK_SCRIPT`] it says that the answer
+/// holds for this process only, so the driver has to ask every time.
+pub const ASK_AGAIN: u32 = 1 << 31;
 
 const HTML: u32 = HOST_HTML_APPLICATION;
 const SCRIPT: u32 = HOST_SCRIPT_HOST | HOST_HTML_APPLICATION;
+const OTHER: u32 = HOST_OTHER_LANGUAGE;
+/// Bun and Deno run these too.
+const NODE: u32 = HOST_NODE | OTHER;
 
 /// The endings of the files that each host runs, in lower case.
-const SCRIPTS: [(&str, u32); 38] = [
+const SCRIPTS: [(&str, u32); 62] = [
     ("bat", HOST_COMMAND_PROMPT),
     ("cmd", HOST_COMMAND_PROMPT),
     ("ps1", HOST_POWERSHELL),
@@ -160,7 +174,7 @@ const SCRIPTS: [(&str, u32); 38] = [
     ("psrc", HOST_POWERSHELL),
     ("vbs", SCRIPT),
     ("vbe", SCRIPT),
-    ("js", SCRIPT | HOST_NODE),
+    ("js", SCRIPT | NODE),
     ("jse", SCRIPT),
     ("wsf", SCRIPT),
     ("wsh", SCRIPT),
@@ -183,12 +197,37 @@ const SCRIPTS: [(&str, u32); 38] = [
     ("egg", HOST_PYTHON),
     ("whl", HOST_PYTHON),
     ("exe", HOST_PYTHON),
-    ("mjs", HOST_NODE),
-    ("cjs", HOST_NODE),
-    ("ts", HOST_NODE),
-    ("mts", HOST_NODE),
-    ("cts", HOST_NODE),
-    ("wasm", HOST_NODE),
+    ("mjs", NODE),
+    ("cjs", NODE),
+    ("ts", NODE),
+    ("mts", NODE),
+    ("cts", NODE),
+    ("wasm", NODE),
+    ("jsx", OTHER),
+    ("tsx", OTHER),
+    ("rb", OTHER),
+    ("rbw", OTHER),
+    ("ru", OTHER),
+    ("gemspec", OTHER),
+    ("pl", OTHER),
+    ("pm", OTHER),
+    ("ph", OTHER),
+    ("al", OTHER),
+    ("php", OTHER),
+    ("phtml", OTHER),
+    ("phar", OTHER),
+    ("inc", OTHER),
+    ("lua", OTHER),
+    ("tcl", OTHER),
+    ("r", OTHER),
+    ("jl", OTHER),
+    ("ahk", OTHER),
+    ("au3", OTHER),
+    ("a3x", OTHER),
+    // Settings of PHP, R and Bun that can name a script to run first.
+    ("ini", OTHER),
+    ("rprofile", OTHER),
+    ("toml", OTHER),
     // Java compiles these on the spot.
     ("java", HOST_JAVA | HOST_JAVA_CONSOLE),
 ];
@@ -197,7 +236,8 @@ const SCRIPTS: [(&str, u32); 38] = [
 /// after a colon, for an extra data stream, and either one counts.
 ///
 /// Node runs files without an ending too, and `package.json` tells it which file to run,
-/// whatever that one is called.
+/// whatever that one is called. Below the folders where it looks for modules, the name of a
+/// module can lead to a file with any ending. Node reads those that end in `.json` as data only.
 pub fn hosts_of(name: &[u16]) -> u32 {
     const DOT: u16 = b'.' as u16;
     let is = |ending: &[u16], text: &str| {
@@ -206,9 +246,20 @@ pub fn hosts_of(name: &[u16]) -> u32 {
                 u8::try_from(*unit).is_ok_and(|u| u.eq_ignore_ascii_case(&byte))
             })
     };
-    let file = name.rsplit(|unit| *unit == u16::from(b'\\')).next();
-    file.unwrap_or(name)
-        .split(|unit| *unit == u16::from(b':'))
+    let mut parts = name.rsplit(|unit| *unit == u16::from(b'\\'));
+    let file = parts.next().unwrap_or(name);
+    // All but the first are for every script: two in the home folder, and `lib\node` in
+    // the folder of Node.
+    let mut below_node = false;
+    let module = parts.any(|folder| {
+        let found = ["node_modules", ".node_modules", ".node_libraries"]
+            .iter()
+            .any(|known| is(folder, known))
+            || below_node && is(folder, "lib");
+        below_node = is(folder, "node");
+        found
+    });
+    file.split(|unit| *unit == u16::from(b':'))
         .filter(|part| !part.is_empty())
         .map(|part| {
             if !part.contains(&DOT) || is(part, "package.json") {
@@ -216,7 +267,9 @@ pub fn hosts_of(name: &[u16]) -> u32 {
             }
             let ending = part.rsplit(|unit| *unit == DOT).next().unwrap_or(part);
             let mut known = SCRIPTS.iter().filter(|(text, _)| is(ending, text));
-            known.next().map_or(0, |(_, hosts)| *hosts)
+            let hosts = known.next().map_or(0, |(_, hosts)| *hosts);
+            let of_node = module && !is(ending, "json");
+            hosts | if of_node { HOST_NODE } else { 0 }
         })
         .fold(0, |hosts, more| hosts | more)
 }
@@ -266,7 +319,8 @@ pub struct VerdictReply {
     pub verdict: u32,
     /// The `HOST_*` value of the program, or zero for any other program. Used for
     /// [`ASK_START`] and [`ASK_PROCESS`], like the next one, and for
-    /// [`ASK_DRIVE`].
+    /// [`ASK_DRIVE`]. For [`ASK_CODE`], anything but zero means that the process becomes
+    /// this kind of host too, by loading the file. The driver asks every time then. See also [`ASK_AGAIN`].
     pub host: u32,
     /// Always zero. It fills the reply up to a multiple of eight bytes, because
     /// the agent sends it behind a header with that alignment, and the filter
@@ -491,9 +545,25 @@ mod tests {
             (r"\a\python313._pth", HOST_PYTHON),
             (r"\a.bat\b.txt", 0),
             (r"\a\bat", HOST_NODE),
-            (r"\a\b.mJs", HOST_NODE),
+            (r"\a\b.mJs", HOST_NODE | HOST_OTHER_LANGUAGE),
+            (r"\a\b.pl", HOST_OTHER_LANGUAGE),
+            (r"\b\.Rprofile", HOST_OTHER_LANGUAGE),
             (r"\a\Package.json", HOST_NODE),
             (r"\a\other.json", 0),
+            (r"\Node_Modules\socket.io", HOST_NODE),
+            (r"\node_modules\a\b.txt", HOST_NODE),
+            (r"\a\.node_modules\socket.io", HOST_NODE),
+            (r"\a\.Node_Libraries\socket.io", HOST_NODE),
+            (r"\a\Lib\Node\socket.io", HOST_NODE),
+            (r"\lib\a\node\socket.io", 0),
+            (r"\node\lib\socket.io", 0),
+            (r"\node_modules\a\b.json", 0),
+            (r"\node_modules\a\package.json", HOST_NODE),
+            (
+                r"\node_modules\a\b.vbs",
+                HOST_SCRIPT_HOST | HOST_HTML_APPLICATION | HOST_NODE,
+            ),
+            (r"\a\node_modules.txt", 0),
             (r"\a\", 0),
             (r"\a\X.java", HOST_JAVA | HOST_JAVA_CONSOLE),
             (r"\a\b.ps1x", 0),

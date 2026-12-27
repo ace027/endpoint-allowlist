@@ -17,6 +17,7 @@ use proto::{
     fence::{Deed, Fence, Identity},
     network::{Connection, Direction, NetworkRule},
     policy::{File, Mode, Rule, Signer},
+    remote::RemoteRule,
     sign::Purpose,
     storage::{Kind, StorageRule, Use},
     web::{self, Category, WebRule},
@@ -32,7 +33,7 @@ use crate::{
     dangers,
     device_api::clean,
     error::{Error, Result, bad, forbidden, missing, unauthorized},
-    rule_sets,
+    remote, rule_sets,
     sites::WAIT,
     store::{Access, Role, Scope, hash_secret, new_secret},
 };
@@ -56,6 +57,7 @@ enum Thing {
     NetworkRule,
     ElevationRule,
     WebRule,
+    RemoteRule,
     Computer,
 }
 
@@ -91,6 +93,7 @@ impl Actor {
             Thing::NetworkRule => ("network_rules", "network rule"),
             Thing::ElevationRule => ("elevation_rules", "elevation rule"),
             Thing::WebRule => ("web_rules", "web rule"),
+            Thing::RemoteRule => ("remote_rules", "remote access rule"),
             Thing::Computer => ("devices", "computer"),
         };
         let sql = match thing {
@@ -212,8 +215,15 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/groups/{id}/sites", get(list_sites))
         .route("/web/{id}/events", get(list_web_events))
         .route("/web/{id}/revoke", post(revoke_web_rule))
+        .route(
+            "/groups/{id}/remote",
+            get(list_remote_rules).post(save_remote_rule),
+        )
+        .route("/remote/{id}/events", get(list_remote_events))
+        .route("/remote/{id}/revoke", post(revoke_remote_rule))
         .route("/groups/{id}/versions", get(list_versions))
         .route("/groups/{id}/unapproved", get(list_unapproved))
+        .route("/groups/{id}/macros-refused", get(macros_refused))
         .route("/groups/{id}/mode", post(set_mode))
         .route("/groups/{id}/protect", post(set_protect))
         .route("/groups/{id}/macros", post(set_macros))
@@ -782,6 +792,41 @@ async fn list_web_events(
     Ok(Json(refused))
 }
 
+async fn list_remote_rules(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
+    list!(
+        app,
+        "SELECT r.id, r.body, r.created_by, r.created_at, d.hostname AS gateway,
+           d.revoked_at IS NULL AND d.gateway_seen > now() - interval '5 minutes'
+             AND d.gateway_relays <> '{}' AS ready
+         FROM remote_rules r LEFT JOIN devices d ON d.id = r.body->>'gateway'
+         WHERE r.group_id = $1 AND r.revoked_at IS NULL ORDER BY r.body->>'name', r.id",
+        group
+    )
+}
+
+/// Who connected under a remote access rule, or asked to.
+async fn list_remote_events(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    actor.on(&app, Thing::RemoteRule, &id, Role::Viewer).await?;
+    list!(
+        app,
+        "SELECT e.person, e.sid, e.program, d.hostname, e.host, e.port, e.refused, e.asked_at,
+           e.opened_at, e.ended_at, e.sent, e.received,
+           e.ended_at IS NULL AND e.last_seen < now() - interval '5 minutes' AS lost
+         FROM remote_events e JOIN devices d ON d.id = e.device_id
+         WHERE e.rule_id = $1 ORDER BY e.asked_at DESC, e.id LIMIT 1000",
+        id
+    )
+}
+
 async fn list_versions(
     State(app): Shared,
     actor: Actor,
@@ -809,7 +854,7 @@ async fn list_devices(
     list!(
         app,
         "SELECT d.id, d.hostname, d.platform, d.lab, d.agent_version, d.applied_version,
-           d.applied_mode, d.driver, d.protection, d.last_error, d.duplicate_at, d.last_seen, d.revoked_at,
+           d.applied_mode, d.driver, d.protection, d.last_error, d.problem, d.problem_at, d.duplicate_at, d.last_seen, d.revoked_at,
            g.name AS group_name, g.current_version, g.client_id, c.name AS client_name
          FROM devices d JOIN groups g ON g.id = d.group_id JOIN clients c ON c.id = g.client_id
          WHERE d.id > $1 AND ($2 = '' OR d.group_id = $2)
@@ -922,8 +967,7 @@ async fn list_unapproved(
         .fetch_optional(&app.store.db)
         .await?;
     let (version,) = row.ok_or_else(|| missing("no such group"))?;
-    let envelope = app.store.envelope(&group, version).await?;
-    let bundle = app.store.key.public().open_policy(&envelope)?;
+    let bundle = app.store.bundle(&group, version).await?;
     let mut files: Vec<Unapproved> = sqlx::query_as(
         "SELECT f.sha256, f.name, f.signers, min(o.path) AS path, count(DISTINCT o.device_id) AS devices,
            sum(o.count)::bigint AS runs, max(o.last_seen) AS last_seen
@@ -949,6 +993,34 @@ async fn list_unapproved(
     });
     files.truncate(1000);
     Ok(Json(files))
+}
+
+#[derive(Serialize, FromRow)]
+struct MacrosRefused {
+    devices: i64,
+    times: i64,
+    last_seen: Option<DateTime<Utc>>,
+}
+
+/// How often computers refused the library that runs Office macros. The agent counts a
+/// file as that library by its name or by the one its maker recorded, and so does this.
+async fn macros_refused(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+) -> Result<Json<MacrosRefused>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
+    let refused = sqlx::query_as(
+        r"SELECT count(DISTINCT o.device_id) AS devices,
+           coalesce(sum(o.count), 0)::bigint AS times, max(o.last_seen) AS last_seen
+         FROM observations o JOIN files f ON f.id = o.file_id
+         WHERE o.group_id = $1 AND o.outcome = 'blocked'
+           AND (lower(f.name) = 'vbe7.dll' OR lower(o.path) LIKE '%\\vbe7.dll')",
+    )
+    .bind(&group)
+    .fetch_one(&app.store.db)
+    .await?;
+    Ok(Json(refused))
 }
 
 // ---- changes ----
@@ -1272,6 +1344,29 @@ async fn save_web_rule(
     Ok(Json(json!({"id": id})))
 }
 
+#[derive(Deserialize)]
+struct NewRemoteRule {
+    rule: RemoteRule,
+    /// The rule that this one takes the place of.
+    replaces: Option<String>,
+}
+
+/// These rules open a way into the network, so approvers cannot make them.
+async fn save_remote_rule(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+    Json(input): Json<NewRemoteRule>,
+) -> Result<Json<Value>> {
+    let actor = actor.on(&app, Thing::Group, &group, Role::Admin).await?;
+    remote::check_rule(&app, &group, &input.rule).await?;
+    let id = app
+        .store
+        .save_limit(actor, &group, input.rule, input.replaces.as_deref())
+        .await?;
+    Ok(Json(json!({"id": id})))
+}
+
 async fn revoke_fence(
     State(app): Shared,
     actor: Actor,
@@ -1325,6 +1420,18 @@ async fn revoke_web_rule(
 ) -> Result<Json<Value>> {
     let actor = actor.on(&app, Thing::WebRule, &id, Role::Approver).await?;
     app.store.revoke_limit::<WebRule>(actor, &id).await?;
+    Ok(done())
+}
+
+async fn revoke_remote_rule(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let actor = actor
+        .on(&app, Thing::RemoteRule, &id, Role::Approver)
+        .await?;
+    app.store.revoke_limit::<RemoteRule>(actor, &id).await?;
     Ok(done())
 }
 

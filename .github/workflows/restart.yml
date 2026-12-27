@@ -1,9 +1,16 @@
 name: Restart
 # Windows machines cost money, so this runs only when somebody starts it. The README
 # tells when that is needed.
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "restart, or update to install Microsoft's updates (takes an hour or more)"
+        type: choice
+        options: [restart, update]
+        default: restart
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.test }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -39,7 +46,7 @@ jobs:
   restart:
     needs: windows-files
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.test == 'update' && 240 || 60 }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
@@ -69,7 +76,7 @@ jobs:
           ALLOWLIST_VM: ${{ runner.temp }}/vm
           ALLOWLIST_WINDOWS_FILES: ${{ github.workspace }}/files
           DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
-        run: cargo test --locked -p e2e --test restart -- --ignored --nocapture
+        run: cargo test --locked -p e2e --test ${{ inputs.test }} -- --ignored --nocapture
       - name: Show what went wrong
         if: failure()
         run: |
