@@ -54,12 +54,13 @@ impl<T> Table<T> {
         }
     }
 
-    pub fn change(&self, change: impl FnOnce(&mut T)) {
+    pub fn change<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: the lock is held for writing around the one use of the value.
         unsafe {
             let level = ExAcquireSpinLockExclusive(self.lock.get());
-            change(&mut *self.value.get());
+            let result = change(&mut *self.value.get());
             ExReleaseSpinLockExclusive(self.lock.get(), level);
+            result
         }
     }
 }
@@ -79,12 +80,8 @@ static TABLE: Table<Limits> = Table::new(Limits {
 
 /// Windows wants a device to go with the callouts. Nothing can open it.
 static DEVICE: AtomicPtr<_DEVICE_OBJECT> = AtomicPtr::new(null_mut());
-static ENGINE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static CALLOUTS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
-/// Set while a command changes the connection to the network filter.
-static BUSY: AtomicBool = AtomicBool::new(false);
 
-const fn guid(first: u32, second: u16, third: u16, rest: [u8; 8]) -> GUID {
+pub const fn guid(first: u32, second: u16, third: u16, rest: [u8; 8]) -> GUID {
     GUID {
         Data1: first,
         Data2: second,
@@ -93,55 +90,104 @@ const fn guid(first: u32, second: u16, third: u16, rest: [u8; 8]) -> GUID {
     }
 }
 
-/// The places in the network filter where connections are allowed: outgoing and
-/// incoming, each for IPv4 and IPv6.
-const LAYERS: [GUID; 4] = [
-    guid(
-        0xc38d57d1,
-        0x05a7,
-        0x4c33,
-        [0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82],
-    ),
-    guid(
-        0x4a72393b,
-        0x319f,
-        0x44bc,
-        [0x84, 0xc3, 0xba, 0x54, 0xdc, 0xb3, 0xb6, 0xb4],
-    ),
-    guid(
-        0xe1cd9fe7,
-        0xf4b5,
-        0x4273,
-        [0x96, 0xc0, 0x59, 0x2e, 0x48, 0x7b, 0x86, 0x50],
-    ),
-    guid(
-        0xa3b42c97,
-        0x9f04,
-        0x4672,
-        [0xb8, 0x7e, 0xce, 0xe9, 0xc4, 0x83, 0x25, 0x7f],
-    ),
-];
-
-/// This driver's own names, made at random. The last part of the first one counts
-/// the layers.
-const CALLOUT: GUID = guid(
-    0x5d1f8a52,
-    0x3c0e,
-    0x4b7e,
-    [0x9a, 0x61, 0x27, 0xd4, 0x0f, 0xb8, 0x6c, 0],
-);
-const SUBLAYER: GUID = guid(
-    0x8b0c6e17,
-    0x92da,
-    0x4f35,
-    [0xa8, 0x13, 0x5e, 0x70, 0xc9, 0x1d, 0x44, 0x2b],
-);
-
-fn callout_name(layer: usize) -> GUID {
-    let mut name = CALLOUT;
-    name.Data4[7] = layer as u8;
-    name
+/// This driver's own names, made at random. The last part counts.
+const fn callout_name(number: u8) -> GUID {
+    let rest = [0x9a, 0x61, 0x27, 0xd4, 0x0f, 0xb8, 0x6c, number];
+    guid(0x5d1f8a52, 0x3c0e, 0x4b7e, rest)
 }
+const fn sublayer_name(number: u8) -> GUID {
+    let rest = [0xa8, 0x13, 0x5e, 0x70, 0xc9, 0x1d, 0x44, number];
+    guid(0x8b0c6e17, 0x92da, 0x4f35, rest)
+}
+
+/// One place in the network filter where Windows calls this driver.
+pub struct Place {
+    pub layer: GUID,
+    pub check: Check,
+    /// For a place that is about connections which `FwpsFlowAssociateContext0` was
+    /// called for. Runs when such a connection is over.
+    pub ended: FWPS_CALLOUT_FLOW_DELETE_NOTIFY_FN0,
+    /// Whether to call it for all other connections as well.
+    pub for_all: bool,
+    pub action: u32,
+    /// Leaves out everything without this value.
+    pub only: Option<Only>,
+}
+
+pub type Check = unsafe extern "C" fn(
+    *const FWPS_INCOMING_VALUES0,
+    *const FWPS_INCOMING_METADATA_VALUES0,
+    *mut c_void,
+    *const c_void,
+    *const FWPS_FILTER1,
+    u64,
+    *mut FWPS_CLASSIFY_OUT0,
+);
+
+#[derive(Clone, Copy)]
+pub enum Only {
+    Protocol(u8),
+    /// Of the other computer.
+    Port(u16),
+}
+
+/// A connection to the network filter, made when it is first needed.
+pub struct Hook<const N: usize> {
+    /// Keeps the names of several hooks apart.
+    first_name: u8,
+    places: [Place; N],
+    /// Ends what still keeps a callout in use.
+    let_go: fn(),
+    callouts: [AtomicU32; N],
+    engine: AtomicPtr<c_void>,
+    /// Set while a command changes the connection.
+    busy: AtomicBool,
+}
+
+const fn authorized(layer: GUID) -> Place {
+    Place {
+        layer,
+        check,
+        ended: None,
+        for_all: true,
+        // It may allow, block, or leave the decision to others.
+        action: FWP_ACTION_CALLOUT_UNKNOWN,
+        only: None,
+    }
+}
+
+/// The places where connections are allowed: outgoing and incoming, each for IPv4
+/// and IPv6.
+static HOOK: Hook<4> = Hook::new(
+    0x00,
+    [
+        authorized(guid(
+            0xc38d57d1,
+            0x05a7,
+            0x4c33,
+            [0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82],
+        )),
+        authorized(guid(
+            0x4a72393b,
+            0x319f,
+            0x44bc,
+            [0x84, 0xc3, 0xba, 0x54, 0xdc, 0xb3, 0xb6, 0xb4],
+        )),
+        authorized(guid(
+            0xe1cd9fe7,
+            0xf4b5,
+            0x4273,
+            [0x96, 0xc0, 0x59, 0x2e, 0x48, 0x7b, 0x86, 0x50],
+        )),
+        authorized(guid(
+            0xa3b42c97,
+            0x9f04,
+            0x4672,
+            [0xb8, 0x7e, 0xce, 0xe9, 0xc4, 0x83, 0x25, 0x7f],
+        )),
+    ],
+    || {},
+);
 
 /// # Safety
 /// `driver` must be this driver. Call once, from `DriverEntry`.
@@ -172,7 +218,7 @@ pub unsafe fn start(driver: PDRIVER_OBJECT) -> NTSTATUS {
 /// # Safety
 /// Call only while loading fails or while unloading.
 pub unsafe fn stop() {
-    disconnect();
+    HOOK.disconnect();
     let device = DEVICE.swap(null_mut(), SeqCst);
     if !device.is_null() {
         // SAFETY: created in `start`, and no callout uses it any more.
@@ -199,100 +245,177 @@ pub fn limit(command: &Command, ranges: impl ExactSizeIterator<Item = Range>) ->
 /// Runs `change`, and connects to the network filter if that is `needed` now.
 /// Computers without any limits never get a filter in their network.
 pub fn replace(needed: bool, change: impl FnOnce()) -> NTSTATUS {
-    if BUSY.swap(true, SeqCst) {
-        return STATUS_DEVICE_BUSY;
-    }
-    change();
-    let mut status = STATUS_SUCCESS;
-    if needed && ENGINE.load(SeqCst).is_null() {
-        status = connect();
-        if status < 0 {
-            disconnect();
-        }
-    }
-    BUSY.store(false, SeqCst);
-    status
+    HOOK.replace(needed, change)
 }
 
-/// Adds the filters. They belong to a session that ends with this driver, so
-/// nothing of them stays behind.
-fn connect() -> NTSTATUS {
-    const RPC_C_AUTHN_WINNT: u32 = 10;
-
-    let mut title: [u16; 32] = ports::utf16("Endpoint allowlist");
-    let title = title.as_mut_ptr();
-    // SAFETY: all of these C structs accept zero in every field, everything they
-    // point to outlives the calls, and Windows copies what it keeps.
+/// Lets the current thread wait. Only at the level where that is allowed.
+pub fn pause(milliseconds: i64) {
+    // SAFETY: a union of plain integers; negative means "from now".
     unsafe {
-        for (layer, id) in CALLOUTS.iter().enumerate() {
-            let mut callout: FWPS_CALLOUT1 = zeroed();
-            callout.calloutKey = callout_name(layer);
-            callout.classifyFn = Some(check);
-            callout.notifyFn = Some(changed);
-            let mut number = 0;
-            let device = DEVICE.load(SeqCst);
-            let status = FwpsCalloutRegister1(device.cast(), &callout, &mut number);
+        let mut time: LARGE_INTEGER = zeroed();
+        time.QuadPart = -milliseconds * 10_000;
+        let _ = KeDelayExecutionThread(0, 0, &mut time);
+    }
+}
+
+impl<const N: usize> Hook<N> {
+    pub const fn new(first_name: u8, places: [Place; N], let_go: fn()) -> Self {
+        Self {
+            first_name,
+            places,
+            let_go,
+            callouts: [const { AtomicU32::new(0) }; N],
+            engine: AtomicPtr::new(null_mut()),
+            busy: AtomicBool::new(false),
+        }
+    }
+
+    /// The number that Windows gave to one of the places.
+    pub fn callout(&self, place: usize) -> u32 {
+        self.callouts[place].load(SeqCst)
+    }
+
+    pub fn replace(&self, needed: bool, change: impl FnOnce()) -> NTSTATUS {
+        if self.busy.swap(true, SeqCst) {
+            return STATUS_DEVICE_BUSY;
+        }
+        change();
+        let mut status = STATUS_SUCCESS;
+        if needed && self.engine.load(SeqCst).is_null() {
+            status = self.connect();
+            if status < 0 {
+                self.disconnect();
+            }
+        }
+        self.busy.store(false, SeqCst);
+        status
+    }
+
+    /// Adds the filters. They belong to a session that ends with this driver, so
+    /// nothing of them stays behind.
+    fn connect(&self) -> NTSTATUS {
+        const RPC_C_AUTHN_WINNT: u32 = 10;
+
+        let mut title: [u16; 32] = ports::utf16("Endpoint allowlist");
+        let title = title.as_mut_ptr();
+        // SAFETY: all of these C structs accept zero in every field, everything
+        // they point to outlives the calls, and Windows copies what it keeps.
+        unsafe {
+            for ((number, place), id) in (self.first_name..).zip(&self.places).zip(&self.callouts) {
+                let mut callout: FWPS_CALLOUT1 = zeroed();
+                callout.calloutKey = callout_name(number);
+                callout.classifyFn = Some(place.check);
+                callout.notifyFn = Some(changed);
+                callout.flowDeleteFn = place.ended;
+                if !place.for_all {
+                    callout.flags = FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW;
+                }
+                let mut number = 0;
+                let device = DEVICE.load(SeqCst);
+                let status = FwpsCalloutRegister1(device.cast(), &callout, &mut number);
+                if status < 0 {
+                    return status;
+                }
+                id.store(number, SeqCst);
+            }
+
+            let mut session: FWPM_SESSION0 = zeroed();
+            session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+            session.displayData.name = title;
+            let mut engine = null_mut();
+            let status =
+                FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null_mut(), &session, &mut engine);
             if status < 0 {
                 return status;
             }
-            id.store(number, SeqCst);
-        }
+            self.engine.store(engine, SeqCst);
 
-        let mut session: FWPM_SESSION0 = zeroed();
-        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
-        session.displayData.name = title;
-        let mut engine = null_mut();
-        let status = FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null_mut(), &session, &mut engine);
-        if status < 0 {
-            return status;
+            let mut sublayer: FWPM_SUBLAYER0 = zeroed();
+            sublayer.subLayerKey = sublayer_name(self.first_name);
+            sublayer.displayData.name = title;
+            sublayer.weight = 0x8000;
+            let mut status = FwpmSubLayerAdd0(engine, &sublayer, null_mut());
+            for (number, place) in (self.first_name..).zip(&self.places) {
+                if status < 0 {
+                    break;
+                }
+                let mut callout: FWPM_CALLOUT0 = zeroed();
+                callout.calloutKey = callout_name(number);
+                callout.displayData.name = title;
+                callout.applicableLayer = place.layer;
+                status = FwpmCalloutAdd0(engine, &callout, null_mut(), null_mut());
+                if status < 0 {
+                    break;
+                }
+                let mut condition = place.only.map(Only::condition);
+                let mut filter: FWPM_FILTER0 = zeroed();
+                filter.displayData.name = title;
+                filter.layerKey = place.layer;
+                filter.subLayerKey = sublayer_name(self.first_name);
+                filter.action.type_ = place.action;
+                filter.action.__bindgen_anon_1.calloutKey = callout_name(number);
+                if let Some(condition) = &mut condition {
+                    filter.numFilterConditions = 1;
+                    filter.filterCondition = condition;
+                }
+                status = FwpmFilterAdd0(engine, &filter, null_mut(), null_mut());
+            }
+            status
         }
-        ENGINE.store(engine, SeqCst);
+    }
 
-        let mut sublayer: FWPM_SUBLAYER0 = zeroed();
-        sublayer.subLayerKey = SUBLAYER;
-        sublayer.displayData.name = title;
-        sublayer.weight = 0x8000;
-        let mut status = FwpmSubLayerAdd0(engine, &sublayer, null_mut());
-        for (layer, place) in LAYERS.iter().enumerate() {
-            if status < 0 {
-                break;
+    /// Removes the filters first, because a filter whose callout is gone blocks
+    /// everything.
+    pub fn disconnect(&self) {
+        let engine = self.engine.swap(null_mut(), SeqCst);
+        // SAFETY: both were returned by their registration, and each is used once.
+        unsafe {
+            if !engine.is_null() {
+                let _ = FwpmEngineClose0(engine);
             }
-            let mut callout: FWPM_CALLOUT0 = zeroed();
-            callout.calloutKey = callout_name(layer);
-            callout.displayData.name = title;
-            callout.applicableLayer = *place;
-            status = FwpmCalloutAdd0(engine, &callout, null_mut(), null_mut());
-            if status < 0 {
-                break;
+            for id in &self.callouts {
+                let id = id.swap(0, SeqCst);
+                // The driver must not go away before Windows has let go of it.
+                while id != 0 && FwpsCalloutUnregisterById0(id) == STATUS_DEVICE_BUSY {
+                    (self.let_go)();
+                    pause(10);
+                }
             }
-            let mut filter: FWPM_FILTER0 = zeroed();
-            filter.displayData.name = title;
-            filter.layerKey = *place;
-            filter.subLayerKey = SUBLAYER;
-            // It may allow, block, or leave the decision to others.
-            filter.action.type_ = FWP_ACTION_CALLOUT_UNKNOWN;
-            filter.action.__bindgen_anon_1.calloutKey = callout_name(layer);
-            status = FwpmFilterAdd0(engine, &filter, null_mut(), null_mut());
         }
-        status
     }
 }
 
-/// Removes the filters first, because a filter whose callout is gone blocks
-/// everything.
-fn disconnect() {
-    let engine = ENGINE.swap(null_mut(), SeqCst);
-    // SAFETY: both were returned by their registration, and each is used once.
-    unsafe {
-        if !engine.is_null() {
-            FwpmEngineClose0(engine);
-        }
-        for id in &CALLOUTS {
-            let id = id.swap(0, SeqCst);
-            if id != 0 {
-                FwpsCalloutUnregisterById0(id);
+impl Only {
+    fn condition(self) -> FWPM_FILTER_CONDITION0 {
+        const PROTOCOL: GUID = guid(
+            0x3971ef2b,
+            0x623e,
+            0x4f9a,
+            [0x8c, 0xb1, 0x6e, 0x79, 0xb8, 0x06, 0xb9, 0xa7],
+        );
+        const PORT: GUID = guid(
+            0xc35a604d,
+            0xd22b,
+            0x4e1a,
+            [0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b],
+        );
+        // SAFETY: every field of this C struct accepts zero.
+        let mut condition: FWPM_FILTER_CONDITION0 = unsafe { zeroed() };
+        condition.matchType = FWP_MATCH_TYPE_::FWP_MATCH_EQUAL;
+        let value = &mut condition.conditionValue;
+        match self {
+            Self::Protocol(protocol) => {
+                condition.fieldKey = PROTOCOL;
+                value.type_ = FWP_DATA_TYPE_::FWP_UINT8;
+                value.__bindgen_anon_1.uint8 = protocol;
+            }
+            Self::Port(port) => {
+                condition.fieldKey = PORT;
+                value.type_ = FWP_DATA_TYPE_::FWP_UINT16;
+                value.__bindgen_anon_1.uint16 = port;
             }
         }
+        condition
     }
 }
 
@@ -378,6 +501,24 @@ fn fields(layer: i32) -> Option<Fields> {
     })
 }
 
+/// An address as the agent writes it, from a value that holds an IPv6 address if it
+/// is `long`.
+///
+/// # Safety
+/// The value must be of that type.
+pub unsafe fn address(value: &FWP_VALUE0, long: bool) -> Option<[u64; 2]> {
+    // SAFETY: the caller vouches for the type.
+    unsafe {
+        if !long {
+            let number = value.__bindgen_anon_1.uint32;
+            return Some([0, 0xFFFF_0000_0000 | u64::from(number)]);
+        }
+        let bytes = value.__bindgen_anon_1.byteArray16.as_ref()?;
+        let number = u128::from_be_bytes(bytes.byteArray16);
+        Some([(number >> 64) as u64, number as u64])
+    }
+}
+
 /// Runs for each new connection, at any level up to the one where threads cannot
 /// wait.
 unsafe extern "C" fn check(
@@ -411,16 +552,8 @@ unsafe extern "C" fn check(
         };
         let value = |field: i32| &(*(*values).incomingValue.add(field as usize)).value;
         let port = value(fields.port).__bindgen_anon_1.uint16;
-        let address = if fields.long {
-            let bytes = value(fields.address).__bindgen_anon_1.byteArray16;
-            if bytes.is_null() {
-                return;
-            }
-            let number = u128::from_be_bytes((*bytes).byteArray16);
-            [(number >> 64) as u64, number as u64]
-        } else {
-            let number = value(fields.address).__bindgen_anon_1.uint32;
-            [0, 0xFFFF_0000_0000 | u64::from(number)]
+        let Some(address) = address(value(fields.address), fields.long) else {
+            return;
         };
         let mut refused = false;
         if program.fences != 0 {

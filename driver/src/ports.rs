@@ -21,7 +21,7 @@ use crate::{
     network,
     processes::{self, About},
     protect::{self, units, with_image},
-    rules, storage, test_signing_is_on,
+    rules, storage, test_signing_is_on, web,
 };
 
 const TAG: u32 = u32::from_le_bytes(*b"AlwM");
@@ -197,6 +197,7 @@ unsafe extern "C" fn agent_connected(
     // An earlier agent may have numbered its fences in another way.
     processes::forget_all();
     rules::forget();
+    web::forget();
     AGENT.store(current_process(), SeqCst);
     EPOCH.fetch_add(1, SeqCst);
     MODE.store(MODE_MONITOR, SeqCst);
@@ -240,6 +241,7 @@ unsafe extern "C" fn command_connected(
             Ok(targets) => rules::set(&command, targets),
             Err(status) => status,
         },
+        COMMAND_WEB => web::set(&command),
         // SAFETY: as above.
         COMMAND_PROCESSES => match unsafe { entries::<Process>(&command, rest, MAX_PROCESSES) } {
             Ok(entries) => {
@@ -297,7 +299,7 @@ unsafe extern "C" fn command_disconnected(cookie: PVOID) {
 }
 
 /// A zeroed question, with room for a command line, freed on drop.
-struct Message {
+pub struct Message {
     request: *mut VerdictRequest,
     length: usize,
 }
@@ -335,7 +337,7 @@ impl Message {
     /// Waits for the agent's reply. Anything but a clear "allow" from a connected
     /// agent is a "deny". The second value describes the process, if the agent
     /// replied at all.
-    fn send(self) -> (Answer, Option<About>) {
+    pub fn send(self) -> (Answer, Option<About>) {
         let mut reply = VerdictReply::default();
         let mut reply_length = size_of::<VerdictReply>() as u32;
         // SAFETY: a union of plain integers; negative means "from now".
@@ -377,41 +379,72 @@ impl Message {
     /// Hands the message to a system thread, which sends it without waiting for
     /// a reply. Safe at the level at which Windows filters the network.
     fn report(self) {
-        /// More than this many at a time are dropped.
-        const MAX_WAITING: u32 = 64;
-        const DELAYED: WORK_QUEUE_TYPE = _WORK_QUEUE_TYPE::DelayedWorkQueue;
-        if WAITING.fetch_add(1, SeqCst) >= MAX_WAITING {
-            WAITING.fetch_sub(1, SeqCst);
-            return;
-        }
         let message = ManuallyDrop::new(self);
-        // SAFETY: the item is used once and freed by the routine, or here when
-        // the routine never runs. So is the message.
-        unsafe {
-            let item = FltAllocateGenericWorkItem();
-            let status = if item.is_null() {
-                STATUS_INVALID_PARAMETER
-            } else {
-                FltQueueGenericWorkItem(
-                    item,
-                    FILTER.load(SeqCst).cast(),
-                    Some(send_report),
-                    DELAYED,
-                    message.request.cast(),
-                )
-            };
-            if status < 0 {
-                if !item.is_null() {
-                    FltFreeGenericWorkItem(item);
-                }
-                drop(ManuallyDrop::into_inner(message));
-                WAITING.fetch_sub(1, SeqCst);
-            }
+        // Freed by the routine, or here when the routine never runs.
+        if !REPORTS.add(send_report, message.request.cast()) {
+            drop(ManuallyDrop::into_inner(message));
         }
     }
 }
 
-static WAITING: AtomicU32 = AtomicU32::new(0);
+/// Work for Windows' own threads, which may wait where the network filter may not.
+pub struct Queue {
+    waiting: AtomicU32,
+    most: u32,
+}
+
+/// More than this many reports at a time are dropped.
+static REPORTS: Queue = Queue::new(64);
+
+type Routine = unsafe extern "C" fn(PFLT_GENERIC_WORKITEM, PVOID, PVOID);
+
+impl Queue {
+    pub const fn new(most: u32) -> Self {
+        Self {
+            waiting: AtomicU32::new(0),
+            most,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.waiting.load(SeqCst) == 0
+    }
+
+    /// Has a system thread run the routine, which must call [`Self::done`] at its
+    /// end. False if it will not run. Safe at the level at which Windows filters
+    /// the network.
+    pub fn add(&self, routine: Routine, context: PVOID) -> bool {
+        const DELAYED: WORK_QUEUE_TYPE = _WORK_QUEUE_TYPE::DelayedWorkQueue;
+        if self.waiting.fetch_add(1, SeqCst) >= self.most {
+            self.waiting.fetch_sub(1, SeqCst);
+            return false;
+        }
+        // SAFETY: the item is used once and freed in `done`, or here when the
+        // routine never runs.
+        let queued = unsafe {
+            let item = FltAllocateGenericWorkItem();
+            let filter = FILTER.load(SeqCst).cast();
+            let queued = !item.is_null()
+                && FltQueueGenericWorkItem(item, filter, Some(routine), DELAYED, context) >= 0;
+            if !queued && !item.is_null() {
+                FltFreeGenericWorkItem(item);
+            }
+            queued
+        };
+        if !queued {
+            self.waiting.fetch_sub(1, SeqCst);
+        }
+        queued
+    }
+
+    /// # Safety
+    /// `item` must be what the routine was called with, and not be used again.
+    pub unsafe fn done(&self, item: PFLT_GENERIC_WORKITEM) {
+        // SAFETY: allocated in `add`.
+        unsafe { FltFreeGenericWorkItem(item) };
+        self.waiting.fetch_sub(1, SeqCst);
+    }
+}
 
 unsafe extern "C" fn send_report(item: PFLT_GENERIC_WORKITEM, _filter: PVOID, request: PVOID) {
     let message = Message {
@@ -433,10 +466,9 @@ unsafe extern "C" fn send_report(item: PFLT_GENERIC_WORKITEM, _filter: PVOID, re
             null_mut(),
             &mut timeout,
         );
-        FltFreeGenericWorkItem(item);
+        drop(message);
+        REPORTS.done(item);
     }
-    drop(message);
-    WAITING.fetch_sub(1, SeqCst);
 }
 
 impl Drop for Message {
@@ -565,6 +597,14 @@ pub fn ask_deed(ask: u32, section: u32, path: Option<Path>) -> Answer {
     message.send().0
 }
 
+fn add_address(address: [u64; 2], port: u16, request: &mut VerdictRequest) {
+    request.section = u32::from(port);
+    let bytes = (u128::from(address[0]) << 64 | u128::from(address[1])).to_ne_bytes();
+    for (unit, pair) in request.path.iter_mut().zip(bytes.as_chunks().0) {
+        *unit = u16::from_ne_bytes(*pair);
+    }
+}
+
 fn report_address(
     ask: u32,
     process: usize,
@@ -574,14 +614,29 @@ fn report_address(
 ) {
     if let Some(mut message) = Message::new(ask, process, &[]) {
         let request = message.request();
-        request.section = u32::from(port);
-        let bytes = (u128::from(address[0]) << 64 | u128::from(address[1])).to_ne_bytes();
-        for (unit, pair) in request.path.iter_mut().zip(bytes.as_chunks().0) {
-            *unit = u16::from_ne_bytes(*pair);
-        }
+        add_address(address, port, request);
         add(request);
         message.report();
     }
+}
+
+/// The question which website a connection is for. `sent` has two bytes in each
+/// unit, and `length` tells how many of them count. Safe at any level at which
+/// Windows filters the network, but not to send.
+pub fn visit(
+    process: usize,
+    address: [u64; 2],
+    port: u16,
+    sent: &[u16],
+    length: usize,
+    flags: u32,
+) -> Option<Message> {
+    let mut message = Message::new(ASK_VISIT, process, sent)?;
+    let request = message.request();
+    add_address(address, port, request);
+    request.other = length as u64;
+    request.flags |= flags;
+    Some(message)
 }
 
 /// Tells the agent about a connection that a fence does not allow.

@@ -15,6 +15,7 @@ use windows_sys::Win32::{
         GetTokenInformation, LookupAccountNameW, LookupAccountSidW, PSID, TOKEN_GROUPS,
         TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
     },
+    System::SystemServices::SE_GROUP_LOGON_ID,
     System::Threading::{
         OpenProcess, OpenProcessToken, OpenThread, OpenThreadToken,
         PROCESS_QUERY_LIMITED_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
@@ -30,8 +31,13 @@ use crate::{
 /// or without administrator rights makes no difference.
 pub struct Person {
     pub sid: String,
+    /// The SID that stands for this one time that the user signed in. It opens the
+    /// user's desktop.
+    pub sign_in: Option<String>,
     groups: Vec<String>,
 }
+
+const SIGN_IN: u32 = SE_GROUP_LOGON_ID as u32;
 
 fn is_sid(text: &str) -> bool {
     text.get(..4)
@@ -57,7 +63,7 @@ impl Accounts {
             }
             let sid = find_sid(name.trim());
             if sid.is_none() && known.is_none() {
-                shared.cannot_check(format!("who {name} is, whom a storage rule names"));
+                shared.cannot_check(format!("who {name} is, whom a rule names"));
             }
             lock(&self.sids).insert(key, sid);
         }
@@ -117,8 +123,30 @@ pub fn behind(process: u64, thread: u64) -> Option<Person> {
         }
         OwnedHandle::from_raw_handle(token)
     };
-    let user = information(token.as_raw_handle(), TokenUser)?;
-    let groups = information(token.as_raw_handle(), TokenGroups)?;
+    of_token(token.as_raw_handle())
+}
+
+/// The user that a process runs as.
+pub fn of_process(process: u64) -> Option<Person> {
+    let mut token = null_mut();
+    // SAFETY: every handle is owned as soon as it is known to be good.
+    let token = unsafe {
+        let opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process as u32);
+        if opened.is_null() {
+            return None;
+        }
+        let opened = OwnedHandle::from_raw_handle(opened);
+        if OpenProcessToken(opened.as_raw_handle(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        OwnedHandle::from_raw_handle(token)
+    };
+    of_token(token.as_raw_handle())
+}
+
+pub fn of_token(token: HANDLE) -> Option<Person> {
+    let user = information(token, TokenUser)?;
+    let groups = information(token, TokenGroups)?;
     // SAFETY: Windows filled in both, and aligned buffers hold them.
     unsafe {
         let user = &*user.as_ptr().cast::<TOKEN_USER>();
@@ -128,19 +156,24 @@ pub fn behind(process: u64, thread: u64) -> Option<Person> {
         let list: &[windows_sys::Win32::Security::SID_AND_ATTRIBUTES] = list;
         Some(Person {
             sid: text(user.User.Sid)?,
+            sign_in: list
+                .iter()
+                .find(|group| group.Attributes & SIGN_IN == SIGN_IN)
+                .and_then(|group| text(group.Sid)),
             groups: list.iter().filter_map(|group| text(group.Sid)).collect(),
         })
     }
 }
 
-fn information(token: HANDLE, kind: TOKEN_INFORMATION_CLASS) -> Option<Vec<u64>> {
+pub fn information(token: HANDLE, kind: TOKEN_INFORMATION_CLASS) -> Option<Vec<u64>> {
     let mut length = 0;
     // SAFETY: the first call only asks for the length, and the buffer of the
     // second one is at least that long.
     unsafe {
         GetTokenInformation(token, kind, null_mut(), 0, &mut length);
         let mut buffer = vec![0u64; (length as usize).div_ceil(8).max(8)];
-        let size = size_of_val(&buffer[..]) as u32;
+        // Exactly that much, or Windows refuses for some kinds.
+        let size = length;
         let read =
             GetTokenInformation(token, kind, buffer.as_mut_ptr().cast(), size, &mut length) != 0;
         read.then_some(buffer)
@@ -149,7 +182,7 @@ fn information(token: HANDLE, kind: TOKEN_INFORMATION_CLASS) -> Option<Vec<u64>>
 
 /// # Safety
 /// `sid` must point to a valid SID.
-unsafe fn text(sid: PSID) -> Option<String> {
+pub unsafe fn text(sid: PSID) -> Option<String> {
     let mut found = null_mut();
     // SAFETY: the result ends in zero and is freed once.
     unsafe {

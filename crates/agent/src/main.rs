@@ -5,12 +5,16 @@
 #[cfg_attr(not(windows), expect(dead_code))]
 mod commands;
 mod events;
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+mod first;
 mod judge;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod names;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod network;
 mod os;
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+mod quic;
 mod run;
 mod state;
 mod sync;
@@ -36,7 +40,7 @@ use judge::Judge;
 use state::Agent;
 use sync::{Enrollment, Report, enroll};
 use task::Task;
-use web::{Sites, Visitor};
+use web::{Place, Sites, Visitor};
 
 /// Keeps this computer to its list of approved programs.
 #[derive(Parser)]
@@ -82,6 +86,17 @@ enum Command {
     Service,
     #[command(flatten)]
     Task(Task),
+    /// Start a program with administrator rights, or ask for them.
+    #[cfg(windows)]
+    Admin {
+        program: PathBuf,
+        /// All of the program's arguments, as one text.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        arguments: String,
+        /// Why you need it.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
     /// Lab only: start a program through the policy check, without a driver.
     Exec {
         program: PathBuf,
@@ -91,6 +106,8 @@ enum Command {
     /// Lab only: put a website through the web rules, without going there.
     Visit {
         host: String,
+        #[arg(long, default_value_t = 443)]
+        port: u16,
         /// Where the name leads.
         #[arg(long)]
         address: Option<IpAddr>,
@@ -158,8 +175,25 @@ fn execute(dir: &Path, command: Command) -> Result<ExitCode> {
         #[cfg(windows)]
         Command::Service => windows::service::run()?,
         Command::Task(task) => print!("{}", perform(dir, task.absolute()?)?),
+        #[cfg(windows)]
+        Command::Admin {
+            program,
+            arguments,
+            reason,
+        } => {
+            let question = windows::rights::Question {
+                program: std::path::absolute(program)?,
+                arguments,
+                reason,
+            };
+            print!("{}", windows::rights::ask(&question)?);
+        }
         Command::Exec { program, arguments } => return lab_exec(dir, &program, &arguments),
-        Command::Visit { host, address } => return lab_visit(dir, &host, address),
+        Command::Visit {
+            host,
+            port,
+            address,
+        } => return lab_visit(dir, &host, port, address),
         Command::Elevate {
             program,
             sid,
@@ -212,27 +246,34 @@ fn lab_exec(dir: &Path, program: &Path, arguments: &[String]) -> Result<ExitCode
 
 /// The same for websites. It knows no users, so a rule for some people counts as if
 /// it could not tell who asks.
-fn lab_visit(dir: &Path, host: &str, address: Option<IpAddr>) -> Result<ExitCode> {
+fn lab_visit(dir: &Path, host: &str, port: u16, address: Option<IpAddr>) -> Result<ExitCode> {
     ensure!(
         Agent::load(dir)?.state.lab,
         "visit only works on lab computers"
     );
     let host = proto::web::host(host).context("that is not the name of a website")?;
-    let visitor = Visitor {
-        program: std::env::current_exe()?.to_string_lossy().into_owned(),
-        person: String::new(),
-        sid: String::new(),
+    let place = Place {
+        host,
+        port,
+        address,
     };
     let judge = Judge::load(dir)?;
-    let Some(outcome) = judge.visit(&Sites::load(dir)?, &host, address, visitor, |_| None) else {
-        println!("there are no web rules");
+    let Some(outcome) = judge.visit(&Sites::load(dir)?, &place, true, |_| None) else {
+        println!("no web rule is about this");
         return Ok(ExitCode::SUCCESS);
     };
+    let open = outcome.open;
+    let program = std::env::current_exe()?.to_string_lossy().into_owned();
+    let (visits, event) = outcome.by(|| Visitor {
+        program,
+        person: String::new(),
+        sid: String::new(),
+    });
     let mut pending = Pending::default();
-    pending.see_visit(outcome.visits, outcome.event);
+    pending.see_visit(visits, event);
     spool(dir, &mut pending)?;
-    if !outcome.open {
-        eprintln!("blocked by policy: {host}");
+    if !open {
+        eprintln!("blocked by policy: {}", place.host);
         return Ok(ExitCode::from(BLOCKED));
     }
     println!("open");

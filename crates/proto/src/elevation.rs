@@ -97,7 +97,7 @@ impl Wanted {
 /// Whether a SID can be one person's: an account of a computer, a domain or Entra.
 /// Others are groups such as Everyone. Groups that somebody made themselves look the
 /// same as accounts.
-fn is_account(sid: &str) -> bool {
+pub fn is_account(sid: &str) -> bool {
     let numbers = |rest: &str| -> Option<Vec<u32>> {
         rest.split('-')
             .map(|part| part.parse().ok().filter(|n: &u32| n.to_string() == part))
@@ -120,6 +120,8 @@ const RUN_OTHERS: &[&str] = &[
     "autohotkey",
     "autoit",
     "bash",
+    "bitsadmin",
+    "certutil",
     "cmd",
     "control",
     "cscript",
@@ -127,6 +129,7 @@ const RUN_OTHERS: &[&str] = &[
     "dash",
     "deno",
     "dotnet",
+    "explorer",
     "forfiles",
     "hh",
     "installutil",
@@ -149,6 +152,7 @@ const RUN_OTHERS: &[&str] = &[
     "pythonw",
     "pyw",
     "regasm",
+    "regedit",
     "regsvcs",
     "regsvr32",
     "ruby",
@@ -161,6 +165,7 @@ const RUN_OTHERS: &[&str] = &[
     "wperl",
     "wscript",
     "wsl",
+    "wt",
     "zsh",
 ];
 
@@ -354,6 +359,8 @@ mod tests {
             "REGSVR32.EXE",
             "bash",
             "msiexec.exe. .",
+            "RegEdit.exe",
+            "wt.exe",
         ] {
             assert!(runs_others(name), "{name}");
         }

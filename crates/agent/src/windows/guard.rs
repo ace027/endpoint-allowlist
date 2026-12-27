@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::Result;
 use driver_abi::{
-    ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, REPORT_CONNECT,
+    ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, ASK_VISIT, REPORT_CONNECT,
     REPORT_CONTROL, REPORT_RULE, hosts_of,
 };
 use proto::policy::{File, Mode};
@@ -128,6 +128,7 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
             (network_done, told) = (false, false);
             // Before the rules count, because their exceptions depend on it.
             shared.storage.look_up_people(shared, &judge);
+            shared.web.look_up_people(shared, &judge);
             driver
                 .set(settings)
                 // The driver keeps doing what it was told before.
@@ -159,7 +160,9 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
                 Ok(()) => rules_done = true,
                 Err(error) if !told => {
                     told = true;
-                    log(format!("the network rules do not work yet: {error:#}"));
+                    log(format!(
+                        "the network and web rules do not work yet: {error:#}"
+                    ));
                 }
                 Err(_) => {}
             }
@@ -180,6 +183,7 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
         if round.is_multiple_of(300) {
             shared.fences.clean_up();
             shared.storage.look_up_people(shared, &judge);
+            shared.web.look_up_people(shared, &judge);
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -222,6 +226,7 @@ fn answer(shared: &Shared, driver: &Driver, question: &Question) {
             };
             driver.answer(question, true, about);
         }
+        ASK_VISIT => shared.web.visit(shared, driver, question),
         // The driver waits for no answer to these.
         REPORT_CONNECT => fences.connected(shared, &shared.judge(), question),
         REPORT_RULE => shared.network.connected(shared, &shared.judge(), question),
