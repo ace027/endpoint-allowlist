@@ -17,6 +17,7 @@ use crate::policy::Action;
 pub const MAX_RULES: usize = 200;
 const MAX_SITES: usize = 2_000;
 const MAX_PEOPLE: usize = 500;
+const MAX_NOTE: usize = 300;
 
 macro_rules! categories {
     ($($name:ident $text:literal $about:literal,)*) => {
@@ -185,6 +186,13 @@ pub struct WebRule {
     /// Records what it would refuse, and refuses nothing.
     #[serde(default)]
     pub watch: bool,
+    /// Blocks without a message to the person. Agents from before there were messages
+    /// refuse rules with this or the next one, so both are left out when not used.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
+    /// What the message says about what to do now, instead of the usual text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
     /// Categories that only a newer version knows. See [`from_newer`].
     #[serde(skip)]
     pub unknown: Vec<String>,
@@ -211,6 +219,9 @@ pub fn from_newer<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<WebRule>, D
     };
     Vec::deserialize(input)?.into_iter().map(read).collect()
 }
+
+/// How exact a rule for a category is. `*` comes before it and names come after.
+const BY_CATEGORY: usize = 1;
 
 /// What is known about a visit.
 #[derive(Clone, Copy, Debug)]
@@ -269,6 +280,14 @@ impl WebRule {
             self.action == Action::Deny || !self.watch,
             "a rule that allows sites has nothing to watch for"
         );
+        ensure!(
+            self.action == Action::Deny || !self.quiet && self.note.is_empty(),
+            "a rule that allows sites has nothing to tell"
+        );
+        ensure!(
+            self.note.chars().count() <= MAX_NOTE && !self.note.chars().any(char::is_control),
+            "the text for people is longer than {MAX_NOTE} characters or has a line break"
+        );
         Ok(())
     }
 
@@ -288,7 +307,12 @@ impl WebRule {
             Some(category) => self.categories.contains(&category),
             None => self.unsorted,
         };
-        by_site.chain(by_category.then_some(1)).max()
+        by_site.chain(by_category.then_some(BY_CATEGORY)).max()
+    }
+
+    /// Whether the site's category is why this rule is about the visit.
+    pub fn goes_by_category(&self, visit: &Visit) -> bool {
+        self.fits(visit) == Some(BY_CATEGORY)
     }
 
     /// Whether the rule says anything about such a visit, whoever makes it.

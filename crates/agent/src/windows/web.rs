@@ -1,17 +1,19 @@
 //! Judges visits to websites, which the driver holds back until then.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use driver_abi::{FLAG_LAST, FLAG_PACKETS, MAX_VISIT_BYTES, VISIT_MORE};
 use proto::web::WebRule;
 
 use super::{
     driver::{About, Driver, Question},
+    notice,
     people::{self, Accounts},
 };
 use crate::{
     first::{self, First},
     judge::Judge,
+    notice::Seen,
     quic,
     run::{Shared, lock, log},
     web::{Place, Sites, Visitor},
@@ -26,6 +28,8 @@ pub struct Web {
     /// As of the last check-in.
     sites: RwLock<Arc<Sites>>,
     accounts: Accounts,
+    /// The messages that people got.
+    seen: Arc<Mutex<Seen>>,
 }
 
 impl Web {
@@ -78,6 +82,7 @@ impl Web {
         let judge = shared.judge();
         // Before the answer, because the program may end right after it.
         let person = people::of_process(request.process_id);
+        let session = notice::session_of(request.process_id);
         let sites = self.sites.read().unwrap_or_else(PoisonError::into_inner);
         let sites = sites.clone();
         let may_refuse = !packets && shared.network.trial().refusing;
@@ -87,6 +92,7 @@ impl Web {
         let open = outcome.as_ref().is_none_or(|outcome| outcome.open);
         driver.answer(question, open, About::default());
         let Some(outcome) = outcome else { return };
+        let notice = outcome.notice.clone();
         let (visits, event) = outcome.by(|| {
             let sid = person.map(|person| person.sid).unwrap_or_default();
             Visitor {
@@ -100,6 +106,9 @@ impl Web {
                 "a web rule refused {}: {}",
                 event.program, event.host
             ));
+            if let (Some(session), Some(notice)) = (session, notice) {
+                notice::show(&self.seen, session, &notice, &event.program);
+            }
         }
         lock(&shared.events).see_visit(visits, event);
     }

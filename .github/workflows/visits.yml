@@ -34,7 +34,16 @@ jobs:
         run: ./scripts/load-test-driver.ps1
       - name: Test
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        run: cargo test -p e2e --locked --test visits -- --ignored --nocapture
+        run: |
+          $watch = Start-Process pwsh -ArgumentList '-File','scripts/watch-scratch.ps1' -PassThru -NoNewWindow
+          Start-Sleep 8
+          cargo test -p e2e --locked --test visits -- --ignored --nocapture; $result = $LASTEXITCODE
+          Stop-Process $watch -ErrorAction SilentlyContinue
+          foreach ($name in 'screen', 'first') {
+            $file = "$env:RUNNER_TEMP\$name.png"
+            if (Test-Path $file) { echo "PICTURE $name"; [Convert]::ToBase64String([IO.File]::ReadAllBytes($file), 'InsertLineBreaks'); echo "END $name" }
+          }
+          exit $result
       - name: Test again under Driver Verifier
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
         run: |
