@@ -1,0 +1,47 @@
+name: Feed
+on:
+  push:
+    branches: [run-feed]
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+jobs:
+  feed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    env:
+      DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --locked -p server -p e2e --bins
+      - name: The real server and the real list
+        run: |
+          B=target/debug/allowlist-server
+          $B init-key
+          $B serve --listen 127.0.0.1:8080 --dangerous-sites https://phish.co.za/latest/phishing-domains-ACTIVE.txt 2> server.log &
+          for i in $(seq 40); do sleep 3; grep -q "dangerous sites updated\|not downloaded" server.log && break; done
+          cat server.log
+          ps -o rss= -C allowlist-server
+          psql "$DATABASE_URL" -c "SELECT url, octet_length(marks) / 8 AS names, version, fetched_at, error FROM danger_sources" -c "SELECT count(*), pg_size_pretty(pg_total_relation_size('dangers')) FROM dangers WHERE listed"
+          kill %1
+      - name: Popular sites
+        run: |
+          mkdir data
+          curl -fsSL -o data/list.txt https://phish.co.za/latest/phishing-domains-ACTIVE.txt
+          curl -fsSL -o data/top.zip https://tranco-list.eu/top-1m.csv.zip
+          unzip -q -d data data/top.zip
+          wc data/list.txt data/top-1m.csv
+          target/debug/measure data/list.txt data/top-1m.csv
