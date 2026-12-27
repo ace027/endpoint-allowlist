@@ -8,6 +8,7 @@ use crate::{
     elevation::{self, ElevationRule},
     fence::{Fence, MAX_ADDRESSES, MAX_FENCES, plain_name},
     network::{self, NetworkRule},
+    remote::{self, RemoteRule},
     storage::{MAX_RULES, StorageRule},
     web::{self, WebRule},
 };
@@ -124,6 +125,9 @@ pub struct Bundle {
     /// Which websites people may visit.
     #[serde(default, deserialize_with = "web::from_newer")]
     pub web: Vec<WebRule>,
+    /// What this computer may reach without a VPN.
+    #[serde(default)]
+    pub remote: Vec<RemoteRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,6 +244,15 @@ impl Bundle {
             "a group can have {} web rules",
             web::MAX_RULES
         );
+        for rule in &bundle.remote {
+            rule.validate()
+                .with_context(|| format!("remote access rule {}", rule.name))?;
+        }
+        ensure!(
+            bundle.remote.len() <= remote::MAX_RULES,
+            "a group can have {} remote access rules",
+            remote::MAX_RULES
+        );
         for rule in &bundle.storage {
             rule.validate()
                 .with_context(|| format!("storage rule {}", rule.name))?;
@@ -327,6 +340,7 @@ mod tests {
             network: vec![],
             elevation: vec![],
             web: vec![],
+            remote: vec![],
         }
     }
 

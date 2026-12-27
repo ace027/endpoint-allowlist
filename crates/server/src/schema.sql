@@ -92,6 +92,18 @@ CREATE TABLE IF NOT EXISTS web_rules (
 );
 CREATE INDEX IF NOT EXISTS web_rules_active ON web_rules (group_id) WHERE revoked_at IS NULL;
 
+-- What computers may reach without a VPN, kept like fences.
+CREATE TABLE IF NOT EXISTS remote_rules (
+  id         text PRIMARY KEY,
+  group_id   text NOT NULL REFERENCES groups(id),
+  body       jsonb NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS remote_rules_active ON remote_rules (group_id) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS remote_rules_gateway ON remote_rules ((body->>'gateway')) WHERE revoked_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS policies (
   group_id   text NOT NULL REFERENCES groups(id),
   version    bigint NOT NULL,
@@ -135,6 +147,9 @@ CREATE TABLE IF NOT EXISTS devices (
   revoked_at      timestamptz
 ) WITH (fillfactor = 70);
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS protection text NOT NULL DEFAULT '';
+-- When it last said that it waits for callers, and at which relays.
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS gateway_seen timestamptz;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS gateway_relays text[] NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS devices_group ON devices (group_id, id);
 
 -- Each client has its own, because computers say what is in here, and one client's
@@ -265,6 +280,34 @@ CREATE TABLE IF NOT EXISTS web_events (
   PRIMARY KEY (rule_id, device_id, key)
 );
 CREATE INDEX IF NOT EXISTS web_events_age ON web_events (last_seen);
+
+-- Every connection that a computer asked for under a remote access rule. The server
+-- writes the row itself when it is asked. The gateway only adds how it went.
+CREATE TABLE IF NOT EXISTS remote_events (
+  -- Made up by the computer that asks.
+  device_id  text NOT NULL REFERENCES devices(id),
+  id         text NOT NULL,
+  rule_id    text NOT NULL REFERENCES remote_rules(id),
+  gateway_id text NOT NULL REFERENCES devices(id),
+  host       text NOT NULL,
+  port       integer NOT NULL,
+  person     text NOT NULL,
+  sid        text NOT NULL,
+  program    text NOT NULL,
+  -- Why it got no ticket. Empty if it got one.
+  refused    text NOT NULL DEFAULT '',
+  asked_at   timestamptz NOT NULL DEFAULT now(),
+  opened_at  timestamptz,
+  ended_at   timestamptz,
+  -- In bytes.
+  sent       bigint NOT NULL DEFAULT 0,
+  received   bigint NOT NULL DEFAULT 0,
+  last_seen  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (gateway_id, id)
+);
+CREATE INDEX IF NOT EXISTS remote_events_rule ON remote_events (rule_id, asked_at);
+CREATE INDEX IF NOT EXISTS remote_events_open ON remote_events (device_id) WHERE ended_at IS NULL AND refused = '';
+CREATE INDEX IF NOT EXISTS remote_events_age ON remote_events (last_seen);
 
 -- Which sites each computer visited, without saying who did.
 CREATE TABLE IF NOT EXISTS web_visits (

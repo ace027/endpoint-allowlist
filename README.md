@@ -448,6 +448,34 @@ category of a site that is new to it, whether the list has it or not. So nobody 
 tell from it what another client visits, unless sorting is off or takes longer than
 that.
 
+## Access without a VPN
+
+**Only the server's part is here yet. Until the relay and the agent's part are added, a
+rule leads nowhere.**
+
+A remote access rule lets the computers of a lab group reach one service inside the
+client's network from anywhere: a name such as `files.corp.example`, its TCP ports, and
+the people it is for. No port is opened in a firewall. Another computer of the same
+client, the gateway, makes the last step to the service. Both computers dial out to a
+relay (`allowlist-server serve --relay HOST:PORT`), which passes on what they send.
+
+- **Every connection needs its own ticket** from the server. It is signed, names the
+  exact host, port, gateway and the key of the computer that asked, works once and runs
+  out after a minute.
+- Only a rule of the computer's own group counts, and only a gateway of the same client.
+- Only admins make these rules. Approvers can remove them. Going back to an older policy
+  version does not bring back access that was taken away.
+- The rule's page shows who connected from which computer, when, and how much was sent.
+  The server writes this down itself when it gives out the ticket. The gateway only adds
+  how the connection went. It is kept for a year.
+- Gateways report every half minute and learn then which connections have to end, because
+  a rule was changed or removed, or a computer was removed. Changing a rule ends all its
+  connections.
+- The computer says who asks. One that somebody has taken over could name the wrong
+  person.
+- A gateway never leads to services that only listen inside itself, nor to link-local
+  addresses.
+
 ## Try it without a driver
 
 This works on Linux with PostgreSQL installed. `exec`, `visit` and `elevate`

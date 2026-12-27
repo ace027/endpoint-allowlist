@@ -12,10 +12,13 @@ use p256::{
     pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding},
 };
 use rand::rngs::OsRng;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-use crate::policy::Bundle;
+use crate::{
+    policy::Bundle,
+    remote::{Pass, Ticket},
+};
 
 // Each kind of signature covers a different prefix, so a signature made for one
 // purpose can never be used for another.
@@ -23,6 +26,19 @@ const POLICY: &str = "endpoint-allowlist/policy/v1\n";
 const RECOVERY: &str = "endpoint-allowlist/recovery/v1\n";
 const UNLOCK: &str = "endpoint-allowlist/unlock/v1\n";
 const REQUEST: &str = "endpoint-allowlist/request/v1\n";
+
+/// Something short-lived that the server signs for one computer to show to another.
+pub trait Paper: Serialize + DeserializeOwned {
+    const PREFIX: &str;
+}
+
+impl Paper for Ticket {
+    const PREFIX: &str = "endpoint-allowlist/ticket/v1\n";
+}
+
+impl Paper for Pass {
+    const PREFIX: &str = "endpoint-allowlist/pass/v1\n";
+}
 
 fn with_purpose(purpose: &str, message: &[u8]) -> Vec<u8> {
     [purpose.as_bytes(), message].concat()
@@ -96,12 +112,20 @@ impl PrivateKey {
     }
 
     pub fn sign_policy(&self, payload: Vec<u8>) -> Result<Envelope> {
-        let signature: Signature = self.0.sign(&with_purpose(POLICY, &payload));
+        self.envelope(POLICY, payload)
+    }
+
+    fn envelope(&self, prefix: &str, payload: Vec<u8>) -> Result<Envelope> {
+        let signature: Signature = self.0.sign(&with_purpose(prefix, &payload));
         Ok(Envelope {
             key_id: self.public().id()?,
             signature: signature.to_der().as_bytes().to_vec(),
             payload,
         })
+    }
+
+    pub fn sign_paper<P: Paper>(&self, paper: &P) -> Result<Envelope> {
+        self.envelope(P::PREFIX, serde_json::to_vec(paper)?)
     }
 
     pub fn sign_request(&self, message: &[u8]) -> Vec<u8> {
@@ -140,13 +164,28 @@ impl PublicKey {
 
     /// Checks the signature before looking inside the payload.
     pub fn open_policy(&self, envelope: &Envelope) -> Result<Bundle> {
-        let valid = Signature::from_der(&envelope.signature).is_ok_and(|signature| {
-            self.0
-                .verify(&with_purpose(POLICY, &envelope.payload), &signature)
-                .is_ok()
-        });
-        ensure!(valid, "the policy signature is not valid");
+        ensure!(
+            self.signed(POLICY, envelope),
+            "the policy signature is not valid"
+        );
         Bundle::parse(&envelope.payload)
+    }
+
+    /// The same for a paper. Whether it is still good is for the caller to check.
+    pub fn open_paper<P: Paper>(&self, envelope: &Envelope) -> Result<P> {
+        ensure!(
+            self.signed(P::PREFIX, envelope),
+            "the server's signature is not valid"
+        );
+        Ok(serde_json::from_slice(&envelope.payload)?)
+    }
+
+    fn signed(&self, prefix: &str, envelope: &Envelope) -> bool {
+        Signature::from_der(&envelope.signature).is_ok_and(|signature| {
+            self.0
+                .verify(&with_purpose(prefix, &envelope.payload), &signature)
+                .is_ok()
+        })
     }
 
     pub fn verify_request(&self, message: &[u8], signature: &[u8]) -> bool {
@@ -206,6 +245,7 @@ mod tests {
             network: vec![],
             elevation: vec![],
             web: vec![],
+            remote: vec![],
         })
         .unwrap()
     }
