@@ -17,7 +17,10 @@ use proto::{
     policy::File,
     random_hex,
     storage::Access,
-    wire::{Event, FenceEvent, MAX_BODY, MAX_EVENTS, NetworkEvent, Outcome, StorageEvent},
+    wire::{
+        ElevationEvent, Event, FenceEvent, MAX_BODY, MAX_EVENTS, NetworkEvent, Outcome,
+        StorageEvent,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +41,8 @@ pub struct Pending {
     fenced: HashMap<(String, Deed, Outcome, String, String), FenceEvent>,
     stored: HashMap<(String, Access, Outcome, String, String, String), StorageEvent>,
     connected: HashMap<(String, Direction, Outcome, String, IpAddr, u16), NetworkEvent>,
+    /// Every one of these counts by itself.
+    elevated: Vec<ElevationEvent>,
     /// The start of the current hour and how many events it has had.
     hour: Option<(Instant, usize)>,
     pub dropped: u64,
@@ -52,6 +57,8 @@ struct Spooled {
     stored: Vec<StorageEvent>,
     #[serde(default)]
     connected: Vec<NetworkEvent>,
+    #[serde(default)]
+    elevated: Vec<ElevationEvent>,
 }
 
 impl Pending {
@@ -143,6 +150,11 @@ impl Pending {
         }
     }
 
+    #[cfg_attr(not(any(windows, test)), expect(dead_code))]
+    pub fn see_elevated(&mut self, event: ElevationEvent) {
+        self.elevated.push(event);
+    }
+
     /// Adds an event from a fence unless this hour has had too many.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub fn see_fenced(&mut self, event: FenceEvent) {
@@ -184,6 +196,7 @@ impl Pending {
             && self.fenced.is_empty()
             && self.stored.is_empty()
             && self.connected.is_empty()
+            && self.elevated.is_empty()
     }
 
     fn drain(&mut self) -> Spooled {
@@ -192,6 +205,7 @@ impl Pending {
             fenced: self.fenced.drain().map(|(_, event)| event).collect(),
             stored: self.stored.drain().map(|(_, event)| event).collect(),
             connected: self.connected.drain().map(|(_, event)| event).collect(),
+            elevated: std::mem::take(&mut self.elevated),
         }
     }
 }
@@ -227,7 +241,19 @@ pub fn spool(dir: &Path, pending: &mut Pending) -> Result<()> {
             connected: chunk.to_vec(),
             ..Spooled::default()
         });
-    for part in events.chain(fenced).chain(stored).chain(connected) {
+    let elevated = drained
+        .elevated
+        .chunks(EVENTS_PER_FILE)
+        .map(|chunk| Spooled {
+            elevated: chunk.to_vec(),
+            ..Spooled::default()
+        });
+    for part in events
+        .chain(fenced)
+        .chain(stored)
+        .chain(connected)
+        .chain(elevated)
+    {
         let name = format!(
             "{:020}-{}.json",
             Utc::now().timestamp_micros(),
@@ -249,6 +275,8 @@ pub struct Batch {
     pub stored: Vec<StorageEvent>,
     #[serde(default)]
     pub connected: Vec<NetworkEvent>,
+    #[serde(default)]
+    pub elevated: Vec<ElevationEvent>,
     /// The spool files these events came from.
     sources: Vec<String>,
     /// More events are waiting for the next check-in.
@@ -310,6 +338,7 @@ impl Batch {
                 merged.fenced.len(),
                 merged.stored.len(),
                 merged.connected.len(),
+                merged.elevated.len(),
             ];
             let most = most.into_iter().max().unwrap_or_default();
             if most + EVENTS_PER_FILE > MAX_EVENTS || size > MAX_BODY / 2 {
@@ -331,6 +360,7 @@ impl Batch {
                 part.connected
                     .into_iter()
                     .for_each(|event| merged.add_connected(event));
+                merged.elevated.extend(part.elevated);
             }
             batch.sources.push(name);
         }
@@ -339,6 +369,7 @@ impl Batch {
         batch.fenced = drained.fenced;
         batch.stored = drained.stored;
         batch.connected = drained.connected;
+        batch.elevated = drained.elevated;
         Ok(batch)
     }
 
@@ -350,5 +381,34 @@ impl Batch {
         agent.state.batch_seq = self.seq;
         agent.save()?;
         remove_if_present(&agent.dir.join("batch.json"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_start_with_administrator_rights_is_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut pending = Pending::default();
+        for id in 0..250 {
+            pending.see_elevated(ElevationEvent {
+                id: id.to_string(),
+                rule_id: "r".into(),
+                program: "setup.exe".into(),
+                identity: Default::default(),
+                arguments: String::new(),
+                person: "sue".into(),
+                sid: "S-1-5-21-1".into(),
+                reason: String::new(),
+                at: Utc::now(),
+            });
+        }
+        spool(folder.path(), &mut pending).unwrap();
+        assert!(pending.is_empty());
+        let batch = Batch::collect(&folder.path().join("spool"), 1).unwrap();
+        assert_eq!(batch.elevated.len(), 250);
+        assert_eq!(batch.sources.len(), 3);
     }
 }

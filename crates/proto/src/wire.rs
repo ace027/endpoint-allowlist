@@ -130,6 +130,26 @@ pub struct NetworkEvent {
     pub last_seen: DateTime<Utc>,
 }
 
+/// A program that somebody started with administrator rights. Every start is
+/// reported by itself.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ElevationEvent {
+    /// Made up by the computer.
+    pub id: String,
+    pub rule_id: String,
+    /// The program's path, and what rules know it by.
+    pub program: String,
+    pub identity: Identity,
+    pub arguments: String,
+    /// The user's name, or the SID again if there is no name.
+    pub person: String,
+    pub sid: String,
+    /// Empty if the rule did not ask for one.
+    #[serde(default)]
+    pub reason: String,
+    pub at: DateTime<Utc>,
+}
+
 /// Something a storage rule refused, or would have refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StorageEvent {
@@ -186,6 +206,8 @@ pub struct CheckinRequest {
     pub stored: Vec<StorageEvent>,
     #[serde(default)]
     pub connected: Vec<NetworkEvent>,
+    #[serde(default)]
+    pub elevated: Vec<ElevationEvent>,
     #[serde(default)]
     pub requests: Vec<AccessRequest>,
     #[serde(default)]

@@ -203,6 +203,7 @@ mod tests {
             fences: vec![],
             storage: vec![],
             network: vec![],
+            elevation: vec![],
         })
         .unwrap()
     }

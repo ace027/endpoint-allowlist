@@ -10,6 +10,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use proto::{
+    elevation::ElevationRule,
     fence::{Deed, Fence, Identity},
     network::{Connection, Direction, NetworkRule},
     policy::{File, Mode, Rule, Signer},
@@ -47,6 +48,7 @@ enum Thing {
     Fence,
     StorageRule,
     NetworkRule,
+    ElevationRule,
     Computer,
 }
 
@@ -80,6 +82,7 @@ impl Actor {
             Thing::Fence => ("fences", "fence"),
             Thing::StorageRule => ("storage_rules", "storage rule"),
             Thing::NetworkRule => ("network_rules", "network rule"),
+            Thing::ElevationRule => ("elevation_rules", "elevation rule"),
             Thing::Computer => ("devices", "computer"),
         };
         let sql = match thing {
@@ -188,6 +191,12 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/network/{id}/events", get(list_network_events))
         .route("/network/{id}/revoke", post(revoke_network_rule))
+        .route(
+            "/groups/{id}/elevation",
+            get(list_elevation_rules).post(save_elevation_rule),
+        )
+        .route("/elevation/{id}/events", get(list_elevation_events))
+        .route("/elevation/{id}/revoke", post(revoke_elevation_rule))
         .route("/groups/{id}/versions", get(list_versions))
         .route("/groups/{id}/unapproved", get(list_unapproved))
         .route("/groups/{id}/mode", post(set_mode))
@@ -342,6 +351,7 @@ async fn list_groups(
            (SELECT count(*) FROM fences f WHERE f.group_id = g.id AND f.revoked_at IS NULL) AS fences,
            (SELECT count(*) FROM storage_rules s WHERE s.group_id = g.id AND s.revoked_at IS NULL) AS storage_rules,
            (SELECT count(*) FROM network_rules n WHERE n.group_id = g.id AND n.revoked_at IS NULL) AS network_rules,
+           (SELECT count(*) FROM elevation_rules e WHERE e.group_id = g.id AND e.revoked_at IS NULL) AS elevation_rules,
            count(d.id) AS devices,
            count(d.id) FILTER (WHERE d.applied_version = g.current_version) AS up_to_date,
            count(d.id) FILTER (WHERE d.last_seen IS NULL OR d.last_seen < now() - interval '1 day') AS silent
@@ -582,6 +592,39 @@ async fn list_network_events(
         })
     });
     Ok(Json(refused))
+}
+
+async fn list_elevation_rules(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
+    list!(
+        app,
+        "SELECT id, body, created_by, created_at FROM elevation_rules
+         WHERE group_id = $1 AND revoked_at IS NULL ORDER BY body->>'name', id",
+        group
+    )
+}
+
+/// Who started something with administrator rights under a rule.
+async fn list_elevation_events(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    actor
+        .on(&app, Thing::ElevationRule, &id, Role::Viewer)
+        .await?;
+    list!(
+        app,
+        "SELECT e.program, e.identity, e.arguments, e.person, e.sid, e.reason, d.hostname,
+           e.last_seen AS at
+         FROM elevation_events e JOIN devices d ON d.id = e.device_id
+         WHERE e.rule_id = $1 ORDER BY e.last_seen DESC, e.id LIMIT 1000",
+        id
+    )
 }
 
 async fn list_versions(
@@ -1015,6 +1058,28 @@ async fn save_network_rule(
     Ok(Json(json!({"id": id})))
 }
 
+#[derive(Deserialize)]
+struct NewElevationRule {
+    rule: ElevationRule,
+    /// The rule that this one takes the place of.
+    replaces: Option<String>,
+}
+
+/// These rules hand out administrator rights, so approvers cannot make them.
+async fn save_elevation_rule(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+    Json(input): Json<NewElevationRule>,
+) -> Result<Json<Value>> {
+    let actor = actor.on(&app, Thing::Group, &group, Role::Admin).await?;
+    let id = app
+        .store
+        .save_limit(actor, &group, input.rule, input.replaces.as_deref())
+        .await?;
+    Ok(Json(json!({"id": id})))
+}
+
 async fn revoke_fence(
     State(app): Shared,
     actor: Actor,
@@ -1046,6 +1111,18 @@ async fn revoke_network_rule(
         .on(&app, Thing::NetworkRule, &id, Role::Approver)
         .await?;
     app.store.revoke_limit::<NetworkRule>(actor, &id).await?;
+    Ok(done())
+}
+
+async fn revoke_elevation_rule(
+    State(app): Shared,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let actor = actor
+        .on(&app, Thing::ElevationRule, &id, Role::Approver)
+        .await?;
+    app.store.revoke_limit::<ElevationRule>(actor, &id).await?;
     Ok(done())
 }
 

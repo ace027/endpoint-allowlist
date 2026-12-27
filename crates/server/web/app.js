@@ -219,7 +219,7 @@ async function groups(id, limit) {
   // A link can lead to another client than the last one.
   if (group && group.client_id !== client) { pick(group.client_id); drawTop(); }
   if (group && limit) {
-    const [kind, page] = limit.startsWith("storage_") ? ["storage", storagePage] : limit.startsWith("network_") ? ["network", networkPage] : ["fences", fencePage];
+    const [kind, page] = limit.startsWith("storage_") ? ["storage", storagePage] : limit.startsWith("network_") ? ["network", networkPage] : limit.startsWith("elevation_") ? ["elevation", elevationPage] : ["fences", fencePage];
     const found = (await api(`groups/${id}/${kind}`)).find((l) => l.id === limit);
     if (found) return page(group, found);
   }
@@ -239,7 +239,7 @@ async function groups(id, limit) {
 
 async function groupPage(group) {
   const base = `groups/${group.id}`;
-  const [unapproved, rules, fences, storage, network, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/versions`)]);
+  const [unapproved, rules, fences, storage, network, elevation, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/elevation`), api(`${base}/versions`)]);
   const open = unapproved.filter((f) => !f.denied);
   const allow = (matches, note) => ({ action: "allow", note, ...matches });
   const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
@@ -317,10 +317,18 @@ async function groupPage(group) {
           if (await ask(`Remove the network rule ${r.body.name}?`, "What it refuses will be possible again, unless another rule or a fence refuses it too.", [], "Remove")) act(() => api(`network/${r.id}/revoke`, {}), "Network rule removed.");
         })),
     ]), "No network rules. These computers can talk to every other computer."),
+    el("div", { className: "bar" }, el("h2", {}, "Administrator rights"), group.lab && can("admin") && button("New elevation rule", () => editElevation(base))),
+    table(["Rule", "Program", "For", ""], elevation.map((r) => [
+      button(r.body.name, () => go("groups", `${group.id}/${r.id}`), "quiet"), describeElevation(r.body), r.body.people.join(", ") || "Everyone",
+      el("div", { className: "actions" }, can("admin") && button("Change", () => editElevation(base, r)),
+        can("approver") && button("Remove", async () => {
+          if (await ask(`Remove the elevation rule ${r.body.name}?`, "People will need an administrator's password for this program again. Copies that are running now keep their rights until they are closed.", [], "Remove")) act(() => api(`elevation/${r.id}/revoke`, {}), "Elevation rule removed.");
+        })),
+    ]), group.lab ? "No elevation rules. Nobody gets administrator rights through this platform." : "In this version only lab groups can have elevation rules."),
     el("h2", {}, "Policy versions"),
     table(["Version", "Change", "Published", ""], versions.map((v, i) => [v.version, v.reason, [date(v.created_at), el("span", { className: "sub" }, `by ${v.created_by}`)],
       i > 0 && can("admin") && button("Go back to this", async () => {
-        if (await ask(`Go back to version ${v.version}?`, "Its rules are published again as a new version. This never makes the group stricter.", [], "Go back")) act(() => api(`${base}/rollback`, { version: v.version }), "Rolled back.");
+        if (await ask(`Go back to version ${v.version}?`, "Its rules are published again as a new version. This never makes the group stricter. Elevation rules that were removed or changed since then do not come back.", [], "Go back")) act(() => api(`${base}/rollback`, { version: v.version }), "Rolled back.");
       })]), ""),
   ];
 }
@@ -536,6 +544,48 @@ async function networkPage(group, rule) {
       [`${e.direction === "in" ? "Connection from" : "Connection to"} `, el("span", { className: "path" }, e.address), el("span", { className: "sub" }, e.direction === "in" ? `To port ${e.port} here` : `Port ${e.port}`)],
       el("span", { className: "path" }, e.program), e.blocked ? tag("Refused", "bad") : tag("Only recorded", "warn"), e.devices, e.count, date(e.last_seen)]),
     "Nothing so far."),
+  ];
+}
+
+// ---- elevation rules ----
+
+function describeElevation(rule) {
+  const sub = (text) => el("span", { className: "sub" }, text);
+  const { name, sha256, signer } = rule.program;
+  return [name || "One file", signer && sub(`Signed by ${signer.publisher}`), sha256 && sub(`SHA-256 ${sha256}`),
+    sub(rule.arguments === undefined ? "With any arguments" : rule.arguments ? `Only with: ${rule.arguments}` : "Only without arguments"),
+    rule.children && sub("May start other programs with the same rights"), rule.ask_reason && sub("Asks for a reason")];
+}
+
+async function editElevation(base, old) {
+  const body = old?.body ?? { name: "", program: null, people: [], children: false, ask_reason: true };
+  const answer = await ask(old ? "Change the elevation rule" : "New elevation rule",
+    "People can start this one program with full administrator rights, without an administrator's password. A program that opens other files or runs commands hands those rights on, so keep each rule narrow.",
+    [["name", "Name", { maxLength: 100, value: body.name }],
+      ["program", "Program, by SHA-256. Or its publisher and recorded name, written as {\"name\": \"setup.exe\", \"signer\": {\"issuer_tbs\": \"...\", \"publisher\": \"...\"}}", { rows: 2, value: body.program ? programText(body.program) : "" }],
+      ["fixed", "Only allow the arguments below", { type: "checkbox", required: false, checked: body.arguments !== undefined }],
+      ["arguments", "Arguments, exactly as written. Empty means none", { required: false, value: body.arguments ?? "" }],
+      ["people", "Only these users and groups, such as CORP\\Engineers, one per line. Empty means everyone", { rows: 2, required: false, value: body.people.join("\n") }],
+      ["children", "It may start other programs with the same rights, as many installers need", { type: "checkbox", required: false, checked: body.children }],
+      ["ask_reason", "Ask people why they need it", { type: "checkbox", required: false, checked: body.ask_reason }]], old ? "Save changes" : "Add rule");
+  if (!answer) return;
+  act(async () => {
+    const rule = { name: answer.name, program: parseProgram(answer.program.trim()), people: lines(answer.people), children: answer.children === "on", ask_reason: answer.ask_reason === "on" };
+    if (answer.fixed === "on") rule.arguments = answer.arguments;
+    await api(`${base}/elevation`, { rule, replaces: old?.id });
+  }, "Elevation rule saved. Computers get it at their next check-in.");
+}
+
+async function elevationPage(group, rule) {
+  const events = await api(`elevation/${rule.id}/events`);
+  return [
+    button(group.name, () => go("groups", group.id), "quiet"),
+    el("h1", {}, rule.body.name),
+    el("p", { className: "lead" }, "Who started this program with administrator rights in the last year."),
+    table(["Program", "By", "Reason", "Computer", "When"], events.map((e) => [
+      [el("span", { className: "path" }, e.program), e.arguments && el("span", { className: "sub" }, `With: ${e.arguments}`)],
+      e.person || e.sid, e.reason || "None asked for", e.hostname, date(e.at)]),
+    "Nobody so far."),
   ];
 }
 
