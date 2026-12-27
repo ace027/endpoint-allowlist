@@ -301,6 +301,7 @@ struct Group {
     client: String,
     mode: Mode,
     protect: bool,
+    macros_off: bool,
     lab: bool,
 }
 
@@ -310,16 +311,18 @@ fn parse_mode(text: &str) -> anyhow::Result<Mode> {
 
 /// Makes changes to one group happen one at a time, so versions never repeat.
 async fn lock_group(db: &mut PgConnection, id: &str) -> Result<Group> {
-    let row: Option<(String, String, bool, bool)> =
-        sqlx::query_as("SELECT client_id, mode, protect, lab FROM groups WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(db)
-            .await?;
-    let (client, mode, protect, lab) = row.ok_or_else(|| missing("no such group"))?;
+    let row: Option<(String, String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT client_id, mode, protect, macros_off, lab FROM groups WHERE id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    let (client, mode, protect, macros_off, lab) = row.ok_or_else(|| missing("no such group"))?;
     Ok(Group {
         client,
         mode: parse_mode(&mode)?,
         protect,
+        macros_off,
         lab,
     })
 }
@@ -455,6 +458,7 @@ impl Store {
             client,
             mode,
             protect,
+            macros_off,
             ..
         } = lock_group(db, group).await?;
         let rules: Vec<(Json<Rule>,)> = sqlx::query_as(
@@ -514,6 +518,7 @@ impl Store {
             version,
             mode,
             protect,
+            macros_off,
             issued_at: Utc::now(),
             rules: rules.into_iter().map(|(rule,)| rule.0).collect(),
             fences: fences.into_iter().map(|(fence,)| fence.0).collect(),
@@ -546,7 +551,7 @@ impl Store {
             actor,
             "policy.publish",
             group,
-            json!({"version": version, "mode": mode, "protect": protect, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "storage": bundle.storage.len(), "network": bundle.network.len(), "elevation": bundle.elevation.len(), "web": bundle.web.len(), "reason": reason}),
+            json!({"version": version, "mode": mode, "protect": protect, "macros_off": macros_off, "rules": bundle.rules.len(), "fences": bundle.fences.len(), "storage": bundle.storage.len(), "network": bundle.network.len(), "elevation": bundle.elevation.len(), "web": bundle.web.len(), "reason": reason}),
         )
         .await?;
         Ok(())
@@ -637,6 +642,34 @@ impl Store {
             if protect { "on" } else { "off" }
         );
         self.publish(&mut tx, actor, group, &reason).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_macros(&self, actor: &str, group: &str, off: bool) -> Result<()> {
+        let mut tx = self.db.begin().await?;
+        let old = lock_group(&mut tx, group).await?;
+        if off && !old.lab {
+            return Err(bad(
+                "this version can only turn macros off in a lab group, never on a real computer",
+            ));
+        }
+        if old.macros_off == off {
+            return Ok(());
+        }
+        sqlx::query("UPDATE groups SET macros_off=$2 WHERE id=$1")
+            .bind(group)
+            .bind(off)
+            .execute(&mut *tx)
+            .await?;
+        let detail = json!({ "off": off });
+        audit::record(&mut tx, &old.client, actor, "group.macros", group, detail).await?;
+        let reason = if off {
+            "Office macros turned off"
+        } else {
+            "Office macros left as they are"
+        };
+        self.publish(&mut tx, actor, group, reason).await?;
         tx.commit().await?;
         Ok(())
     }

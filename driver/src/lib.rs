@@ -259,6 +259,7 @@ unsafe extern "C" fn before_section(
 /// Why an opened file gets a second look, passed on in the completion context.
 const LOOK_FOR_PROTECTED: usize = 1;
 const LOOK_FOR_SCRIPT: usize = 2;
+const LOOK_FOR_ANY_NAME: usize = 4;
 /// From here on up it holds the uses to ask fences and storage rules about.
 const LOOK_FOR_FENCE: u32 = 8;
 
@@ -280,9 +281,11 @@ unsafe extern "C" fn before_open(
             fences::Open::LookAgain(uses) => looks |= (uses as usize) << LOOK_FOR_FENCE,
             fences::Open::Pass => {}
         }
-        if scripts::may_be_script(data, &*objects) {
-            looks |= LOOK_FOR_SCRIPT;
-        }
+        looks |= match scripts::may_be_script(data, &*objects) {
+            Some(Use::AnyName) => LOOK_FOR_ANY_NAME,
+            Some(_) => LOOK_FOR_SCRIPT,
+            None => 0,
+        };
         if looks == 0 {
             return _FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
@@ -312,7 +315,8 @@ unsafe extern "C" fn after_open(
         let refused = looks & LOOK_FOR_PROTECTED != 0 && protect::is_protected(data)
             || looks >> LOOK_FOR_FENCE != 0
                 && fences::is_open_refused(data, &*objects, (looks >> LOOK_FOR_FENCE) as u32)
-            || looks & LOOK_FOR_SCRIPT != 0 && scripts::is_refused(data, &*objects);
+            || looks & LOOK_FOR_SCRIPT != 0 && scripts::is_refused(data, &*objects, Use::Script)
+            || looks & LOOK_FOR_ANY_NAME != 0 && scripts::is_refused(data, &*objects, Use::AnyName);
         if !refused {
             return DONE;
         }

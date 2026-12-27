@@ -198,6 +198,7 @@ mod tests {
             version: 1,
             mode: Mode::Audit,
             protect: false,
+            macros_off: false,
             issued_at: Utc::now(),
             rules: vec![],
             fences: vec![],

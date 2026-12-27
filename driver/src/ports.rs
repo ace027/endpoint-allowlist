@@ -485,15 +485,17 @@ pub fn ask(
     network: bool,
     using: Use,
 ) -> Answer {
-    let (ask, section) = match using {
-        Use::Code(section) => (ASK_CODE, section),
-        Use::Script => (ASK_SCRIPT, 0),
+    let (ask, section, flags) = match using {
+        Use::Code(section) => (ASK_CODE, section, 0),
+        Use::Script => (ASK_SCRIPT, 0, 0),
+        Use::AnyName => (ASK_SCRIPT, 0, FLAG_ANY_NAME),
     };
     let Some(mut message) = Message::new(ask, current_process(), &[]) else {
         return Answer::Deny;
     };
     let request = message.request();
     request.section = section;
+    request.flags |= flags;
     if network {
         request.flags |= FLAG_NETWORK;
     }

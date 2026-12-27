@@ -216,6 +216,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/groups/{id}/unapproved", get(list_unapproved))
         .route("/groups/{id}/mode", post(set_mode))
         .route("/groups/{id}/protect", post(set_protect))
+        .route("/groups/{id}/macros", post(set_macros))
         .route("/groups/{id}/rollback", post(rollback))
         .route("/groups/{id}/tokens", post(create_token))
         .route("/rules/{id}/revoke", post(revoke_rule))
@@ -361,7 +362,7 @@ async fn list_groups(
 ) -> Result<Json<Value>> {
     list!(
         app,
-        "SELECT g.id, g.client_id, c.name AS client_name, g.name, g.lab, g.mode, g.protect, g.current_version,
+        "SELECT g.id, g.client_id, c.name AS client_name, g.name, g.lab, g.mode, g.protect, g.macros_off, g.current_version,
            (SELECT count(*) FROM rules r WHERE r.group_id = g.id AND r.revoked_at IS NULL) AS rules,
            (SELECT count(*) FROM fences f WHERE f.group_id = g.id AND f.revoked_at IS NULL) AS fences,
            (SELECT count(*) FROM storage_rules s WHERE s.group_id = g.id AND s.revoked_at IS NULL) AS storage_rules,
@@ -1084,6 +1085,22 @@ async fn set_protect(
 ) -> Result<Json<Value>> {
     let actor = actor.on(&app, Thing::Group, &group, Role::Admin).await?;
     app.store.set_protect(actor, &group, input.protect).await?;
+    Ok(done())
+}
+
+#[derive(Deserialize)]
+struct NewMacros {
+    off: bool,
+}
+
+async fn set_macros(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+    Json(input): Json<NewMacros>,
+) -> Result<Json<Value>> {
+    let actor = actor.on(&app, Thing::Group, &group, Role::Admin).await?;
+    app.store.set_macros(actor, &group, input.off).await?;
     Ok(done())
 }
 

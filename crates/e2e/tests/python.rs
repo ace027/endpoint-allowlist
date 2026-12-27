@@ -38,7 +38,27 @@ for name in ["good", "bad"]:
     maker.force = True
     maker.make(f"{name}_tool.py")
 
-archive("bad.txt", "import sys; sys.exit(7)")
+# Python finds its way into this one from below as well, as if it was a folder.
+with zipfile.ZipFile("bad.txt", "w") as file:
+    for name in ["__main__", "packed", "inside.py/__main__", "inside.zip/packed"]:
+        file.writestr(f"{name}.py", "import sys; sys.exit(7)")
+# Many documents are archives as well.
+with zipfile.ZipFile("letter.docx", "w") as file:
+    file.writestr("word/document.xml", "x" * 100_000)
+os.symlink("letter.docx", "link.docx")
+# Two names for one file, and one that looks like a script only when it is short.
+for name in ["evil.txt", "long name.pywx"]:
+    with open(name, "w") as out:
+        out.write("import sys; sys.exit(7)")
+os.link("evil.txt", "evil.py")
+os.mkdir("many")
+for number in range(500):
+    with open(f"many/{number}.dat", "w") as out:
+        out.write("x" * 5000)
+# A compiled copy without an original.
+os.mkdir("lone")
+os.mkdir("lone/__pycache__")
+py_compile.compile("bad.py", cfile="lone/__pycache__/lone.pyc", dfile="lone.py")
 # A signed program with an archive behind it.
 shutil.copy(sys.executable, "signed.exe")
 archive("signed.exe", "import sys; sys.exit(7)")
@@ -64,7 +84,18 @@ if __name__ == '__main__':
         sys.exit(pool.map(work, [6])[0])
 ";
 
-const LEARNED: [&str; 9] = [
+/// Reads what is not Python, and tells how long many first looks take.
+const READS: &str = "import sys, time
+for name in ['letter.docx', 'link.docx', 'evil.txt']:
+    open(name, 'rb').read()
+started = time.perf_counter()
+for number in range(500):
+    open(f'many/{number}.dat', 'rb').read()
+print(f'  500 other files read in {(time.perf_counter() - started) * 1000:.0f} ms', flush=True)
+sys.exit(7)
+";
+
+const LEARNED: [&str; 10] = [
     "python.exe good.py",
     "python.exe -I -u good.py more words",
     "pythonw.exe good.pyw",
@@ -74,6 +105,7 @@ const LEARNED: [&str; 9] = [
     "good_tool.exe",
     "python.exe -m good",
     "python.exe several.py",
+    "python.exe reads.py",
 ];
 
 /// Starts of Python differ in many small files, which arrive in several reports.
@@ -130,7 +162,43 @@ async fn python_needs_approval_however_it_gets_its_code() {
     shell.write("imports.py", "import bad\n");
     shell.write("reads_path.py", "import packed\n");
     shell.write("ends.py", "");
+    shell.write("reads.py", READS);
     let code = "python.exe -c \"import sys; sys.exit(7)\"";
+
+    let start = |line: &str, name: &str, value: &str| {
+        let mut command = shell.command(line);
+        command.env(name, value).stdin(Stdio::null());
+        match command.status() {
+            Ok(status) => status.code(),
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(5), "{name}={value}");
+                None
+            }
+        }
+    };
+    // An archive with a name that says nothing, and the ways into it. The last one is a
+    // place that everybody may write to.
+    let version = told.split(' ').next().unwrap();
+    let version = version.rsplitn(2, '.').last().unwrap();
+    let key = format!(r"HKCU\Software\Python\PythonCore\{version}\PythonPath\Test");
+    let archive = folder.path().join("bad.txt");
+    let ways_in = || {
+        let below = format!(r"{}\inside.zip", archive.display());
+        let archive = archive.to_str().unwrap();
+        let mut codes = vec![
+            start(r"python.exe bad.txt\inside.py", "OTHER", ""),
+            start("python.exe reads_path.py", "PYTHONPATH", archive),
+            start("python.exe reads_path.py", "PYTHONPATH", &below),
+        ];
+        shell.works(&format!("reg.exe add {key} /ve /d {archive} /f"));
+        codes.push(start("python.exe reads_path.py", "OTHER", ""));
+        shell.works(&format!("reg.exe delete {key} /f"));
+        codes
+    };
+    assert_eq!(ways_in(), [Some(7); 4], "all of them work");
+    // This one shows what it prints.
+    let reads = || assert_eq!(start("python.exe reads.py", "OTHER", ""), Some(7));
+    reads();
 
     println!("Learning");
     let time_starts = |what: &str| {
@@ -147,6 +215,7 @@ async fn python_needs_approval_however_it_gets_its_code() {
     let running = agent.start();
     lab.settled("watching").await;
     time_starts("watched");
+    reads();
     for line in LEARNED {
         shell.must_run(line);
     }
@@ -174,16 +243,28 @@ async fn python_needs_approval_however_it_gets_its_code() {
     for (name, other) in &away {
         fs::rename(path(other), path(name)).unwrap();
     }
+    shell.must_run(r"python.exe lone\__pycache__\lone.pyc");
     lab.learn_postgres().await;
     // A file with the same contents as another is not reported again.
-    for seen in ["\\good.py", "good.pyz", "good.pyc", "\\cached.py"] {
+    for seen in [
+        "\\good.py",
+        "good.pyz",
+        "good.pyc",
+        "\\cached.py",
+        "lone.pyc",
+    ] {
         lab.sees(seen).await;
     }
     everything_reported(&lab).await;
     for file in lab.unapproved().await {
         let shown = file["path"].as_str().unwrap();
-        assert!(!shown.contains("__pycache__"), "{shown}");
-        assert!(!shown.contains("\\bad"), "{shown}");
+        assert!(
+            !shown.contains("__pycache__") || shown.contains("lone"),
+            "{shown}"
+        );
+        for other in ["\\bad", "docx", "evil", ".dat"] {
+            assert!(!shown.contains(other), "{shown}");
+        }
     }
     lab.approve_all().await;
 
@@ -191,6 +272,7 @@ async fn python_needs_approval_however_it_gets_its_code() {
     admin.mode(&lab.group, "enforce").await;
     lab.settled("blocking").await;
     time_starts("blocking");
+    reads();
     for line in LEARNED {
         shell.must_run(line);
     }
@@ -208,11 +290,19 @@ async fn python_needs_approval_however_it_gets_its_code() {
         "python.exe -m bad",
         "python.exe -m folder",
         "python.exe imports.py",
+        "python.exe evil.py",
+        r"python.exe lone\__pycache__\lone.pyc",
     ] {
         shell.must_not_run(line);
     }
     assert_eq!(notes_line("good.py"), Some(7));
     assert_ne!(notes_line("bad.py"), Some(7));
+
+    let listed = shell.works("cmd.exe /c dir /x");
+    let mut words = listed.split_whitespace();
+    let short = words.find(|word| word.starts_with("LONGNA~")).unwrap();
+    assert!(short.ends_with(".PYW"), "{short}");
+    shell.must_not_run(&format!("python.exe {short}"));
 
     println!("The cache does not count");
     shell.must_run("python.exe uses_cache.py");
@@ -232,34 +322,25 @@ async fn python_needs_approval_however_it_gets_its_code() {
     }
 
     println!("From the environment");
-    let start = |line: &str, name: &str, value: &str| {
-        let mut command = shell.command(line);
-        command.env(name, value).stdin(Stdio::null());
-        match command.status() {
-            Ok(status) => status.code(),
-            Err(error) => {
-                assert_eq!(error.raw_os_error(), Some(5), "{name}={value}");
-                None
-            }
-        }
-    };
     let here = folder.path().to_str().unwrap();
     assert_eq!(start("python.exe good.py", "PYTHONPATH", here), Some(7));
-    for (name, value) in [("PYTHONPATH", "bad.txt"), ("PYTHONINSPECT", "1")] {
-        assert_eq!(start("python.exe ends.py", name, value), None, "{name}");
-        println!("  refused: {name}={value}");
-    }
-    // An archive with a usual name is checked when Python opens it.
+    assert_eq!(start("python.exe ends.py", "PYTHONINSPECT", "1"), None);
     let code = start("python.exe reads_path.py", "PYTHONPATH", "bad.pyz");
-    println!("  refused with {code:?}: PYTHONPATH=bad.pyz");
     assert_ne!(code, Some(7));
+    println!("An archive with another name");
+    let codes = ways_in();
+    println!("  refused with {codes:?}");
+    assert!(!codes.contains(&Some(7)));
 
     println!("Refused, or without a rule:");
     lab.sees("\\bad.py").await;
     for file in lab.unapproved().await {
         let shown = file["path"].as_str().unwrap();
         println!("  {}", shown.chars().take(150).collect::<String>());
-        assert!(!shown.contains("__pycache__"), "{shown}");
+        assert!(
+            !shown.contains("__pycache__") || shown.contains("lone"),
+            "{shown}"
+        );
     }
     println!(
         "Problem reported: {}",

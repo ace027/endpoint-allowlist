@@ -23,7 +23,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::pipe;
+use super::{macros, pipe};
 use crate::{
     os::{enable_privilege, wide},
     sync::{Enrollment, enroll},
@@ -165,6 +165,9 @@ fn remove_everything(manager: &Manager) -> Result<()> {
         service.stop()?;
         service.delete()?;
     }
+    // The driver has to go even if this fails.
+    let macros = macros::turn(false)
+        .context("everything else is removed, but not the setting that turns macros off in Office");
     if let Some(service) = manager.find(DRIVER)? {
         if service.state()? != SERVICE_STOPPED {
             unload_driver()?;
@@ -177,7 +180,8 @@ fn remove_everything(manager: &Manager) -> Result<()> {
     let folder = folder();
     let own = std::env::current_exe()?;
     if !own.starts_with(&folder) {
-        return remove(&folder, |path| fs::remove_dir_all(path));
+        remove(&folder, |path| fs::remove_dir_all(path))?;
+        return macros;
     }
     // A running program cannot delete itself, so Windows does it at the next
     // start. Everything else goes now.
@@ -189,7 +193,7 @@ fn remove_everything(manager: &Manager) -> Result<()> {
         ensure!(queued != 0, io::Error::last_os_error());
     }
     println!("the last file goes when the computer restarts");
-    Ok(())
+    macros
 }
 
 fn remove(path: &Path, delete: impl Fn(&Path) -> io::Result<()>) -> Result<()> {
@@ -236,7 +240,7 @@ fn set_text(key: &str, name: &str, text: &str) -> Result<()> {
     set_value(key, name, REG_SZ, &data)
 }
 
-fn set_number(key: &str, name: &str, number: u32) -> Result<()> {
+pub fn set_number(key: &str, name: &str, number: u32) -> Result<()> {
     set_value(key, name, REG_DWORD, &number.to_le_bytes())
 }
 

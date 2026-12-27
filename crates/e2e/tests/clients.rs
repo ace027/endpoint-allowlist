@@ -252,6 +252,7 @@ async fn no_route_reaches_another_client() {
         "web" => json!({"rule": {"name": "x", "action": "deny", "sites": ["x.com"]}}),
         "mode" => json!({"mode": "audit"}),
         "protect" => json!({"protect": false}),
+        "macros" => json!({"off": false}),
         "rollback" => json!({"version": 1}),
         "tokens" => json!({"uses": 1, "hours": 1}),
         "recovery" | "unlock" => json!({"challenge": "12345678"}),

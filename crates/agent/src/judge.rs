@@ -16,6 +16,9 @@ pub struct Judge {
     /// Whether to stop administrators from switching the agent off.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub protect: bool,
+    /// Whether Office may run macros. Nothing while there is no policy.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    pub macros_off: Option<bool>,
     pub policy: Option<Bundle>,
     /// The host and port of the server that the policy comes from.
     pub server: Option<(String, u16)>,
@@ -43,6 +46,9 @@ impl Judge {
         Ok(Self {
             mode: agent.mode(policy.as_ref()),
             protect: agent.state.lab && policy.as_ref().is_some_and(|policy| policy.protect),
+            macros_off: policy
+                .as_ref()
+                .map(|policy| agent.state.lab && policy.macros_off),
             network_mark: policy
                 .as_ref()
                 .map(|policy| mark(&policy.network, &policy.web))

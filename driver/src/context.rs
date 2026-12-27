@@ -21,7 +21,7 @@ struct State {
     never_remember: AtomicU32,
     /// The epoch and generation for which the file was allowed, or zero, for each
     /// [`Use`]. Epochs start at one, so zero never matches.
-    allowed: [AtomicU64; 2],
+    allowed: [AtomicU64; 3],
 }
 
 fn pack(epoch: u32, generation: u32) -> u64 {
@@ -35,6 +35,8 @@ pub enum Use {
     /// Holds the protection and flags of the section, for the log only.
     Code(u32),
     Script,
+    /// Opened by a host that also runs files whose name does not tell.
+    AnyName,
 }
 
 impl Use {
@@ -42,6 +44,7 @@ impl Use {
         match self {
             Self::Code(_) => 0,
             Self::Script => 1,
+            Self::AnyName => 2,
         }
     }
 }
@@ -101,7 +104,7 @@ impl Stream {
             state.write(State {
                 generation: AtomicU32::new(0),
                 never_remember: AtomicU32::new(0),
-                allowed: [const { AtomicU64::new(0) }; 2],
+                allowed: [const { AtomicU64::new(0) }; 3],
             });
         }
         let created = Self(state);

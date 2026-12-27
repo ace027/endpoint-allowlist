@@ -109,26 +109,13 @@ fn is_helper(code: &str) -> bool {
         .is_some_and(|(parent, pipe)| number(parent) && number(pipe))
 }
 
-/// Looks for settings that make Python run something nobody checks.
-pub fn refuses(
-    environment: &[(String, String)],
-    is_folder: impl Fn(&str) -> bool,
-) -> Option<&'static str> {
-    let get = |name: &str| {
-        let mut all = environment.iter();
-        all.find(|(known, _)| known.eq_ignore_ascii_case(name))
-            .map_or("", |(_, value)| value.as_str())
-    };
-    if !get("PYTHONINSPECT").is_empty() {
-        return Some("PYTHONINSPECT makes Python take commands after the script");
-    }
-    // Any file in this list counts as an archive with modules, whatever its name.
-    let checked =
-        |entry: &str| entry.is_empty() || is_script(entry, HOST_PYTHON) || is_folder(entry);
-    if !get("PYTHONPATH").split(';').all(checked) {
-        return Some("PYTHONPATH names something that is not a folder");
-    }
-    None
+/// Looks for a setting that makes Python run something nobody checks. Files that other
+/// settings name are checked when Python opens them.
+pub fn refuses(environment: &[(String, String)]) -> Option<&'static str> {
+    environment
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("PYTHONINSPECT") && !value.is_empty())
+        .then_some("PYTHONINSPECT makes Python take commands after the script")
 }
 
 /// The files that a compiled one in Python's own cache can come from, or `None` for any
@@ -148,17 +135,50 @@ pub fn sources(path: &str) -> Option<[String; 2]> {
     cached.then(|| ["py", "pyw"].map(|ending| format!(r"{folder}\{module}.{ending}")))
 }
 
-/// Whether Python could run this program file, which it can if a ZIP archive hangs at its
-/// end. The small programs that `pip` makes are like that. A signature does not cover
-/// everything at the end of a file, so it says nothing about the archive.
-pub fn holds_archive(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
+/// Whether Python could run something in this file as in an archive, whatever the name of
+/// the file and whatever comes before the archive. The small programs that `pip` makes
+/// are like that. A signature does not cover everything at the end of a program, so it
+/// says nothing about the archive.
+///
+/// Documents are often ZIP archives too, but without Python files in them.
+pub fn holds_modules(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
     const END: &[u8] = b"PK\x05\x06";
-    const LONGEST: u64 = 22 + 65_535;
+    /// Large archives have a second end. Their list is not followed here.
+    const LARGE: &[u8] = b"PK\x06\x06";
+    /// The longest end that Python looks at, with the longest comment.
+    const LONGEST: u64 = 22 + 65_535 + 76;
+    const LONGEST_LIST: u64 = 32 << 20;
+    let has = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).any(|found| found == part);
+
     let length = file.seek(SeekFrom::End(0))?;
-    file.seek(SeekFrom::Start(length.saturating_sub(LONGEST)))?;
+    let start = file.seek(SeekFrom::Start(length.saturating_sub(LONGEST)))?;
     let mut end = vec![];
     file.take(LONGEST).read_to_end(&mut end)?;
-    Ok(end.windows(END.len()).any(|bytes| bytes == END))
+    // Which of several ends counts differs between versions of Python, so all do. The
+    // list of names comes before the end that tells its size, and can go on behind it.
+    let mut first = None;
+    for (at, _) in end
+        .windows(END.len())
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == END)
+    {
+        let size = end.get(at + 12..at + 16).map_or(0, |bytes| {
+            u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+        });
+        let list = (start + at as u64).saturating_sub(size.into());
+        first = Some(first.map_or(list, |first: u64| first.min(list)));
+    }
+    let Some(first) = first else {
+        return Ok(false);
+    };
+    if has(&end, LARGE) || length - first > LONGEST_LIST {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::Start(first))?;
+    let mut list = vec![];
+    file.take(LONGEST_LIST).read_to_end(&mut list)?;
+    // Python looks for names with this ending, or with one more letter.
+    Ok(has(&list, b".py"))
 }
 
 #[cfg(test)]
@@ -265,23 +285,11 @@ mod tests {
     fn environment() {
         let refuses = |name: &str, value: &str| {
             let all = [("Path".into(), "x".into()), (name.into(), value.into())];
-            refuses(&all, |path| path == r"C:\lib").is_some()
+            refuses(&all).is_some()
         };
-        for (name, value) in [
-            ("PYTHONPATH", r"C:\lib;;C:\all.zip"),
-            ("PYTHONPATH", ""),
-            ("PYTHONINSPECT", ""),
-            ("PYTHONHOME", r"C:\other"),
-        ] {
-            assert!(!refuses(name, value), "{name}={value}");
-        }
-        for (name, value) in [
-            ("PYTHONPATH", r"C:\lib;C:\evil.txt"),
-            ("PythonPath", "evil"),
-            ("PYTHONINSPECT", "1"),
-        ] {
-            assert!(refuses(name, value), "{name}={value}");
-        }
+        assert!(refuses("PythonInspect", "1"));
+        assert!(!refuses("PYTHONINSPECT", ""));
+        assert!(!refuses("PYTHONPATH", "1"));
     }
 
     #[test]
@@ -303,13 +311,46 @@ mod tests {
         }
     }
 
+    /// A list with one name, and the end that belongs to it.
+    fn archive(name: &str, comment: usize) -> Vec<u8> {
+        let list = [&b"PK\x01\x02"[..], &[0; 42], name.as_bytes()].concat();
+        let size = (list.len() as u32).to_le_bytes();
+        [
+            &list,
+            &b"PK\x05\x06"[..],
+            &[0; 8],
+            &size,
+            &[0; 6],
+            &vec![1; comment],
+        ]
+        .concat()
+    }
+
     #[test]
-    fn archives_at_the_end() {
-        let holds = |bytes: &[u8]| holds_archive(&mut Cursor::new(bytes)).unwrap();
-        let archive = [&b"MZ"[..], &[0; 100_000], b"PK\x05\x06", &[0; 18]].concat();
-        assert!(holds(&archive));
-        assert!(holds(&[&archive[..], &[1; 5000]].concat()));
-        assert!(!holds(&archive[..100_002]));
-        assert!(!holds(b""));
+    fn archives() {
+        let holds = |bytes: &[u8]| holds_modules(&mut Cursor::new(bytes)).unwrap();
+        for name in ["__main__.py", "a/b.pyc"] {
+            assert!(holds(&archive(name, 0)));
+            assert!(holds(&archive(name, 65_535)));
+            assert!(holds(&[&[0; 100_000], &archive(name, 9)[..]].concat()));
+        }
+        for harmless in [
+            archive("word/document.xml", 0),
+            b"import x.py".to_vec(),
+            [&b"x.py"[..], &[0; 9], &archive("a.xml", 0)].concat(),
+            vec![],
+            b"PK\x05".to_vec(),
+        ] {
+            assert!(!holds(&harmless));
+        }
+        // Two ends, of which only the first leads to the name.
+        let both = [archive("a.py", 0), archive("b.xml", 0)].concat();
+        assert!(holds(&both));
+        // A list that is longer than the file.
+        let mut odd = archive("a.py", 0);
+        let at = odd.len() - 10;
+        odd[at..at + 4].fill(0xFF);
+        assert!(holds(&odd));
+        assert!(holds(&[&archive("b.xml", 0)[..], b"PK\x06\x06"].concat()));
     }
 }

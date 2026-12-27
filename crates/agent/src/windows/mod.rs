@@ -8,6 +8,7 @@ pub mod fences;
 pub mod guard;
 pub mod install;
 pub mod known;
+pub mod macros;
 pub mod network;
 mod notice;
 mod people;
