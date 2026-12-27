@@ -43,5 +43,6 @@ jobs:
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
         # The driver test comes last, because it ends by unloading the driver.
         run: |
+          cargo test --workspace --locked --test windows_ways -- --ignored --nocapture; if ($LASTEXITCODE) { exit 1 }
           cargo test --workspace --locked --test windows_ways -- --ignored --nocapture; $python = $LASTEXITCODE
           if ($python) { exit 1 }

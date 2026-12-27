@@ -114,6 +114,11 @@ fn trap(shell: &Shell) {
         &format!(
             "$ErrorActionPreference = 'Stop'
 $place = 'root/subscription'
+# An earlier run of this test on the same computer left its own.
+Get-CimInstance -Namespace $place -ClassName __FilterToConsumerBinding | Where-Object {{ $_.Consumer.Name -eq 'Test' }} | Remove-CimInstance
+foreach ($class in '__EventFilter', 'ActiveScriptEventConsumer') {{
+  Get-CimInstance -Namespace $place -ClassName $class | Where-Object Name -eq 'Test' | Remove-CimInstance
+}}
 $timer = @{{ Name = 'Test'; EventNamespace = 'root/cimv2'; QueryLanguage = 'WQL'
   Query = \"SELECT * FROM __InstanceModificationEvent WITHIN 2 WHERE TargetInstance ISA 'Win32_PerfFormattedData_PerfOS_System'\" }}
 $filter = New-CimInstance -Namespace $place -ClassName __EventFilter -Property $timer

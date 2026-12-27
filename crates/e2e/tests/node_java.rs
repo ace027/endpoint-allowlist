@@ -46,7 +46,7 @@ const NODE: [&str; 9] = [
     "notes.exe good.js",
     "node.exe cached.js",
 ];
-const NODE_REFUSED: [&str; 8] = [
+const NODE_REFUSED: [&str; 9] = [
     "node.exe bad.js",
     "node.exe bad.mjs",
     "node.exe badbin",
@@ -55,6 +55,8 @@ const NODE_REFUSED: [&str; 8] = [
     "node.exe loads.js",
     "node.exe dotted.js",
     "notes.exe bad.js",
+    // This one looks for modules in `lib\node` next to itself.
+    "notes.exe beside.js",
 ];
 const NODE_NOT_STARTED: [&str; 8] = [
     "node.exe evil.txt",
@@ -83,16 +85,25 @@ const JAVA_REFUSED: [&str; 6] = [
     "java.exe -jar bad.dat",
     "java.exe Bad.java",
 ];
-const JAVA_NOT_STARTED: [&str; 6] = [
+const JAVA_NOT_STARTED: [&str; 8] = [
     "java.exe --source 21 evil.txt",
     "java.exe @words.txt",
     "java.exe -cp good.jar Other",
     "java.exe -agentlib:jdwp=transport=dt_socket,server=y,suspend=n -cp good.jar Main",
     "java.exe -Dcom.sun.management.jmxremote.port=9 -cp good.jar Main",
     "jshell.exe",
+    "jcmd.exe 0 VM.version",
+    "jcmd.exe 0 -f words.txt",
+];
+/// Scripts, and where else Node can find the module that each asks for.
+const OTHER_FOLDERS: [(&str, &str); 3] = [
+    ("beside", "lib/node"),
+    ("home", ".node_modules"),
+    ("path", "modules"),
 ];
 /// Other programs with Java inside. These end with zero.
-const TOOLS: [&str; 3] = [
+const TOOLS: [&str; 4] = [
+    "jcmd.exe -l",
     "jar.exe tf good.jar",
     "jps.exe",
     "javac.exe --source 21 -d out Good.java",
@@ -144,6 +155,15 @@ fn prepare_node(shell: &Shell) {
     shell.write("reads.js", READS);
     shell.write("loads.js", "require('helper')");
     shell.write("dotted.js", "require('dotted.name')");
+    for (script, folder) in OTHER_FOLDERS {
+        fs::create_dir_all(shell.0.join(folder)).unwrap();
+        shell.write(
+            &format!("{script}.js"),
+            &format!("require('{script}.name')"),
+        );
+        let module = format!("// {script}\n{EXITS}");
+        shell.write(&format!("{folder}/{script}.name"), &module);
+    }
     shell.write(
         "cached.js",
         "require('module').enableCompileCache?.(__dirname + '/kept')\nrequire('./good.js')",
@@ -218,12 +238,18 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     prepare_java(&shell, java);
     // With the full path of Java, which has no blanks on these machines.
     let full = |line: &str| match line.split_once('.') {
-        Some(("java" | "jshell" | "javac" | "jar" | "jps", _)) => {
+        Some(("java" | "jshell" | "javac" | "jar" | "jps" | "jcmd", _)) => {
             format!(r"{}\bin\{line}", java.display())
         }
         _ => line.to_owned(),
     };
-    for name in ["node.exe", "java.exe", "jshell.exe", "javac.exe"] {
+    for name in [
+        "node.exe",
+        "java.exe",
+        "jshell.exe",
+        "javac.exe",
+        "jcmd.exe",
+    ] {
         let path = match name {
             "node.exe" => "(Get-Command node.exe).Source".into(),
             _ => format!("'{}'", full(&format!(r"java.exe\..\{name}"))),
@@ -256,6 +282,11 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     }
     let preload = || start("node.exe good.js", "NODE_OPTIONS", "-r ./evil.txt");
     assert_eq!(preload(), RAN);
+    let here = folder.path().to_str().unwrap();
+    let modules = format!(r"{here}\modules");
+    let home = || start("node.exe home.js", "USERPROFILE", here);
+    let path = || start("node.exe path.js", "NODE_PATH", &modules);
+    assert_eq!((home(), path()), (RAN, RAN));
     let early = || start("jps.exe", "JAVA_TOOL_OPTIONS", "-javaagent:agent.dat");
     assert_eq!(early(), RAN);
 
@@ -274,6 +305,9 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     fs::rename(&helper, &elsewhere).unwrap();
     assert_ne!(shell.run("node.exe loads.js"), RAN);
     assert_ne!(shell.run("node.exe dotted.js"), RAN);
+    for (script, _) in OTHER_FOLDERS {
+        assert_ne!(shell.run(&format!("node.exe {script}.js")), RAN);
+    }
     fs::rename(&elsewhere, &helper).unwrap();
     lab.learn_postgres().await;
     for seen in ["\\good.js", "\\goodbin", "\\good.jar", "\\Good.java"] {
@@ -290,7 +324,7 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
             "\\kept\\",
             "\\other\\",
             "agent.dat",
-            "dotted.name",
+            ".name",
         ] {
             assert!(!shown.contains(other), "{shown}");
         }
@@ -337,6 +371,8 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
     println!("From the environment");
     assert_ne!(early(), RAN);
     assert_eq!(preload(), None);
+    assert_ne!(home(), RAN);
+    assert_eq!(path(), None);
     let options = "--max-old-space-size=500 -r ./empty.js";
     assert_eq!(start("node.exe good.js", "NODE_OPTIONS", options), RAN);
     let line = "java.exe -cp good.jar Main";

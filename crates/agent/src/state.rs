@@ -48,6 +48,10 @@ pub struct State {
     #[serde(default)]
     pub proven_network: String,
 
+    /// Whether some rule makes this computer a gateway for access without a VPN.
+    #[serde(default)]
+    pub gateway: bool,
+
     /// Status of each access request, by ID.
     #[serde(default)]
     pub requests: BTreeMap<String, String>,

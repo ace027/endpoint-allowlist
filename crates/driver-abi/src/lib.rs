@@ -206,8 +206,8 @@ const SCRIPTS: [(&str, u32); 38] = [
 /// after a colon, for an extra data stream, and either one counts.
 ///
 /// Node runs files without an ending too, and `package.json` tells it which file to run,
-/// whatever that one is called. Below `node_modules`, the name of a module can lead to a
-/// file with any ending. Node reads those that end in `.json` as data only.
+/// whatever that one is called. Below the folders where it looks for modules, the name of a
+/// module can lead to a file with any ending. Node reads those that end in `.json` as data only.
 pub fn hosts_of(name: &[u16]) -> u32 {
     const DOT: u16 = b'.' as u16;
     let is = |ending: &[u16], text: &str| {
@@ -218,7 +218,17 @@ pub fn hosts_of(name: &[u16]) -> u32 {
     };
     let mut parts = name.rsplit(|unit| *unit == u16::from(b'\\'));
     let file = parts.next().unwrap_or(name);
-    let module = parts.any(|folder| is(folder, "node_modules"));
+    // All but the first are for every script: two in the home folder, and `lib\node` in
+    // the folder of Node.
+    let mut below_node = false;
+    let module = parts.any(|folder| {
+        let found = ["node_modules", ".node_modules", ".node_libraries"]
+            .iter()
+            .any(|known| is(folder, known))
+            || below_node && is(folder, "lib");
+        below_node = is(folder, "node");
+        found
+    });
     file.split(|unit| *unit == u16::from(b':'))
         .filter(|part| !part.is_empty())
         .map(|part| {
@@ -510,6 +520,11 @@ mod tests {
             (r"\a\other.json", 0),
             (r"\Node_Modules\socket.io", HOST_NODE),
             (r"\node_modules\a\b.txt", HOST_NODE),
+            (r"\a\.node_modules\socket.io", HOST_NODE),
+            (r"\a\.Node_Libraries\socket.io", HOST_NODE),
+            (r"\a\Lib\Node\socket.io", HOST_NODE),
+            (r"\lib\a\node\socket.io", 0),
+            (r"\node\lib\socket.io", 0),
             (r"\node_modules\a\b.json", 0),
             (r"\node_modules\a\package.json", HOST_NODE),
             (

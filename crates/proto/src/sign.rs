@@ -107,6 +107,12 @@ impl PrivateKey {
         Ok(Self(SigningKey::from_pkcs8_pem(&pem)?))
     }
 
+    /// As PKCS #8, for TLS with the same key. TLS signs under a prefix of its own, so
+    /// its signatures never pass for one of those here.
+    pub fn to_der(&self) -> Result<Vec<u8>> {
+        Ok(self.0.to_pkcs8_der()?.as_bytes().to_vec())
+    }
+
     pub fn public(&self) -> PublicKey {
         PublicKey(*self.0.verifying_key())
     }
