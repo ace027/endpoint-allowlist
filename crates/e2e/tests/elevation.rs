@@ -5,7 +5,8 @@
 use e2e::{Admin, Agent, Server};
 use proto::{
     elevation::Wanted,
-    policy::File,
+    policy::{Bundle, File},
+    sign::Envelope,
     wire::{AccessRequest, CheckinRequest},
 };
 use serde_json::{Value, json};
@@ -16,6 +17,14 @@ const SUE: &str = "S-1-5-21-1-2-3-1001";
 async fn elevate(agent: &Agent, program: &str, sid: &str, more: &[&str]) -> i32 {
     let arguments = [&["elevate", program, "--sid", sid], more].concat();
     agent.run(&arguments).await.status.code().unwrap()
+}
+
+/// How many rules about administrator rights are in the policy on the computer.
+fn rights(agent: &Agent) -> usize {
+    let policy = std::fs::read(agent.folder.path().join("policy.json")).unwrap();
+    let policy: Envelope = serde_json::from_slice(&policy).unwrap();
+    let policy: Bundle = serde_json::from_slice(&policy.payload).unwrap();
+    policy.elevation.len()
 }
 
 /// Sends what is waiting, and returns the path that decides about it.
@@ -65,6 +74,8 @@ async fn ask_approve_and_expire() {
     agent.ok(&["sync"]).await;
     other.ok(&["sync"]).await;
     assert!(agent.ok(&["status"]).await.contains("approved"));
+    // Only this computer hears of it.
+    assert_eq!((rights(&agent), rights(&other)), (1, 0));
     assert_eq!(elevate(&agent, program, SUE, &quiet).await, 0);
     // Nothing beyond what was asked for.
     assert_eq!(elevate(&agent, program, SUE, &[]).await, NO);
