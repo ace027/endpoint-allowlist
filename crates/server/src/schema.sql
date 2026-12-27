@@ -67,6 +67,17 @@ CREATE TABLE IF NOT EXISTS network_rules (
 );
 CREATE INDEX IF NOT EXISTS network_rules_active ON network_rules (group_id) WHERE revoked_at IS NULL;
 
+-- Programs that people may start with administrator rights, kept like fences.
+CREATE TABLE IF NOT EXISTS elevation_rules (
+  id         text PRIMARY KEY,
+  group_id   text NOT NULL REFERENCES groups(id),
+  body       jsonb NOT NULL,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS elevation_rules_active ON elevation_rules (group_id) WHERE revoked_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS policies (
   group_id   text NOT NULL REFERENCES groups(id),
   version    bigint NOT NULL,
@@ -203,6 +214,23 @@ CREATE TABLE IF NOT EXISTS network_events (
   PRIMARY KEY (rule_id, device_id, key)
 );
 CREATE INDEX IF NOT EXISTS network_events_age ON network_events (last_seen);
+
+-- Every start with administrator rights.
+CREATE TABLE IF NOT EXISTS elevation_events (
+  rule_id    text NOT NULL REFERENCES elevation_rules(id),
+  device_id  text NOT NULL REFERENCES devices(id),
+  id         text NOT NULL,
+  program    text NOT NULL,
+  identity   jsonb NOT NULL,
+  arguments  text NOT NULL,
+  person     text NOT NULL,
+  sid        text NOT NULL,
+  reason     text NOT NULL,
+  last_seen  timestamptz NOT NULL,
+  PRIMARY KEY (device_id, id)
+);
+CREATE INDEX IF NOT EXISTS elevation_events_rule ON elevation_events (rule_id, last_seen);
+CREATE INDEX IF NOT EXISTS elevation_events_age ON elevation_events (last_seen);
 
 CREATE TABLE IF NOT EXISTS access_requests (
   device_id  text NOT NULL REFERENCES devices(id),

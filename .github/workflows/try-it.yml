@@ -1,7 +1,9 @@
 name: Try-it kit
+# Windows machines cost money, so this runs only when somebody starts it. Until it is on
+# main, that takes a push to the branch run-try-it.
 on:
   push:
-    paths: ["try-it/**", ".github/workflows/try-it.yml"]
+    branches: [run-try-it]
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

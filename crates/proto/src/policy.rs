@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    elevation::{self, ElevationRule},
     fence::{Fence, MAX_ADDRESSES, MAX_FENCES, plain_name},
     network::{self, NetworkRule},
     storage::{MAX_RULES, StorageRule},
@@ -113,6 +114,9 @@ pub struct Bundle {
     /// Limits on which other computers this one may talk to.
     #[serde(default)]
     pub network: Vec<NetworkRule>,
+    /// Programs that people may start with administrator rights.
+    #[serde(default)]
+    pub elevation: Vec<ElevationRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +215,15 @@ impl Bundle {
                 .with_context(|| format!("network rule {}", rule.name))?;
         }
         network::check_size(&bundle.network)?;
+        for rule in &bundle.elevation {
+            rule.validate()
+                .with_context(|| format!("elevation rule {}", rule.name))?;
+        }
+        ensure!(
+            bundle.elevation.len() <= elevation::MAX_RULES,
+            "a group can have {} elevation rules",
+            elevation::MAX_RULES
+        );
         for rule in &bundle.storage {
             rule.validate()
                 .with_context(|| format!("storage rule {}", rule.name))?;
@@ -295,6 +308,7 @@ mod tests {
             fences: vec![],
             storage: vec![],
             network: vec![],
+            elevation: vec![],
         }
     }
 

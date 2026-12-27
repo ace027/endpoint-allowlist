@@ -281,6 +281,13 @@ Verifier, Windows' own checker for driver mistakes. Never run
 `scripts/load-test-driver.ps1` or the ignored driver test on a computer you care
 about: they change which certificates it trusts and make it block programs.
 
+Both `Driver` and `Restart` use Windows or run long, which costs money, so they only
+run when somebody starts them, on any branch: `Actions`, the workflow, `Run workflow`,
+or `gh workflow run driver.yml --ref <branch>`. Nothing turns red by itself if they were
+forgotten. **Before a change to `driver/` or to agent code that only runs on Windows is
+merged, both must have passed on the exact commit being merged.** The Linux tests run on
+every push.
+
 The `Restart` workflow starts Microsoft's evaluation copy of Windows Server 2022
 in a virtual machine (`scripts/vm`), installs everything there, and restarts it
 while it blocks, cuts its power, plugs in virtual USB drives, and removes
