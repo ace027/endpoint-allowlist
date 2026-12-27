@@ -33,7 +33,10 @@ for name in ["good", "bad"]:
             out.write(text)
     archive(f"{name}.pyz", text)
     py_compile.compile(f"{name}.py", cfile=f"{name}.pyc")
-    ScriptMaker(".", ".").make(f"{name}_tool.py")
+    maker = ScriptMaker(".", ".")
+    # The original is in the same folder, which would count as made already.
+    maker.force = True
+    maker.make(f"{name}_tool.py")
 
 archive("bad.txt", "import sys; sys.exit(7)")
 # A signed program with an archive behind it.
