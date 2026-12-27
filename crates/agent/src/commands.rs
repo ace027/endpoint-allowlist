@@ -47,7 +47,7 @@ pub fn host(original_name: &str) -> u32 {
         "mmc.exe" => HOST_MANAGEMENT,
         "node.exe" => HOST_NODE,
         "java.exe" | "javaw.exe" => HOST_JAVA,
-        "jshell.exe" | "jrunscript.exe" | "jjs.exe" => HOST_JAVA_CONSOLE,
+        "jshell.exe" | "jrunscript.exe" | "jjs.exe" | "jcmd.exe" => HOST_JAVA_CONSOLE,
         name if is_python(name) => HOST_PYTHON,
         _ => 0,
     }
@@ -77,7 +77,7 @@ pub fn read(host: u32, line: &[u16], by_same: bool) -> Command {
         HOST_NODE => node::read(line, arguments, &words),
         HOST_JAVA => java::read(line, arguments, &words),
         HOST_JAVA_TOOL => java::read_tool(arguments),
-        HOST_JAVA_CONSOLE => code("Java console", host, line, arguments),
+        HOST_JAVA_CONSOLE => java::read_console(line, arguments, &words),
         HOST_SCRIPT_HOST if script_host_runs_a_script(&words) => Command::ScriptsOnly,
         HOST_SCRIPT_HOST => Command::Unknown("not a plain script file"),
         HOST_HTML_APPLICATION if arguments.is_some_and(html_runs_a_script) => Command::ScriptsOnly,
