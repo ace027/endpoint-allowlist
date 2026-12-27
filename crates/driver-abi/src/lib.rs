@@ -136,7 +136,8 @@ pub const HOST_HTML_APPLICATION: u32 = 8;
 pub const HOST_PYTHON: u32 = 16;
 pub const HOST_NODE: u32 = 32;
 pub const HOST_JAVA: u32 = 64;
-/// Java's tools that load classes from places somebody names, such as the compiler.
+/// Any other program with Java inside, such as the compiler. The agent finds out when the
+/// program loads Java's library.
 pub const HOST_JAVA_TOOL: u32 = 128;
 /// Java's own programs that run what somebody types.
 pub const HOST_JAVA_CONSOLE: u32 = 256;
@@ -197,7 +198,8 @@ const SCRIPTS: [(&str, u32); 38] = [
 /// after a colon, for an extra data stream, and either one counts.
 ///
 /// Node runs files without an ending too, and `package.json` tells it which file to run,
-/// whatever that one is called.
+/// whatever that one is called. Below `node_modules`, the name of a module can lead to a
+/// file with any ending. Node reads those that end in `.json` as data only.
 pub fn hosts_of(name: &[u16]) -> u32 {
     const DOT: u16 = b'.' as u16;
     let is = |ending: &[u16], text: &str| {
@@ -206,9 +208,10 @@ pub fn hosts_of(name: &[u16]) -> u32 {
                 u8::try_from(*unit).is_ok_and(|u| u.eq_ignore_ascii_case(&byte))
             })
     };
-    let file = name.rsplit(|unit| *unit == u16::from(b'\\')).next();
-    file.unwrap_or(name)
-        .split(|unit| *unit == u16::from(b':'))
+    let mut parts = name.rsplit(|unit| *unit == u16::from(b'\\'));
+    let file = parts.next().unwrap_or(name);
+    let module = parts.any(|folder| is(folder, "node_modules"));
+    file.split(|unit| *unit == u16::from(b':'))
         .filter(|part| !part.is_empty())
         .map(|part| {
             if !part.contains(&DOT) || is(part, "package.json") {
@@ -216,7 +219,9 @@ pub fn hosts_of(name: &[u16]) -> u32 {
             }
             let ending = part.rsplit(|unit| *unit == DOT).next().unwrap_or(part);
             let mut known = SCRIPTS.iter().filter(|(text, _)| is(ending, text));
-            known.next().map_or(0, |(_, hosts)| *hosts)
+            let hosts = known.next().map_or(0, |(_, hosts)| *hosts);
+            let of_node = module && !is(ending, "json");
+            hosts | if of_node { HOST_NODE } else { 0 }
         })
         .fold(0, |hosts, more| hosts | more)
 }
@@ -266,7 +271,8 @@ pub struct VerdictReply {
     pub verdict: u32,
     /// The `HOST_*` value of the program, or zero for any other program. Used for
     /// [`ASK_START`] and [`ASK_PROCESS`], like the next one, and for
-    /// [`ASK_DRIVE`].
+    /// [`ASK_DRIVE`]. For [`ASK_CODE`], anything but zero means that the process becomes
+    /// this kind of host too, by loading the file. The driver asks every time then.
     pub host: u32,
     /// Always zero. It fills the reply up to a multiple of eight bytes, because
     /// the agent sends it behind a header with that alignment, and the filter
@@ -494,6 +500,15 @@ mod tests {
             (r"\a\b.mJs", HOST_NODE),
             (r"\a\Package.json", HOST_NODE),
             (r"\a\other.json", 0),
+            (r"\Node_Modules\socket.io", HOST_NODE),
+            (r"\node_modules\a\b.txt", HOST_NODE),
+            (r"\node_modules\a\b.json", 0),
+            (r"\node_modules\a\package.json", HOST_NODE),
+            (
+                r"\node_modules\a\b.vbs",
+                HOST_SCRIPT_HOST | HOST_HTML_APPLICATION | HOST_NODE,
+            ),
+            (r"\a\node_modules.txt", 0),
             (r"\a\", 0),
             (r"\a\X.java", HOST_JAVA | HOST_JAVA_CONSOLE),
             (r"\a\b.ps1x", 0),

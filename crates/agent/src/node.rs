@@ -100,9 +100,11 @@ fn gets_checked(name: &str) -> bool {
     let drive =
         matches!(name.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
     let path = if drive { &name[2..] } else { name };
+    // Its folder does not count, because Node can take another way to the same file.
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     // For a folder, Node looks for `package.json` and `index.js` in it.
     !path.contains([':', '?', '#', '%'])
-        && (matches!(path, "." | "..") || is_script(&path.replace('/', r"\"), HOST_NODE))
+        && (matches!(path, "." | "..") || is_script(file, HOST_NODE))
 }
 
 pub fn read(line: &[u16], arguments: Option<&str>, words: &[&str]) -> Command {

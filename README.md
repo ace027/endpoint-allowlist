@@ -54,7 +54,7 @@ when one of these opens it:
 | Windows Script Host | `.vbs` `.vbe` `.js` `.jse` `.wsf` `.wsh` `.wsc` `.sct` |
 | HTML applications (`mshta`) | the same, and `.hta` `.htm` `.html` |
 | Python | `.py` `.pyw` `.pyc` `.pth` `._pth`, archives (`.pyz` `.pyzw` `.zip` `.egg` `.whl`), and programs with an archive at their end |
-| Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, and `package.json` |
+| Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` but other `.json` files |
 | Java | classes, archives that hold classes (`.jar` and any other name), Java's own library, and `.java` |
 
 Copying or renaming one of these programs does not help, because the agent goes
@@ -97,8 +97,10 @@ approval. Record them in learning first. Besides that:
   every computer, so they are refused while programs are blocked. Node then uses the
   original. `npm install` does not work while programs are blocked.
 - A start is refused when `NODE_OPTIONS` holds an option that the agent does not know.
-- An approved script can load a file with any name as code. The agent checks only the
-  names in the table.
+- An approved script can load a file with any name as code, such as `require("./foo.bar")`.
+  The agent checks only the files in the table. So the person who starts an approved
+  script can choose what such a file holds, for example by copying the script into a
+  folder of their own. It takes no other script for that.
 
 **Java:**
 
@@ -107,11 +109,18 @@ approval. Record them in learning first. Besides that:
   some of Java's own classes run other code.
 - `jshell` and `jrunscript` need approval for the whole command line.
 - Options in a file (`@FILE`), and options in the environment that open Java to a
-  debugger, are refused. On the command line, a debugger needs approval.
+  debugger or to management from outside, are refused. On the command line of `java`,
+  those two need approval.
+- Every program that loads Java's library (`jvm.dll`) counts as Java from then on, such as
+  `jar`, `jps` and the compiler, and also programs that bring their own Java. Such a
+  program cannot load the library when it passes on one of the options above. An approved
+  program with Java inside that keeps classes of its own on each computer needs those
+  approved too.
+- `jar` cannot list or unpack an archive with classes that has no approval.
 - Developers compile new classes all the time, and each would need approval.
 
-Programs that carry their own Node or Java inside, such as Electron apps, count as
-programs. The scripts and classes that they load are not checked.
+Programs that carry their own Node inside, such as Electron apps, count as programs. The
+scripts that they load are not checked.
 
 **Files on network shares** are opened with the rights of the person whose program uses
 them, because the computer itself often has none there. If the agent cannot open a file
