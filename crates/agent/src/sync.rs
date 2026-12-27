@@ -3,7 +3,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -16,7 +16,7 @@ use proto::{
     sign::{PrivateKey, PublicKey},
     wire::*,
 };
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
 
 use crate::{
@@ -27,6 +27,10 @@ use crate::{
 };
 
 const MAX_ANSWER: u64 = 64 << 20;
+/// How many requests for administrator rights can wait for an answer. Guesses. They keep
+/// one person from crowding out the others.
+const MAX_WAITING: usize = 50;
+const MAX_WAITING_EACH: usize = 5;
 
 struct Client {
     agent: ureq::Agent,
@@ -184,11 +188,21 @@ pub fn request_access(
     Agent::load(dir)?;
     let file = os::inspect(path)?;
     let path = path.to_string_lossy().into_owned();
+    let id = random_hex(12);
     if let Some(wanted) = &elevate {
         wanted.validate(&file, &path)?;
+        let asked = Asked {
+            id: id.clone(),
+            sha256: file.sha256.clone(),
+            path: path.clone(),
+            wanted: wanted.clone(),
+        };
+        if let Some(same) = Asked::note(dir, asked)? {
+            return Ok(same);
+        }
     }
     let request = AccessRequest {
-        id: random_hex(12),
+        id,
         file,
         path,
         user: user.into(),
@@ -199,6 +213,56 @@ pub fn request_access(
     fs::create_dir_all(&folder)?;
     write_json(&folder.join(format!("{}.json", request.id)), &request)?;
     Ok(request.id)
+}
+
+/// A request for administrator rights that nobody has answered yet. Anyone can make
+/// them, unlike the others.
+#[derive(Serialize, Deserialize)]
+struct Asked {
+    id: String,
+    sha256: String,
+    path: String,
+    wanted: Wanted,
+}
+
+impl Asked {
+    /// Remembers a new request, or returns the ID of the same one from before.
+    fn note(dir: &Path, new: Self) -> Result<Option<String>> {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let file = dir.join("asked.json");
+        let mut all: Vec<Self> = read_json(&file)?.unwrap_or_default();
+        // Looked at in this order, because a sent request becomes a pending one before
+        // its file goes.
+        let unsent = |id: &str| dir.join("requests").join(format!("{id}.json")).exists();
+        let not_sent: Vec<bool> = all.iter().map(|asked| unsent(&asked.id)).collect();
+        let state = Agent::load(dir)?.state;
+        let mut not_sent = not_sent.into_iter();
+        all.retain(|asked| {
+            let pending = state.requests.get(&asked.id).map(String::as_str) == Some("pending");
+            not_sent.next() == Some(true) || pending
+        });
+        let same = |asked: &&Self| {
+            asked.sha256 == new.sha256 && asked.path == new.path && asked.wanted == new.wanted
+        };
+        if let Some(asked) = all.iter().find(same) {
+            return Ok(Some(asked.id.clone()));
+        }
+        let own = all
+            .iter()
+            .filter(|asked| asked.wanted.sid == new.wanted.sid);
+        ensure!(
+            own.count() < MAX_WAITING_EACH,
+            "{MAX_WAITING_EACH} of your requests are waiting for an answer already"
+        );
+        ensure!(
+            all.len() < MAX_WAITING,
+            "too many requests are waiting for an answer already"
+        );
+        all.push(new);
+        write_json(&file, &all)?;
+        Ok(None)
+    }
 }
 
 fn waiting_requests(folder: &Path) -> Result<Vec<AccessRequest>> {

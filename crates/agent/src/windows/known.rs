@@ -41,7 +41,8 @@ const MAX_FILES: usize = 100_000;
 const STARTUP: Duration = Duration::from_secs(600);
 /// The account that Windows installs and updates itself with. Not even an
 /// administrator's ordinary files belong to it.
-const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+pub const TRUSTED_INSTALLER: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
 pub struct Known {
     path: PathBuf,

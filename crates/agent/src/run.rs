@@ -40,6 +40,8 @@ pub struct Shared {
     #[cfg(windows)]
     pub network: crate::windows::network::Network,
     #[cfg(windows)]
+    pub rights: crate::windows::rights::Rights,
+    #[cfg(windows)]
     pub web: crate::windows::web::Web,
     /// When an unlock code runs out. Kept in memory only, so a restart always
     /// ends it.
@@ -260,6 +262,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
         storage: Default::default(),
         #[cfg(windows)]
         network: Default::default(),
+        #[cfg(windows)]
+        rights: Default::default(),
         #[cfg(windows)]
         web: Default::default(),
         unlocked: Mutex::default(),

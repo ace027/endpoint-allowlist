@@ -45,7 +45,12 @@ pub struct Permissions(PSECURITY_DESCRIPTOR);
 
 impl Permissions {
     pub fn administrators_only() -> Result<Self> {
-        let rules = wide("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        Self::of("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    }
+
+    /// Takes the permissions in Windows' own notation, SDDL.
+    pub fn of(rules: &str) -> Result<Self> {
+        let rules = wide(rules);
         let mut descriptor = null_mut();
         // SAFETY: the text ends in zero, and the result is freed on drop.
         let done = unsafe {
