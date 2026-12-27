@@ -1,5 +1,6 @@
 //! Keeps the driver's network rules in step with the policy, and reports what they
-//! are against.
+//! are against. Also tells the driver whether there are web rules, because both kinds
+//! can cut a computer off and share the way back from that.
 
 use std::{
     sync::{Mutex, MutexGuard},
@@ -22,7 +23,7 @@ use super::{
 pub use crate::network::{exempt, needs_files};
 use crate::{
     judge::Judge,
-    network::{Trial, table},
+    network::{Trial, refuses_sites, table},
     run::{Shared, lock, log},
 };
 
@@ -51,12 +52,17 @@ impl Network {
 
     pub fn tell(&self, judge: &Judge, driver: &Driver, refusing: bool) -> Result<()> {
         let (command, targets) = table(rules(judge), refusing);
+        let web = judge.policy.as_ref().map_or(&[][..], |policy| &policy.web);
         // Until the driver has them, no check-in can prove anything about them.
         self.trial().refusing = false;
         driver.set_rules(command, &targets)?;
+        let refusing_sites = refusing && refuses_sites(web);
+        driver.look_at_visits(!web.is_empty(), refusing_sites)?;
         let failed = judge.mode == Mode::Enforce && !refusing;
         if failed {
-            log("the network rules only watch, because the server cannot be reached under them");
+            log(
+                "the network and web rules only watch, because the server cannot be reached under them",
+            );
         }
         let (mark, proven) = (&judge.network_mark, &judge.proven_network);
         self.trial()

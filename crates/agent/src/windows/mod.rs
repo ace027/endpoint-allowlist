@@ -15,3 +15,4 @@ pub mod rights;
 pub mod service;
 pub mod storage;
 mod temporary;
+pub mod web;

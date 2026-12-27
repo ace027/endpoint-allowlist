@@ -1,5 +1,5 @@
 //! Turns the network rules of a policy into what the driver works with, and looks
-//! after the way back from a rule that cuts this computer off.
+//! after the way back from a network or web rule that cuts this computer off.
 
 use std::time::{Duration, Instant};
 
@@ -7,6 +7,8 @@ use driver_abi::{ANY_PROGRAM, Command, Target};
 use proto::{
     fence::Program,
     network::{Direction, NetworkRule, target},
+    policy::Action,
+    web::WebRule,
 };
 use sha2::{Digest, Sha256};
 
@@ -40,13 +42,22 @@ fn is_held(rule: &NetworkRule) -> bool {
     !rule.watch
 }
 
-/// Names the rules that can refuse something, or is empty if there are none. A
-/// change elsewhere in the policy leaves it as it is.
-pub fn mark(rules: &[NetworkRule]) -> String {
+/// Whether any web rule can refuse something.
+pub fn refuses_sites(rules: &[WebRule]) -> bool {
+    let mut all = rules.iter();
+    all.any(|rule| rule.action == Action::Deny && !rule.watch)
+}
+
+/// Names the network and web rules that can refuse something, or is empty if there are
+/// none. A change elsewhere in the policy leaves it as it is.
+pub fn mark(rules: &[NetworkRule], web: &[WebRule]) -> String {
     let held: Vec<_> = rules.iter().filter(|rule| is_held(rule)).collect();
-    if held.is_empty() {
+    // Those that allow something count as well, because without them less is allowed.
+    let web = if refuses_sites(web) { web } else { &[] };
+    if held.is_empty() && web.is_empty() {
         return String::new();
     }
+    let held = (held, web);
     // Rules are plain data, which always has a JSON form.
     hex::encode(Sha256::digest(
         serde_json::to_vec(&held).unwrap_or_default(),
@@ -244,11 +255,22 @@ mod tests {
             serde_json::from_value(json!({"name": name, "direction": "out", "watch": watch}))
                 .unwrap()
         };
-        assert_eq!(mark(&[rule("a", true)]), "");
-        let old = mark(&[rule("a", false)]);
-        assert_eq!(old, mark(&[rule("a", false), rule("b", true)]));
-        let new = mark(&[rule("b", false)]);
+        assert_eq!(mark(&[rule("a", true)], &[]), "");
+        let old = mark(&[rule("a", false)], &[]);
+        assert_eq!(old, mark(&[rule("a", false), rule("b", true)], &[]));
+        let new = mark(&[rule("b", false)], &[]);
         assert_ne!(old, new);
+        let web = |action: &str, watch: bool| -> WebRule {
+            let rule = json!({"name": "w", "action": action, "sites": ["*"], "watch": watch});
+            serde_json::from_value(rule).unwrap()
+        };
+        let harmless = [web("deny", true), web("allow", false)];
+        assert_eq!(mark(&[], &harmless), "");
+        assert_eq!(mark(&[rule("a", false)], &harmless), old);
+        let refusing = mark(&[], &[web("deny", false)]);
+        assert!(!refusing.is_empty());
+        let both = [web("deny", false), web("allow", false)];
+        assert_ne!(mark(&[], &both), refusing);
 
         let mut trial = Trial::default();
         let start = Instant::now();

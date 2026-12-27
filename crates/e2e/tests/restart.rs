@@ -348,6 +348,74 @@ async fn usb_drives(windows: &Windows, lab: &Lab<'_>, folder: &Path) {
     windows.pull_out(&disk, f).await;
 }
 
+/// Refuses all websites. That must not reach the agent's own server, which is one
+/// for Windows as well.
+async fn websites(windows: &Windows, lab: &Lab<'_>) {
+    let here = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = here.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in here.incoming() {
+            let mut stream = stream.unwrap();
+            let _ = stream.read(&mut [0; 1000]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    let server = lab.admin.server.url.rsplit(':').next().unwrap();
+    let visit = |what: &str, port: &str| {
+        windows.start(&format!(r"C:\lab\fenced.exe {what} 10.0.2.2:{port}"))
+    };
+    let port = port.to_string();
+    let named = || visit("http example.com", &port);
+    let without_name = || visit("tls -", &port);
+    let own_server = || visit("tls -", server);
+
+    println!("Websites without a rule");
+    assert_eq!(named(), "0");
+    assert_eq!(own_server(), "0");
+
+    println!("No websites at all");
+    let path = format!("groups/{}/web", lab.group);
+    let rule = json!({"name": "All", "action": "deny", "sites": ["*"]});
+    let id = lab.admin.post(&path, json!({ "rule": rule })).await["id"].clone();
+    let id = id.as_str().unwrap();
+    lab.settled("blocking").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let check = async || {
+        assert_eq!(named(), "5");
+        assert_eq!(without_name(), "5");
+        assert_eq!(own_server(), "0");
+        for _ in 0..3 {
+            let before = lab.computer().await["last_seen"].clone();
+            until("the agent checks in", lab.patience, async || {
+                lab.computer().await["last_seen"] != before
+            })
+            .await;
+        }
+    };
+    check().await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let seen = lab.admin.get(&format!("web/{id}/events")).await;
+    println!("  {seen:#}");
+    for host in ["example.com", "10.0.2.2"] {
+        let mut all = seen.as_array().unwrap().iter();
+        let found = all.find(|event| event["host"] == host && event["blocked"] == true);
+        let program = found.expect("not reported")["program"].as_str().unwrap();
+        assert!(program.ends_with("fenced.exe"), "{program}");
+    }
+
+    println!("After a restart");
+    windows.restart_politely().await;
+    heard_from(lab, "blocking").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    check().await;
+
+    println!("Websites are open again");
+    lab.admin.post(&format!("web/{id}/revoke"), json!({})).await;
+    lab.settled("blocking").await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(named(), "0");
+}
+
 /// Rules about the network, while the driver is blocking. Windows reaches this
 /// computer at 10.0.2.2, and this computer reaches Windows at `INCOMING`.
 async fn network(windows: &Windows, lab: &Lab<'_>) {
@@ -570,6 +638,7 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
 
     usb_drives(&windows, &lab, server.folder.path()).await;
     network(&windows, &lab).await;
+    websites(&windows, &lab).await;
 
     println!("Safe Mode");
     windows.works("bcdedit.exe /set {default} safeboot network");

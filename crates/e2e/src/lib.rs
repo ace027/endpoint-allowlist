@@ -35,7 +35,7 @@ pub struct Server {
 }
 
 pub struct Admin<'a> {
-    server: &'a Server,
+    pub server: &'a Server,
     cookie: String,
 }
 

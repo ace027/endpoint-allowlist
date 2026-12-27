@@ -1,4 +1,4 @@
-//! A program for the tests of fences and storage rules. It tries one thing and
+//! A program for the tests of fences and of storage, network and web rules. It tries one thing and
 //! exits with 0 if that worked or 5 if Windows refused it.
 
 #[cfg(not(windows))]
@@ -30,7 +30,7 @@ fn main() -> std::process::ExitCode {
 mod windows {
     use std::{
         fs,
-        io::{Error, ErrorKind, Result},
+        io::{Error, ErrorKind, Read, Result, Write},
         net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
         os::windows::{
             fs::OpenOptionsExt,
@@ -171,6 +171,58 @@ mod windows {
                 let socket = UdpSocket::bind("127.0.0.1:0")?;
                 socket.send_to(b"hello", address).map(drop)?;
             }
+            // These go to a website, `-` being one without a name. Whether it likes
+            // what it gets makes no difference, as long as it answers.
+            ["tls", name, address] => return visit(address, &[&hello(name)]),
+            ["tls-slow", name, address] => {
+                let hello = hello(name);
+                let (start, rest) = hello.split_at(30);
+                let (middle, end) = rest.split_at(40);
+                return visit(address, &[start, middle, end]);
+            }
+            ["http", name, address] => return visit(address, &[&get(name)]),
+            // Tells how many got an answer.
+            ["many", count, name, address] => {
+                let started = Instant::now();
+                let hello = hello(name);
+                let answered = std::thread::scope(|scope| {
+                    let one = || visit(address, &[&hello]);
+                    let count = count.parse().unwrap();
+                    let all: Vec<_> = (0..count).map(|_| scope.spawn(one)).collect();
+                    let all = all.into_iter().map(|one| one.join().unwrap());
+                    all.filter(|code| matches!(code, Ok(0))).count()
+                });
+                println!("{answered} {}", started.elapsed().as_millis());
+            }
+            // Asks twice over one connection, the second time once there is a file.
+            ["keep", name, address, file] => {
+                let mut stream = open_website(address)?;
+                stream.write_all(&get(name))?;
+                let mut answer = vec![0; 100_000];
+                assert_ne!(stream.read(&mut answer)?, 0);
+                println!("ready");
+                while !std::path::Path::new(file).exists() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                stream.write_all(&get(name))?;
+                return Ok(if stream.read(&mut answer)? == 0 { 5 } else { 0 });
+            }
+            // Asks for a version of QUIC that no server has. It then says which ones
+            // it does have.
+            ["quic", address] => {
+                let mut packet = vec![0xC0, 0x1A, 0x2A, 0x3A, 0x4A, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+                packet.resize(1200, 0);
+                let socket = UdpSocket::bind("0.0.0.0:0")?;
+                socket.connect(address)?;
+                socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+                for _ in 0..3 {
+                    // Refused packets can be an error or just disappear.
+                    if socket.send(&packet).is_ok() && socket.recv(&mut [0; 1500]).is_ok() {
+                        return Ok(0);
+                    }
+                }
+                return Ok(5);
+            }
             // Exits with 5 as well when nobody gets through to it.
             ["listen", address] => {
                 let listener = TcpListener::bind(address)?;
@@ -199,6 +251,75 @@ mod windows {
             _ => panic!("unknown arguments"),
         }
         Ok(0)
+    }
+
+    fn open_website(address: &str) -> Result<TcpStream> {
+        let address: SocketAddr = address.parse().unwrap();
+        let stream = TcpStream::connect_timeout(&address, Duration::from_secs(10))?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        Ok(stream)
+    }
+
+    fn visit(address: &str, parts: &[&[u8]]) -> Result<u8> {
+        let mut stream = open_website(address)?;
+        let mut talk = || {
+            for (number, part) in parts.iter().enumerate() {
+                if number > 0 {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                stream.write_all(part)?;
+            }
+            stream.read(&mut [0; 100])
+        };
+        match talk() {
+            Ok(0) => Ok(5),
+            Ok(_) => Ok(0),
+            Err(error) => match error.kind() {
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => Ok(5),
+                // No answer at all is a mistake somewhere.
+                _ => Err(Error::other(error.to_string())),
+            },
+        }
+    }
+
+    fn get(name: &str) -> Vec<u8> {
+        format!("GET / HTTP/1.1\r\nHost: {name}\r\nUser-Agent: test\r\n\r\n").into()
+    }
+
+    /// The start of an encrypted connection, in TLS 1.3 or 1.2. Our own server closes
+    /// connections without a word if they cannot do 1.3.
+    fn hello(name: &str) -> Vec<u8> {
+        let long = |bytes: &[u8]| [&(bytes.len() as u16).to_be_bytes()[..], bytes].concat();
+        let mut extensions = [
+            &[0, 10][..],
+            &long(&long(&[0, 29, 0, 23])),
+            &[0, 11],
+            &long(&[1, 0]),
+            &[0, 13],
+            &long(&long(&[4, 3, 8, 4, 4, 1])),
+            &[0, 43],
+            &long(&[4, 3, 4, 3, 3]),
+            &[0, 51],
+            &long(&long(&[&[0, 29][..], &long(&[9; 32])].concat())),
+        ]
+        .concat();
+        if name != "-" {
+            let entry = [&[0][..], &long(name.as_bytes())].concat();
+            extensions.extend([&[0, 0][..], &long(&long(&entry))].concat());
+        }
+        let ciphers = [0x13, 1, 0xC0, 0x2B, 0xC0, 0x2F, 0xC0, 0x2C, 0xC0, 0x30];
+        let body = [
+            &[3, 3][..],
+            &[7; 32],
+            &[0],
+            &long(&ciphers),
+            &[1, 0],
+            &long(&extensions),
+        ]
+        .concat();
+        let message = [&[1, 0][..], &long(&body)].concat();
+        [&[22, 3, 1][..], &long(&message)].concat()
     }
 
     fn start_under(parent: &str, line: &str) -> Result<u8> {
