@@ -16,9 +16,6 @@ jobs:
     defaults: { run: { shell: pwsh } }
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
-        id: narrow
-        with: { python-version: "3.12", architecture: x86, update-environment: false }
       - uses: actions/cache/restore@v5
         with:
           path: |
@@ -38,8 +35,5 @@ jobs:
       - name: Load the driver
         run: ./scripts/load-test-driver.ps1
       - name: Test
-        env:
-          ALLOWLIST_THROWAWAY_COMPUTER: "yes"
-          RUST_BACKTRACE: "1"
-          PYTHON_32: ${{ steps.narrow.outputs.python-path }}
+        env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
         run: cargo test --workspace --locked --test runtimes -- --ignored --nocapture
