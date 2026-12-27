@@ -296,7 +296,11 @@ mod windows {
             Ok(0) => Ok(5),
             Ok(_) => Ok(0),
             Err(error) => match error.kind() {
-                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => Ok(5),
+                // It is open already, so only this computer can refuse access now. Windows
+                // says that instead of a reset once in a while.
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::PermissionDenied => Ok(5),
                 // No answer at all is a mistake somewhere.
                 _ => Err(Error::other(error.to_string())),
             },
