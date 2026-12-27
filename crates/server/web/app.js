@@ -784,9 +784,11 @@ async function dangers() {
 let search = "";
 async function computers() {
   const list = await api(ofClient(`devices?search=${encodeURIComponent(search)}`));
+  // A computer tells about each problem once, so the last one stays here for a day.
+  const problem = (d) => d.last_error || (Date.now() - new Date(d.problem_at || 0) < 86_400_000 ? d.problem : "");
   const state = (d) => d.revoked_at ? tag("Removed", "bad")
     : d.duplicate_at ? tag("Possible copy", "bad")
-    : d.last_error ? tag("Problem", "warn")
+    : problem(d) ? tag("Problem", "warn")
     : d.applied_version === d.current_version ? tag("Up to date", "good") : tag("Waiting for policy", "warn");
   return [
     el("h1", {}, "Computers"),
@@ -794,7 +796,7 @@ async function computers() {
       el("input", { name: "q", value: search, placeholder: "Computer name", ariaLabel: "Computer name" }), el("button", {}, "Search")),
     table(["Computer", !client && "Client", "Group", "State", "Mode", "Last check-in", ""], list.map((d) => [
       [d.hostname, el("span", { className: "sub" }, `${d.platform}, ${d.id}`)], !client && d.client_name, d.group_name,
-      [state(d), d.last_error && el("span", { className: "sub" }, d.last_error)],
+      [state(d), problem(d) && el("span", { className: "sub" }, `${d.problem_at ? `${date(d.problem_at)}: ` : ""}${problem(d)}`)],
       [modeTag(d.applied_mode), d.driver && el("span", { className: "sub" }, `Driver ${d.driver}`),
         d.protection && el("span", { className: "sub" }, `Tamper protection ${d.protection}`)], date(d.last_seen),
       can("admin", d.client_id) && !d.revoked_at && el("div", { className: "actions" },
