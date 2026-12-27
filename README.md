@@ -221,7 +221,9 @@ request. There is no button or menu for this yet.
 - **The person's own account never gets the rights.** The program runs as an account
   that is made for this one start and removed afterwards, with its own empty profile.
   So it does not see the person's settings, mapped drives or saved passwords.
-- **It cannot start other programs** unless the rule says so.
+- **It cannot start other programs** unless the rule says so, not even from an open or
+  save window. Such a window can still rename, delete and save files as an
+  administrator, so choose programs that have none, or that you trust people with.
 - **It runs from a place that the person cannot change.** If the person could change
   the program or its folder, a copy of the program alone runs instead. A program that
   needs the files next to it then fails, and has to be installed properly first.
