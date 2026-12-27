@@ -1,0 +1,45 @@
+name: Runtimes
+# Takes a while and needs a machine of its own, so somebody has to start it. The README
+# tells when that is needed.
+on: workflow_dispatch
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  GIT_DEFAULT_HASH: sha256
+jobs:
+  runtimes:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        id: narrow
+        with: { python-version: "3.12", architecture: x86, update-environment: false }
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            driver/target
+            target
+          key: driver-none
+          restore-keys: driver-
+      - name: Build
+        run: |
+          Push-Location driver; cargo build --release --locked; if ($LASTEXITCODE) { exit 1 }; Pop-Location
+          cargo build --workspace --bins --tests --locked
+      - name: Start PostgreSQL
+        run: |
+          $service = Get-Service postgresql* ; Set-Service $service.Name -StartupType Manual; Start-Service $service.Name
+          "DATABASE_URL=postgres://postgres:root@127.0.0.1:5432/postgres" >> $env:GITHUB_ENV
+      - name: Load the driver
+        run: ./scripts/load-test-driver.ps1
+      - name: Test
+        env:
+          ALLOWLIST_THROWAWAY_COMPUTER: "yes"
+          RUST_BACKTRACE: "1"
+          PYTHON_32: ${{ steps.narrow.outputs.python-path }}
+        run: cargo test --workspace --locked --test runtimes -- --ignored --nocapture
