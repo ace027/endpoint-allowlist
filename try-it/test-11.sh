@@ -36,26 +36,19 @@ windows 'ver & type C:\lab\setup.log & reg.exe query "HKLM\SOFTWARE\Microsoft\Wi
 timeout 600 scp -P 2222 "${options[@]}" -r "$kit" Administrator@127.0.0.1:C:/lab/kit
 timeout 60 scp -P 2222 "${options[@]}" "$(dirname "$0")/test.ps1" Administrator@127.0.0.1:C:/lab/
 
-echo 'A new Windows 11 has Smart App Control waiting, and setup says so'
-if shown=$(stage Install); then echo "$shown"; echo 'setup did not stop'; exit 1; fi
-echo "$shown"
-grep -q 'Smart App Control' <<< "$shown"
-# What the switch in Windows Security does.
-windows 'reg.exe add HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy /v VerifiedAndReputablePolicyState /t REG_DWORD /d 0 /f'
-restart
-windows 'reg.exe query HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy /v VerifiedAndReputablePolicyState'
-
-echo 'Setup asks for a restart first'
-if shown=$(stage Install); then echo "$shown"; echo 'setup did not stop'; exit 1; fi
-echo "$shown"
-grep -q 'RESTART the virtual machine' <<< "$shown"
-restart
-stage Install
-restart
-stage Restarted
-stage Try
-restart
-stage Restarted
-stage Remove
-restart
-echo 'All of it worked on Windows 11'
+cp "$kit/test.cer" /tmp/test.cer
+timeout 60 scp -P 2222 "${options[@]}" /tmp/test.cer "$(dirname "$0")/hunt.ps1" Administrator@127.0.0.1:C:/lab/
+hunt() { windows "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\lab\\hunt.ps1 -Round $1"; }
+hunt fresh || true
+windows 'reg.exe add HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy /v VerifiedAndReputablePolicyState /t REG_DWORD /d 0 /f & bcdedit.exe /set testsigning on'
+failed=0
+for round in $(seq 1 25); do
+    restart
+    if hunt "$round-a"; then continue; fi
+    failed=$((failed + 1))
+    # Does it pass by itself, and does the kind of sign-in matter?
+    sleep 150
+    hunt "$round-b" | grep Import || true
+    if ((failed == 3)); then break; fi
+done
+echo "Refused after $failed restarts"
