@@ -134,9 +134,23 @@ async fn a_ticket_says_exactly_what_the_rule_does() {
     // The relay learns who wants to talk to whom, and not where that leads.
     let call: Pass = key.open_paper(&answer.pass).unwrap();
     call.check(&caller_key, Utc::now()).unwrap();
-    let text = serde_json::to_string(&call).unwrap();
-    assert!(text.contains(&gateway.id) && text.contains(&paper.id));
-    assert!(!text.contains("corp.example") && !text.contains("443"));
+    // Names every field, so that a new one has to be looked at here.
+    let Pass {
+        client,
+        computer,
+        key: for_key,
+        purpose,
+        until: _,
+    } = call;
+    assert_eq!((client, computer), (pass.client, caller.id.clone()));
+    assert_eq!(for_key, caller_key);
+    assert_eq!(
+        purpose,
+        Purpose::Call {
+            gateway: gateway.id.clone(),
+            id: paper.id.clone(),
+        }
+    );
 
     assert_eq!(
         refused(&caller, &ask(&id, 80)).await,
