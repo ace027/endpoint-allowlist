@@ -1,6 +1,6 @@
 name: Try-it kit
-# Windows machines cost money, so this runs only when somebody starts it. Until it is on
-# main, that takes a push to the branch run-try-it.
+# This takes a while, so it runs only when somebody starts it. Until it is on main, that
+# takes a push to the branch run-try-it.
 on:
   push:
     branches: [run-try-it]
