@@ -363,8 +363,6 @@ impl Lab<'_> {
                 && computer["applied_version"] == computer["current_version"]
         })
         .await;
-        // The driver is told within a fraction of a second of the check-in.
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     pub async fn unapproved(&self) -> Vec<Value> {

@@ -30,7 +30,8 @@ for name in ["good", "bad"]:
     text = f"#!python\nimport sys\n# {name}\nsys.exit(7)\n"
     for file in [f"{name}.py", f"{name}.pyw", f"{name}_tool.py"]:
         with open(file, "w") as out:
-            out.write(text)
+            # A file with the same contents as another could be reported under either name.
+            out.write(f"{text}# {file}\n")
     archive(f"{name}.pyz", text)
     py_compile.compile(f"{name}.py", cfile=f"{name}.pyc")
     maker = ScriptMaker(".", ".")
