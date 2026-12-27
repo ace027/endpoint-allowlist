@@ -33,9 +33,6 @@ use super::{known::TRUSTED_INSTALLER, people};
 
 /// Windows itself, the administrators' group, and what installs Windows' updates.
 const TRUSTED: [&str; 3] = ["S-1-5-18", "S-1-5-32-544", TRUSTED_INSTALLER];
-/// Services with an account of their own begin like this. Windows gives some of them a
-/// file in System32, such as `tls_branding_config.xml`, so there they count as Windows.
-const SERVICES: &str = "S-1-5-80-";
 /// Stands for the owner, who is one of those.
 const OWNER_RIGHTS: &str = "S-1-3-4";
 /// A guess. System32 has around 5,000.
@@ -93,6 +90,13 @@ fn same(one: &Path, other: &Path) -> bool {
     one.as_os_str().eq_ignore_ascii_case(other.as_os_str())
 }
 
+/// The two accounts that Windows' services share, and those that are for one service
+/// alone. Nobody signs in with them. Windows gives them a few files in System32, such as
+/// `tls_branding_config.xml`, so there they count as Windows.
+fn is_service(who: &str) -> bool {
+    matches!(who, "S-1-5-19" | "S-1-5-20") || who.starts_with("S-1-5-80-")
+}
+
 /// Opens a file or folder itself, not what it may point to.
 fn open(path: &Path) -> Result<File> {
     OpenOptions::new()
@@ -126,7 +130,7 @@ fn volume(file: &File) -> Result<Vec<u16>> {
 
 /// Fails if anybody else owns it or has one of these rights to it.
 fn only_trusted(path: &Path, rights: u32, services: bool) -> Result<()> {
-    let trusted = |who: &str| TRUSTED.contains(&who) || services && who.starts_with(SERVICES);
+    let trusted = |who: &str| TRUSTED.contains(&who) || services && is_service(who);
     let file = open(path)?;
     let shown = path.display();
     ensure!(
