@@ -325,7 +325,7 @@ impl Account {
                 size_of::<u32>() as u32,
             )
         };
-        ensure!(moved != 0, last_error());
+        ensure!(moved != 0, "move it to your desktop: {}", last_error());
         Ok(token)
     }
 }
@@ -347,7 +347,9 @@ fn is_administrator(token: &OwnedHandle) -> bool {
 
 /// Windows signs an administrator in twice, and hands out the half without the rights.
 fn other_half(token: &OwnedHandle) -> Result<OwnedHandle> {
-    let raw = information(token.as_raw_handle(), TokenLinkedToken).ok_or_else(last_error)?;
+    let raw = information(token.as_raw_handle(), TokenLinkedToken)
+        .ok_or_else(last_error)
+        .context("find the half with the rights")?;
     // SAFETY: Windows filled it in with a handle that is ours from here on.
     unsafe {
         let linked = (*raw.as_ptr().cast::<TOKEN_LINKED_TOKEN>()).LinkedToken;
@@ -574,7 +576,7 @@ fn create(plan: &Plan, token: &OwnedHandle, job: &OwnedHandle) -> Result<(u32, O
         let set = |which: u32, value: *const c_void, size: usize| {
             let set =
                 UpdateProcThreadAttribute(list, 0, which as usize, value, size, null_mut(), null());
-            ensure!(set != 0, last_error());
+            ensure!(set != 0, "limit the program: {}", last_error());
             Ok(())
         };
         // Inside the job from its first moment on.

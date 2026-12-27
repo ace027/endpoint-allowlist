@@ -154,7 +154,8 @@ pub fn information(token: HANDLE, kind: TOKEN_INFORMATION_CLASS) -> Option<Vec<u
     unsafe {
         GetTokenInformation(token, kind, null_mut(), 0, &mut length);
         let mut buffer = vec![0u64; (length as usize).div_ceil(8).max(8)];
-        let size = size_of_val(&buffer[..]) as u32;
+        // Exactly that much, or Windows refuses for some kinds.
+        let size = length;
         let read =
             GetTokenInformation(token, kind, buffer.as_mut_ptr().cast(), size, &mut length) != 0;
         read.then_some(buffer)
