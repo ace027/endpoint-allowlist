@@ -15,7 +15,8 @@ use std::{
 use anyhow::Result;
 use driver_abi::{
     ASK_CODE, ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, ASK_VISIT,
-    FLAG_ANY_NAME, HOST_PYTHON, REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
+    FLAG_ANY_NAME, HOST_JAVA, HOST_JAVA_CONSOLE, HOST_JAVA_TOOL, HOST_NODE, HOST_PYTHON,
+    REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
 };
 use proto::policy::{File, Mode};
 
@@ -27,8 +28,9 @@ use super::{
 };
 use crate::{
     commands::{self, Command},
+    contents, java,
     judge::Judge,
-    os, python,
+    node, os, python,
     run::{Driver as Told, Shared, lock, log},
     version,
 };
@@ -295,11 +297,14 @@ fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
 
 /// Why nobody can tell what a program would run, if the reason is in its environment.
 fn environment_refuses(host: u32, process: u64) -> Option<&'static str> {
-    if host != HOST_PYTHON {
-        return None;
-    }
+    let refuses = match host {
+        HOST_PYTHON => python::refuses,
+        HOST_NODE => node::refuses,
+        HOST_JAVA | HOST_JAVA_TOOL | HOST_JAVA_CONSOLE => java::refuses,
+        _ => return None,
+    };
     match environment::read(process) {
-        Ok(all) => python::refuses(&all),
+        Ok(all) => refuses(&all),
         Err(error) => {
             log(format!(
                 "cannot read the environment of {process}: {error:#}"
@@ -346,6 +351,17 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
     {
         return answer_copy(shared, driver, question, path, &sources);
     }
+    if question.request.ask == ASK_SCRIPT
+        && !any_name
+        && path
+            .as_ref()
+            .and_then(|path| path.to_str())
+            .is_some_and(node::is_cache)
+    {
+        // Different on every computer, and Node goes on without it.
+        let run = !wants_blocking(&shared.judge());
+        return driver.answer(question, run, About::default());
+    }
     let judge = shared.judge();
     let checked = path
         .as_deref()
@@ -353,7 +369,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         .and_then(|path| {
             let script = question.request.ask == ASK_SCRIPT;
             let mut file = question.open(path)?;
-            if any_name && !python::holds_modules(&mut file)? {
+            if any_name && !contents::holds_code(&mut file)? {
                 return Ok(None);
             }
             file.rewind()?;
@@ -364,7 +380,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         |path| path.to_string_lossy(),
     );
     match checked {
-        // Python only reads this one.
+        // This one is only read.
         Ok(None) => driver.answer(question, true, About::default()),
         Ok(Some(Checked {
             file,
@@ -445,7 +461,7 @@ fn check(shared: &Shared, mut file: std::fs::File, path: &Path, script: bool) ->
         file.rewind()?;
         (&file).take(PROBE + 1).read_to_end(&mut start)?;
         let hides_code = if is_program(path) {
-            python::holds_modules(&mut file)?
+            contents::holds_code(&mut file)?
         } else {
             !commands::looks_like_text(&start)
         };
@@ -487,7 +503,7 @@ fn check_again(shared: &Shared, paths: &[PathBuf]) {
 /// Reports a file unless a rule allows it.
 fn see(shared: &Shared, file: std::fs::File, path: &Path) {
     let name: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let script = hosts_of(&name) != 0 && !is_program(path);
+    let script = path.extension().is_some() && hosts_of(&name) != 0 && !is_program(path);
     let Ok(checked) = check(shared, file, path, script) else {
         return;
     };

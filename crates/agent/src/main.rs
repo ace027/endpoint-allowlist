@@ -4,15 +4,21 @@
 
 #[cfg_attr(not(windows), expect(dead_code))]
 mod commands;
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+mod contents;
 mod dangers;
 mod events;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod first;
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+mod java;
 mod judge;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod names;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod network;
+#[cfg_attr(not(any(windows, test)), expect(dead_code))]
+mod node;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod notice;
 mod os;
