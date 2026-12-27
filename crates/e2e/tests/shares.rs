@@ -179,6 +179,7 @@ async fn files_that_only_one_person_may_open() {
         let line = format!(r#""{python}" uses.py {share} {way}"#);
         run_as(USER, &password, folder, &line)
     };
+    let told = || fs::read_to_string(folder.join("told.txt")).unwrap_or_default();
     let expect = |way: &str, runs: bool| {
         let code = uses(way);
         if (code == 7) == runs {
@@ -202,7 +203,7 @@ async fn files_that_only_one_person_may_open() {
         .into_iter()
         .chain(["bad.py", "bad.exe", "archive", "archive Q:", "astray"])
     {
-        assert_eq!(uses(way), 7, "{way}");
+        assert_eq!(uses(way), 7, "{way}: {}", told());
     }
 
     let server = Server::start().await;
@@ -269,10 +270,7 @@ async fn files_that_only_one_person_may_open() {
         println!("  {}", file["path"]);
     }
     println!("  problem: {}", lab.computer().await["last_error"]);
-    println!(
-        "{}",
-        fs::read_to_string(folder.join("told.txt")).unwrap_or_default()
-    );
+    println!("{}", told());
 
     admin.mode(&lab.group, "learning").await;
     lab.settled("watching").await;
