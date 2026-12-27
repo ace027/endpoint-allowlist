@@ -115,7 +115,7 @@ fn installed() -> PathBuf {
 fn elevated() -> Vec<String> {
     let found = powershell(
         "Get-CimInstance Win32_Process | ForEach-Object {
-           $sid = (Invoke-CimMethod $_ GetOwnerSid -ErrorAction SilentlyContinue).Sid;
+           $sid = (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue).Sid;
            if ($sid -like 'S-1-5-110-*') { \"$($_.Name) $($_.ProcessId)\" } }",
     );
     found.lines().map(|line| line.trim().to_owned()).collect()
