@@ -347,7 +347,8 @@ async fn node_and_java_need_approval_however_they_get_their_code() {
 
     println!("Refused, or without a rule:");
     lab.sees("\\bad.js").await;
-    lab.sees("\\bad.jar").await;
+    // The archive is reported under one of its two names.
+    lab.sees("\\bad\\Main.class").await;
     for file in lab.unapproved().await {
         let shown = file["path"].as_str().unwrap();
         println!("  {}", shown.chars().take(150).collect::<String>());

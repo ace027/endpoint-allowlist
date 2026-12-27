@@ -182,6 +182,19 @@ async fn windows_runs_no_unchecked_code_by_itself() {
         at(MARK).display().to_string().replace('\\', "/")
     );
 
+    for name in [
+        "msiexec.exe",
+        "mmc.exe",
+        r"wbem\scrcons.exe",
+        "vbscript.dll",
+        "scrobj.dll",
+    ] {
+        let recorded = shell.works(&format!(
+            r"powershell.exe -NoProfile -Command (Get-Item C:\Windows\System32\{name}).VersionInfo.OriginalFilename"
+        ));
+        println!("  {name} calls itself {:?}", recorded.trim());
+    }
+
     println!("Without the agent");
     for name in ["good.msi", "bad.msi", "bad.dat"] {
         assert!(ran(&shell, &install(name)), "{name}");

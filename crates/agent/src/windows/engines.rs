@@ -14,9 +14,9 @@ const SCRIPTLETS: &str = "scrobj.dll";
 
 /// These have no scripts of their own. They only run what their command line, or somebody
 /// who changed the settings of Windows, tells them.
-const RUNNERS: [&str; 3] = ["regsvr32.exe", "rundll32.exe", "scrcons.exe"];
+const RUNNERS: [&str; 3] = ["regsvr32", "rundll32", "scrcons"];
 /// Their command lines and the scripts that they open are checked.
-const HOSTS: [&str; 3] = ["wscript.exe", "cscript.exe", "mshta.exe"];
+const HOSTS: [&str; 3] = ["wscript", "cscript", "mshta"];
 
 #[derive(Clone, Copy)]
 pub enum Engine {
@@ -35,11 +35,16 @@ impl Engine {
         }
     }
 
-    pub fn may_run_in(self, program: &str) -> bool {
-        let program = plain(program);
+    /// `program` is the name that its maker gave it, and `file` the one of its file, which
+    /// anybody can change.
+    pub fn may_run_in(self, program: &str, file: &str) -> bool {
+        let is_one = |name: &str, of: &[&str]| {
+            let name = plain(name);
+            of.contains(&name.strip_suffix(".exe").unwrap_or(&name))
+        };
         match self {
-            Self::Language => !RUNNERS.contains(&program.as_str()),
-            Self::Scriptlets => HOSTS.contains(&program.as_str()),
+            Self::Language => !is_one(program, &RUNNERS) && !is_one(file, &RUNNERS),
+            Self::Scriptlets => is_one(program, &HOSTS),
         }
     }
 }
@@ -57,11 +62,12 @@ mod tests {
     #[test]
     fn who_may_run_what() {
         let runs = |file, recorded, program| {
-            Engine::of(file, recorded).is_none_or(|engine| engine.may_run_in(program))
+            Engine::of(file, recorded).is_none_or(|engine| engine.may_run_in(program, "a.exe"))
         };
         assert!(!runs("ScrObj.dll", "", "REGSVR32.EXE.MUI"));
         assert!(!runs("copy.dll", "scrobj.dll", "explorer.exe"));
         assert!(!runs("copy.dll", "vbscript.dll.mui", "rundll32.exe"));
+        assert!(!Engine::Language.may_run_in("", "ScrCons.exe"));
         assert!(runs("scrobj.dll", "", "cscript.exe"));
         assert!(runs("vbscript.dll", "vbscript.dll", "msiexec.exe"));
         assert!(runs("version.dll", "VERSION.DLL.MUI", "rundll32.exe"));
