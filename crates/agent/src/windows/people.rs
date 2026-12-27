@@ -57,7 +57,7 @@ impl Accounts {
             }
             let sid = find_sid(name.trim());
             if sid.is_none() && known.is_none() {
-                shared.cannot_check(format!("who {name} is, whom a storage rule names"));
+                shared.cannot_check(format!("who {name} is, whom a rule names"));
             }
             lock(&self.sids).insert(key, sid);
         }
@@ -117,6 +117,28 @@ pub fn behind(process: u64, thread: u64) -> Option<Person> {
         }
         OwnedHandle::from_raw_handle(token)
     };
+    person(&token)
+}
+
+/// The user that a process runs as.
+pub fn of_process(process: u64) -> Option<Person> {
+    let mut token = null_mut();
+    // SAFETY: every handle is owned as soon as it is known to be good.
+    let token = unsafe {
+        let opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process as u32);
+        if opened.is_null() {
+            return None;
+        }
+        let opened = OwnedHandle::from_raw_handle(opened);
+        if OpenProcessToken(opened.as_raw_handle(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        OwnedHandle::from_raw_handle(token)
+    };
+    person(&token)
+}
+
+fn person(token: &OwnedHandle) -> Option<Person> {
     let user = information(token.as_raw_handle(), TokenUser)?;
     let groups = information(token.as_raw_handle(), TokenGroups)?;
     // SAFETY: Windows filled in both, and aligned buffers hold them.

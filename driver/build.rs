@@ -54,11 +54,17 @@ const FUNCTIONS: &[&str] = &[
     "FwpmSubLayerAdd0",
     "FwpsCalloutRegister1",
     "FwpsCalloutUnregisterById0",
+    "FwpsCopyStreamDataToBuffer0",
+    "FwpsFlowAbort0",
+    "FwpsFlow(Associate|Remove)Context0",
+    "FwpsStreamContinue0",
     "IoCreateDevice",
     "IoDeleteDevice",
     "IoGetCurrentProcess",
     "KeBugCheckEx",
+    "KeDelayExecutionThread",
     "MmDoesFileHaveUserWritableReferences",
+    "NdisGetDataBuffer",
     "ObRegisterCallbacks",
     "ObUnRegisterCallbacks",
     "PsGetCurrentProcessId",
@@ -78,9 +84,11 @@ const CONSTANTS: &[&str] = &[
     "FLT_REGISTRATION_VERSION",
     "FLT_(INSTANCE|STREAM)_CONTEXT",
     "FWPM_SESSION_FLAG_DYNAMIC",
-    "FWPS_METADATA_FIELD_PROCESS_ID",
+    "FWPS_METADATA_FIELD_(FLOW_HANDLE|PROCESS_ID)",
     "FWPS_RIGHT_ACTION_WRITE",
-    "FWP_ACTION_(BLOCK|CALLOUT_UNKNOWN)",
+    "FWPS_STREAM_FLAG_(RECEIVE|SEND)",
+    "FWP_ACTION_(BLOCK|CALLOUT_INSPECTION|CALLOUT_UNKNOWN|CONTINUE|NONE)",
+    "FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW",
     "FWP_CONDITION_FLAG_IS_LOOPBACK",
     "IRP_PAGING_IO",
     "OBJ_(CASE_INSENSITIVE|KERNEL_HANDLE)",
@@ -98,6 +106,10 @@ const TYPES: &[&str] = &[
     "FLT_VOLUME_PROPERTIES",
     "FWPS_BUILTIN_LAYERS",
     "FWPS_FIELDS_ALE_AUTH_(CONNECT|RECV_ACCEPT)_V[46]",
+    "FWPS_FIELDS_ALE_FLOW_ESTABLISHED_V[46]",
+    "FWPS_FIELDS_DATAGRAM_DATA_V[46]",
+    "FWPS_STREAM_CALLOUT_IO_PACKET0",
+    "FWP_DIRECTION",
     "OBJECT_ATTRIBUTES",
     "OB_CALLBACK_REGISTRATION",
     "OB_OPERATION_REGISTRATION",
@@ -114,6 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rustc-link-lib=ntoskrnl");
     println!("cargo::rustc-link-lib=fltMgr");
     println!("cargo::rustc-link-lib=fwpkclnt");
+    println!("cargo::rustc-link-lib=ndis");
     // Windows lets only drivers built this way watch process handles.
     println!("cargo::rustc-link-arg=/INTEGRITYCHECK");
 

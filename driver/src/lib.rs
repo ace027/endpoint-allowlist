@@ -15,6 +15,9 @@
 //! what is denied, and get out of the way when the agent is gone. The one thing
 //! it decides alone is network connections, by comparing numbers.
 //!
+//! For rules about websites it shows the agent what a program sends first over a new
+//! connection, and holds back the answer until the agent has decided. See `web`.
+//!
 //! Safety limits built in:
 //! * It never blocks unless the agent has explicitly switched it to enforce.
 //! * It refuses enforce mode unless Windows is in test-signing mode, so this
@@ -33,6 +36,7 @@ mod protect;
 mod rules;
 mod scripts;
 mod storage;
+mod web;
 
 use core::{
     ffi::c_void,
@@ -152,6 +156,7 @@ unsafe extern "C" fn unload(flags: FLT_FILTER_UNLOAD_FLAGS) -> NTSTATUS {
         ports::close();
         processes::stop();
         protect::stop();
+        web::stop();
         network::stop();
         FltUnregisterFilter(FILTER.load(SeqCst));
     }

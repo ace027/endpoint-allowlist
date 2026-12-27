@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -55,6 +55,9 @@ pub const FLAG_NO_COMMAND: u32 = 64;
 
 /// For [`REPORT_RULE`]: another computer started the connection.
 pub const FLAG_INCOMING: u32 = 128;
+/// For [`ASK_VISIT`]: this is all there will be to go by, because the other
+/// computer has already begun to answer.
+pub const FLAG_LAST: u32 = 256;
 
 /// A file is about to be mapped as executable code.
 pub const ASK_CODE: u32 = 1;
@@ -86,6 +89,16 @@ pub const ASK_DRIVE: u32 = 9;
 /// address is in the first 16 bytes of `path`, `section` holds the port, and
 /// `other` has one bit for each rule. [`FLAG_INCOMING`] tells the direction.
 pub const REPORT_RULE: u32 = 10;
+/// Which website is this connection for, and may it go on? The other computer's
+/// address is in the first 16 bytes of `path`, `section` holds the port, and
+/// `other` the number of bytes that the program has sent so far. Those follow the
+/// request in a [`StartRequest`], two in each unit. If they do not tell yet, the
+/// answer has [`VISIT_MORE`] in `host`.
+pub const ASK_VISIT: u32 = 11;
+
+pub const VISIT_MORE: u32 = 1;
+/// The most bytes that a program can send before the website has to be clear.
+pub const MAX_VISIT_BYTES: usize = 16_384;
 
 /// Not known, so ask again next time.
 pub const DRIVE_UNKNOWN: u32 = 0;
@@ -237,6 +250,10 @@ pub const COMMAND_PROCESSES: u32 = 3;
 /// a bit for each rule, `held` for those that refuse, `network_except` for those
 /// about incoming connections. It can fail like [`COMMAND_NETWORK`].
 pub const COMMAND_RULES: u32 = 4;
+/// Says whether to look at visits to websites. In the command, `network` is not zero
+/// if there are web rules, and `held` is not zero if any of them can refuse. It can
+/// fail like [`COMMAND_NETWORK`].
+pub const COMMAND_WEB: u32 = 5;
 
 /// The connection context on both ports. On the verdict port only `version`
 /// counts, and the driver starts in [`MODE_MONITOR`].
@@ -349,6 +366,21 @@ pub fn against(targets: &[Target], incoming: u64, connection: &Connection, exemp
     about & !spared & direction
 }
 
+/// Whether a program that sends this first may be on its way to a website: it starts
+/// encryption or names an HTTP method, or this is a port for websites. The agent
+/// takes the closer look.
+pub fn may_be_visit(first: u8, port: u16) -> bool {
+    const TLS_HANDSHAKE: u8 = 22;
+    matches!(port, 80 | 443) || first == TLS_HANDSHAKE || first.is_ascii_uppercase()
+}
+
+/// Whether a UDP packet begins a connection for HTTP/3, by its first five bytes.
+/// Programs can also use that port for something else, such as a VPN.
+pub fn starts_quic(packet: [u8; 5]) -> bool {
+    let [first, version @ ..] = packet;
+    first & 0xC0 == 0xC0 && version != [0; 4]
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Process {
@@ -378,6 +410,24 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn what_may_lead_to_a_website() {
+        assert!(may_be_visit(22, 8443) && may_be_visit(b'G', 8080) && may_be_visit(0, 443));
+        assert!(!may_be_visit(0, 445) && !may_be_visit(b'g', 25));
+        assert!(starts_quic([0xC3, 0, 0, 0, 1]));
+        assert!(starts_quic([0xD0, 0x6B, 0x33, 0x43, 0xCF]));
+        // DTLS, WireGuard, OpenVPN, STUN, and a later packet of QUIC.
+        for other in [
+            [22, 0xFE, 0xFF, 0, 0],
+            [1, 0, 0, 0, 9],
+            [0x38, 1, 2, 3, 4],
+            [0, 1, 0, 8, 0x21],
+            [0x45, 1, 2, 3, 4],
+        ] {
+            assert!(!starts_quic(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn script_names() {

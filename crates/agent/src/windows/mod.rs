@@ -12,3 +12,4 @@ mod people;
 pub mod pipe;
 pub mod service;
 pub mod storage;
+pub mod web;

@@ -17,7 +17,7 @@ use crate::{
     state::{read_json, write_json},
 };
 
-const FILE: &str = "sites.json";
+pub const FILE: &str = "sites.json";
 /// The server forgets sites after as long.
 const KEEP: TimeDelta = TimeDelta::days(30);
 /// More than anybody visits, but not enough to fill a disk.
@@ -128,29 +128,60 @@ pub struct Visitor {
     pub sid: String,
 }
 
+/// Where a visit goes.
+pub struct Place {
+    /// As `web::host` writes it.
+    pub host: String,
+    pub port: u16,
+    /// Where the host's name leads, if that is known.
+    pub address: Option<IpAddr>,
+}
+
 /// What comes of a visit.
 pub struct Outcome {
     pub open: bool,
-    pub visits: SiteVisits,
-    pub event: Option<WebEvent>,
+    visits: SiteVisits,
+    event: Option<WebEvent>,
+}
+
+impl Outcome {
+    /// What to report. The visitor only counts if a rule was against the visit.
+    pub fn by(self, visitor: impl FnOnce() -> Visitor) -> (SiteVisits, Option<WebEvent>) {
+        let event = self.event.map(|event| {
+            let Visitor {
+                program,
+                person,
+                sid,
+            } = visitor();
+            WebEvent {
+                program,
+                person,
+                sid,
+                ..event
+            }
+        });
+        (self.visits, event)
+    }
 }
 
 impl Judge {
     /// Decides about a visit. `None` without web rules, because then nobody's visits
-    /// are looked at. `address` is where the host's name leads, if that is known.
+    /// are looked at, and for the server that the rules come from, so that a bad rule
+    /// can always be put right. Nothing is refused unless rules `may_refuse` now.
     pub fn visit(
         &self,
         sites: &Sites,
-        host: &str,
-        address: Option<IpAddr>,
-        visitor: Visitor,
+        place: &Place,
+        may_refuse: bool,
         is: impl Fn(&str) -> Option<bool>,
     ) -> Option<Outcome> {
         let rules = &self.policy.as_ref()?.web;
-        if rules.is_empty() {
+        let host = place.host.as_str();
+        let own = self.server.as_ref();
+        if rules.is_empty() || own.is_some_and(|own| (host, place.port) == (&own.0, own.1)) {
             return None;
         }
-        let internal = web::is_internal(host) || address.is_some_and(web::is_private);
+        let internal = web::is_internal(host) || place.address.is_some_and(web::is_private);
         let site = web::site(host).filter(|_| !internal);
         let category = site.and_then(|site| sites.category(site));
         let visit = Visit {
@@ -162,7 +193,10 @@ impl Judge {
         let (open, rule) = match web::judge(rules, &visit, is) {
             Verdict::Open => (true, None),
             Verdict::Watched(rule) => (true, Some(rule)),
-            Verdict::Refused(rule) => (self.mode != Mode::Enforce, Some(rule)),
+            Verdict::Refused(rule) => {
+                let refused = may_refuse && self.mode == Mode::Enforce;
+                (!refused, Some(rule))
+            }
         };
         let event = rule.map(|rule| WebEvent {
             rule_id: rule.id.clone(),
@@ -173,9 +207,9 @@ impl Judge {
             },
             host: host.into(),
             category,
-            program: visitor.program,
-            person: visitor.person,
-            sid: visitor.sid,
+            program: String::new(),
+            person: String::new(),
+            sid: String::new(),
             count: 1,
             first_seen: now,
             last_seen: now,
