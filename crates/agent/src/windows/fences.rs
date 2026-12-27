@@ -299,10 +299,14 @@ impl Table {
         self.get(process).map(|process| process.host())
     }
 
-    /// The name that its maker gave to the program of this process.
-    pub fn name(&self, process: u64) -> Option<String> {
-        self.get(process)
-            .map(|process| process.images[0].name.clone())
+    /// The names of the program of this process: the one that its maker gave it, and the
+    /// one of its file.
+    pub fn names(&self, process: u64) -> [String; 2] {
+        self.get(process).map_or_else(Default::default, |process| {
+            let own = &process.images[0];
+            let file = own.path.file_name().unwrap_or_default();
+            [own.name.clone(), file.to_string_lossy().into()]
+        })
     }
 
     /// The process loads Java's library now. Returns what kind of host that makes it, and
