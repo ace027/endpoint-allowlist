@@ -136,6 +136,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              #define NDIS_SUPPORT_NDIS6 1\n\
              #include <ndis.h>\n#include <fwpsk.h>\n#include <fwpmk.h>\n",
     );
+    // Their layout does not come out right, and nothing looks inside.
+    builder = builder.opaque_type("_NET_BUFFER(_LIST)?_HEADER");
     for name in FUNCTIONS {
         builder = builder.allowlist_function(name);
     }
