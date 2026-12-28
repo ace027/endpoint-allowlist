@@ -68,6 +68,10 @@ enum Command {
         /// Most database connections to hold open.
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
         connections: u32,
+        /// Forget which computers ran a file when none of them reported it for this many
+        /// days. 0 keeps everything.
+        #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u32).range(..=36500))]
+        keep_files_days: u32,
         /// Have websites sorted into categories by this Claude model. That costs
         /// money, and needs the key of an account in ANTHROPIC_API_KEY. Without it
         /// sites stay unsorted.
@@ -175,6 +179,7 @@ async fn main() -> Result<()> {
             tls_key,
             poll,
             connections,
+            keep_files_days,
             sort_sites_with,
             sort_per_day,
             sort_per_client,
@@ -192,6 +197,7 @@ async fn main() -> Result<()> {
                 poll_seconds: poll,
                 secure_cookies: tls.is_some(),
                 sites_per_client: sort_per_client,
+                keep_files_days,
                 relays: relay,
             });
             let cleaner = app.clone();
@@ -199,6 +205,11 @@ async fn main() -> Result<()> {
                 loop {
                     if let Err(error) = cleaner.store.forget_old_events().await {
                         tracing::warn!(?error, "old events were not removed");
+                    }
+                    if keep_files_days > 0
+                        && let Err(error) = cleaner.store.forget_old_files(keep_files_days).await
+                    {
+                        tracing::warn!(?error, "old files were not removed");
                     }
                     tokio::time::sleep(Duration::from_secs(3600)).await;
                 }

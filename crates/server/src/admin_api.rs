@@ -16,7 +16,7 @@ use proto::{
     elevation::ElevationRule,
     fence::{Deed, Fence, Identity},
     network::{Connection, Direction, NetworkRule},
-    policy::{File, Mode, Rule, Signer},
+    policy::{Action, File, Match, Mode, Rule, Signer},
     remote::RemoteRule,
     sign::Purpose,
     storage::{Kind, StorageRule, Use},
@@ -185,6 +185,10 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/people/{name}/token", post(new_person_token))
         .route("/people/{name}/disable", post(disable_person))
         .route("/groups", get(list_groups).post(create_group))
+        .route(
+            "/groups/{id}/unapproved/{sha256}/program",
+            get(preview_program).post(approve_program),
+        )
         .route("/groups/{id}/rules", get(list_rules).post(add_rules))
         .route("/rules/windows", get(windows_rules))
         .route("/groups/{id}/fences", get(list_fences).post(save_fence))
@@ -954,32 +958,94 @@ struct Unapproved {
     denied: bool,
 }
 
-/// Files seen in a group that its current policy would not allow, most
-/// widespread first.
+/// How many files the query below hands over to be judged.
+const MAX_JUDGED: usize = 50_000;
+
+#[derive(Deserialize)]
+struct WhichFiles {
+    /// Part of the path, recorded name, hash or publisher.
+    #[serde(default)]
+    search: String,
+    #[serde(default)]
+    skip: usize,
+    #[serde(default = "WhichFiles::usual")]
+    limit: usize,
+}
+
+impl WhichFiles {
+    fn usual() -> usize {
+        1000
+    }
+}
+
+#[derive(Serialize)]
+struct UnapprovedPage {
+    files: Vec<Unapproved>,
+    /// How many there are, also on other pages.
+    total: usize,
+    /// Whether there may be even more, less widespread ones.
+    more: bool,
+    /// After how many days without a run a file leaves the list, or 0 for never.
+    kept_days: u32,
+}
+
 async fn list_unapproved(
     State(app): Shared,
     actor: Actor,
     Path(group): Path<String>,
-) -> Result<Json<Vec<Unapproved>>> {
+    Query(which): Query<WhichFiles>,
+) -> Result<Json<UnapprovedPage>> {
     actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
+    let (files, more) = find_unapproved(&app, &group, which.search.trim()).await?;
+    let total = files.len();
+    let files = files
+        .into_iter()
+        .skip(which.skip)
+        .take(which.limit.min(10_000))
+        .collect();
+    Ok(Json(UnapprovedPage {
+        files,
+        total,
+        more,
+        kept_days: app.keep_files_days,
+    }))
+}
+
+/// Files seen in a group that its current policy would not allow, most widespread
+/// first, and whether that may not be all.
+async fn find_unapproved(app: &App, group: &str, search: &str) -> Result<(Vec<Unapproved>, bool)> {
     let row: Option<(i64,)> = sqlx::query_as("SELECT current_version FROM groups WHERE id=$1")
-        .bind(&group)
+        .bind(group)
         .fetch_optional(&app.store.db)
         .await?;
     let (version,) = row.ok_or_else(|| missing("no such group"))?;
-    let bundle = app.store.bundle(&group, version).await?;
+    let bundle = app.store.bundle(group, version).await?;
     let mut files: Vec<Unapproved> = sqlx::query_as(
-        "SELECT f.sha256, f.name, f.signers, min(o.path) AS path, count(DISTINCT o.device_id) AS devices,
-           sum(o.count)::bigint AS runs, max(o.last_seen) AS last_seen
-         FROM observations o JOIN files f ON f.id = o.file_id
-         WHERE o.group_id = $1 AND NOT EXISTS (
+        // Counting each computer once in a step of its own takes half the time of
+        // count(DISTINCT) when there are millions of entries.
+        "SELECT f.sha256, f.name, f.signers, o.path, o.devices, o.runs, o.last_seen
+         FROM (
+           SELECT file_id, min(path) AS path, count(*) AS devices, sum(runs)::bigint AS runs,
+             max(last_seen) AS last_seen
+           FROM (
+             SELECT file_id, min(path) AS path, sum(count) AS runs, max(last_seen) AS last_seen
+             FROM observations WHERE group_id = $1 GROUP BY file_id, device_id) computer
+           GROUP BY file_id) o
+         JOIN files f ON f.id = o.file_id
+         WHERE NOT EXISTS (
            SELECT 1 FROM rules r WHERE r.group_id = $1 AND r.revoked_at IS NULL
              AND r.body->>'kind' = 'hash' AND r.body->>'sha256' = f.sha256)
-         GROUP BY f.id ORDER BY devices DESC, runs DESC, f.id LIMIT 50000",
+           AND ($2 = '' OR strpos(lower(concat_ws(E'\\n', o.path, f.name, f.sha256,
+             (SELECT string_agg(s->>'publisher', E'\\n') FROM jsonb_array_elements(f.signers) s))),
+             lower($2)) > 0)
+         ORDER BY o.devices DESC, o.runs DESC, f.id LIMIT $3",
     )
-    .bind(&group)
+    .bind(group)
+    .bind(search)
+    .bind(MAX_JUDGED as i64)
     .fetch_all(&app.store.db)
     .await?;
+    let more = files.len() == MAX_JUDGED;
     // The query already left out files with their own rule. This leaves out the
     // ones a publisher rule covers.
     files.retain_mut(|file| {
@@ -991,8 +1057,76 @@ async fn list_unapproved(
         file.denied = !decision.allowed && decision.rule_id.is_some();
         !decision.allowed
     });
-    files.truncate(1000);
-    Ok(Json(files))
+    Ok((files, more))
+}
+
+/// The rule for a file's first signer and exact recorded name. It goes by what is stored
+/// about the file, so that nobody can put together a signer and a name of two files.
+async fn program_rule(app: &App, group: &str, sha256: &str) -> Result<Rule> {
+    let file: Option<(String, Db<Vec<Signer>>)> = sqlx::query_as(
+        "SELECT f.name, f.signers FROM files f WHERE f.sha256 = $2
+           AND EXISTS (SELECT 1 FROM observations o WHERE o.group_id = $1 AND o.file_id = f.id)",
+    )
+    .bind(group)
+    .bind(sha256)
+    .fetch_optional(&app.store.db)
+    .await?;
+    let (name, signers) = file.ok_or_else(|| missing("no such file in this group"))?;
+    let signer = signers.0.into_iter().next();
+    let signer = signer.ok_or_else(|| bad("that file is not signed"))?;
+    if name.ends_with('*') {
+        return Err(bad("that name would cover other names too"));
+    }
+    let rule = Rule {
+        id: String::new(),
+        action: Action::Allow,
+        matches: Match::Program { signer, name },
+        note: String::new(),
+    };
+    rule.validate().map_err(|error| bad(error.to_string()))?;
+    Ok(rule)
+}
+
+/// What approving a program by its publisher and recorded name would let in now.
+async fn preview_program(
+    State(app): Shared,
+    actor: Actor,
+    Path((group, sha256)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
+    let rule = program_rule(&app, &group, &sha256).await?;
+    let Match::Program { signer, name } = &rule.matches else {
+        return Err(bad("not a program"));
+    };
+    // Narrows the search down to what the rule may cover. The database looks past the
+    // case of plain letters only.
+    let search = name.trim().to_lowercase();
+    let search = search.strip_suffix(".mui").unwrap_or(&search);
+    let search = if name.is_ascii() { search } else { "" };
+    let (mut files, more) = find_unapproved(&app, &group, search).await?;
+    files.retain(|file| {
+        !file.denied
+            && rule.covers(&File {
+                sha256: file.sha256.clone(),
+                name: file.name.clone(),
+                signers: file.signers.0.clone(),
+            })
+    });
+    let paths: Vec<_> = files.iter().take(10).map(|file| &file.path).collect();
+    Ok(Json(json!({
+        "name": name, "publisher": signer.publisher, "files": files.len(), "more": more, "paths": paths,
+    })))
+}
+
+async fn approve_program(
+    State(app): Shared,
+    actor: Actor,
+    Path((group, sha256)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    let actor = actor.on(&app, Thing::Group, &group, Role::Approver).await?;
+    let rule = program_rule(&app, &group, &sha256).await?;
+    app.store.add_rules(actor, &group, vec![rule]).await?;
+    Ok(done())
 }
 
 #[derive(Serialize, FromRow)]

@@ -288,7 +288,7 @@ async fn no_route_reaches_another_client() {
         "access" => json!({"role": "admin", "clients": {}}),
         "disable" => json!({"disabled": true}),
         "dangers" => json!({"name": "x.com", "reason": "x"}),
-        "token" | "revoke" => json!({}),
+        "token" | "revoke" | "program" => json!({}),
         other => panic!("say here what to send to {other}"),
     };
     // Bodies that would do for the client's own things, so that a refusal below
@@ -314,6 +314,7 @@ async fn no_route_reaches_another_client() {
         )
         .replace("{id}", id)
         .replace("{name}", id)
+        .replace("{sha256}", &file("").sha256)
     };
     let before = staff.get(&format!("audit?client={}", north.id)).await;
     for (method, route) in routes() {
@@ -366,11 +367,12 @@ async fn no_route_reaches_another_client() {
         "remote",
         "sites",
         "versions",
-        "unapproved",
     ] {
         let list = sue.get(&format!("groups/{}/{list}", south.group)).await;
         assert!(!list.as_array().unwrap().is_empty());
     }
+    let list = sue.get(&format!("groups/{}/unapproved", south.group)).await;
+    assert_eq!(list["total"], 1);
     for path in [
         format!("fences/{}/events", south.fence),
         format!("storage/{}/events", south.storage),
@@ -408,10 +410,17 @@ async fn a_computer_cannot_mislead_another_client() {
     for (client, name) in [(&north, "North"), (&south, "South")] {
         let seen = staff
             .get(&format!("groups/{}/unapproved", client.group))
-            .await;
+            .await["files"]
+            .clone();
         assert_eq!(seen.as_array().unwrap().len(), 1);
         assert_eq!(seen[0]["signers"][0]["publisher"], name);
         assert_eq!(seen[0]["devices"], 1);
+        let program = format!(
+            "groups/{}/unapproved/{}/program",
+            client.group,
+            file("").sha256
+        );
+        assert_eq!(staff.get(&program).await["publisher"], name);
     }
     // Reports about another client's fence and other limits are dropped.
     let mut report = activity(

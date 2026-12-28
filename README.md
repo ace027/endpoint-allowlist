@@ -43,6 +43,35 @@ Enforce needs four things to agree: the database only accepts it for a lab group
 only computers enrolled with `--lab` can join one, the agent ignores it
 elsewhere, and the driver refuses it unless Windows is in test-signing mode.
 
+## Programs without a rule
+
+The page of a group lists what its computers ran or tried to run without an allow rule,
+most widespread first. Search it by path, recorded name, publisher or hash. There are
+three ways to approve something in it:
+
+| Button | Allows |
+| --- | --- |
+| Approve file | exactly this file |
+| Approve program | everything its publisher signed with the same recorded name, so also older and later versions |
+| Approve publisher | everything its publisher signed |
+
+"Approve program" first shows which files in the list it would allow. A name such as
+`setup.exe` can stand for quite different programs of one publisher. Agents from before
+these rules refuse the policy (see [Rules for Windows](#rules-for-windows)).
+
+"Approve all" adds a rule for each file that the search found, up to 10,000 at a time.
+
+**The list forgets.** When a computer has not reported a file for 180 days, the server
+deletes that entry. `--keep-files-days` changes the time, and 0 keeps everything. Rules,
+requests and the audit log stay. A file that runs again is listed again.
+
+- Think of programs that run once a year before you switch a group to blocking.
+- A program that never stopped in all that time counts as not reported, because a
+  computer reports a program when it starts.
+
+The list looks at the 50,000 most widespread files that have no rule of their own. With
+2.6 million entries for 60,000 files it takes about three seconds.
+
 ## Scripts
 
 A script needs approval too, by hash or by its signer. The driver has it checked

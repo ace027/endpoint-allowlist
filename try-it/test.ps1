@@ -54,11 +54,11 @@ Assert (Test-Hello 'hello.cmd') 'the script runs'
 sc.exe query allowlist | Out-Null
 & "$home_\allowlist-agent.exe" status
 Wait-For 'both to be reported' 60 {
-    $seen = @(Read-Server "groups/$group/unapproved")
+    $seen = @((Read-Server "groups/$group/unapproved").files)
     @($seen | Where-Object { $_.path -like '*\demo\hello.*' }).Count -eq 2
 }
 Start-Sleep 45
-$rules = @(Read-Server "groups/$group/unapproved" | Where-Object { -not $_.denied -and $_.path -notlike '*\demo\*' } |
+$rules = @((Read-Server "groups/$group/unapproved").files | Where-Object { -not $_.denied -and $_.path -notlike '*\demo\*' } |
     ForEach-Object { @{ action = 'allow'; kind = 'hash'; sha256 = $_.sha256; note = $_.path } })
 Write-Host "  approving $($rules.Count) files"
 for ($at = 0; $at -lt $rules.Count; $at += 500) {

@@ -90,6 +90,7 @@ impl Server {
             poll_seconds: 1,
             secure_cookies: true,
             sites_per_client: 1000,
+            keep_files_days: 180,
             relays: vec![relay],
         });
 
@@ -394,7 +395,8 @@ impl Lab<'_> {
 
     pub async fn unapproved(&self) -> Vec<Value> {
         let path = format!("groups/{}/unapproved", self.group);
-        self.admin.get(&path).await.as_array().unwrap().clone()
+        let page = self.admin.get(&path).await;
+        page["files"].as_array().unwrap().clone()
     }
 
     pub async fn sees(&self, name: &str) {
