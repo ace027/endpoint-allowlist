@@ -445,15 +445,16 @@ impl Lab<'_> {
     pub async fn approve_all(&self) {
         const SHOWN: usize = 1000;
         while self.unapproved().await.len() >= SHOWN {
-            self.approve_shown().await;
+            self.approve(|_| true).await;
         }
-        self.approve_shown().await;
+        self.approve(|_| true).await;
     }
 
-    async fn approve_shown(&self) {
+    /// Approves the files that are shown and whose path is wanted.
+    pub async fn approve(&self, wanted: impl Fn(&str) -> bool) {
         let mut rules: Vec<Value> = vec![];
         for file in self.unapproved().await {
-            if file["denied"] == true {
+            if file["denied"] == true || !wanted(file["path"].as_str().unwrap()) {
                 continue;
             }
             let rule = match file["signers"].get(0) {
