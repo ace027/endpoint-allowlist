@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     judge::Judge,
     os,
+    remote::ways,
     state::Agent,
     sync::{Report, check_in, request_access},
 };
@@ -113,6 +114,15 @@ fn status(dir: &Path, report: &Report) -> Result<String> {
     writeln!(text, "mode:     {}", mode.as_str())?;
     if mode != Mode::Enforce {
         writeln!(text, "          nothing is being blocked")?;
+    }
+    if let Ok(policy) = &policy {
+        for way in ways(&agent, &agent.state.relays, policy) {
+            writeln!(
+                text,
+                "reaches:  {}:{} at {}",
+                way.host, way.port, way.address
+            )?;
+        }
     }
     if !report.driver.is_empty() {
         writeln!(text, "driver:   {}", report.driver)?;

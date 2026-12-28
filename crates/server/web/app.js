@@ -260,7 +260,7 @@ async function groups(id, limit) {
 
 async function groupPage(group) {
   const base = `groups/${group.id}`;
-  const [unapproved, rules, fences, storage, network, elevation, web, remote, versions] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/elevation`), api(`${base}/web`), api(`${base}/remote`), api(`${base}/versions`)]);
+  const [unapproved, rules, fences, storage, network, elevation, web, remote, versions, macros] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/elevation`), api(`${base}/web`), api(`${base}/remote`), api(`${base}/versions`), api(`${base}/macros-refused`)]);
   const open = unapproved.filter((f) => !f.denied);
   const allow = (matches, note) => ({ action: "allow", note, ...matches });
   const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
@@ -271,7 +271,7 @@ async function groupPage(group) {
     ? [`Any program recorded as ${rule.name}`, rule.note && el("span", { className: "sub" }, rule.note)]
     : rule.kind === "hash"
     ? [el("span", { className: "path" }, rule.note || "One file"), el("span", { className: "sub" }, `SHA-256 ${rule.sha256}`)]
-    : [`Anything signed by ${rule.signer.publisher}`, rule.note && el("span", { className: "sub" }, rule.note), el("span", { className: "sub" }, `Issuer ${rule.signer.issuer_tbs}`)];
+    : [rule.kind === "program" ? `${rule.name} signed by ${rule.signer.publisher}` : `Anything signed by ${rule.signer.publisher}`, rule.note && el("span", { className: "sub" }, rule.note), el("span", { className: "sub" }, `Issuer ${rule.signer.issuer_tbs}`)];
   return [
     button("All groups", () => go("groups"), "quiet"),
     el("div", { className: "bar" }, el("h1", {}, group.name), modeTag(group.mode), group.lab && tag("Lab"), group.protect && tag("Tamper protection", "good"), group.macros_off && (group.mode === "enforce" ? tag("Office macros off", "good") : tag("Office macros off, except on Business plans")), `Policy version ${group.current_version}`),
@@ -298,6 +298,7 @@ async function groupPage(group) {
           reveal("Enrollment token", "Copy it now. It is not shown again.", token);
         } catch (error) { notify(error.message, "bad"); }
       })),
+    macros.times > 0 && el("p", { className: "lead" }, `Office macros were refused ${macros.times === 1 ? "once" : `${macros.times} times`} on ${macros.devices === 1 ? "one computer" : `${macros.devices} computers`}, last on ${date(macros.last_seen)}.`),
     el("h2", {}, "Programs without a rule"),
     can("approver") && open.length > 1 && el("div", { className: "bar" }, button(`Approve all ${open.length} files`, async () => {
       if (!await ask("Approve everything in this list?", "Do this only for a baseline you trust. Each file gets its own rule.", [], "Approve all")) return;
@@ -382,7 +383,7 @@ async function groupPage(group) {
 async function addWindowsRules(base, rules) {
   const same = (a, b) => a.action === b.action && a.kind === b.kind && (a.kind === "name" ? a.name.toLowerCase() === b.name.toLowerCase()
     : a.kind === "hash" ? a.sha256 === b.sha256
-      : a.signer.publisher === b.signer.publisher && a.signer.issuer_tbs === b.signer.issuer_tbs);
+      : a.signer.publisher === b.signer.publisher && a.signer.issuer_tbs === b.signer.issuer_tbs && a.name?.toLowerCase() === b.name?.toLowerCase());
   let missing;
   try {
     missing = (await api("rules/windows")).filter((rule) => !rules.some((known) => same(rule, known.body)));
@@ -391,7 +392,7 @@ async function addWindowsRules(base, rules) {
   // One box for each reason. The rules can be removed one by one later.
   const groups = Object.values(Object.groupBy(missing, (rule) => rule.action + rule.note));
   const label = (group) => {
-    const names = [...new Set(group.map((rule) => rule.kind === "name" ? rule.name : `files signed by ${rule.signer.publisher}`))];
+    const names = [...new Set(group.map((rule) => rule.kind === "name" ? rule.name : `${rule.kind === "program" ? rule.name : "files"} signed by ${rule.signer.publisher}`))];
     return el("span", {}, `${group[0].action === "allow" ? "Allow" : "Refuse"} ${names.join(", ")}`, el("span", { className: "sub" }, group[0].note));
   };
   const answer = await ask("Add Windows rules",
@@ -597,7 +598,7 @@ async function networkPage(group, rule) {
 async function editRemote(group, base, old) {
   const body = old?.body ?? { name: "", host: "", ports: [], people: [] };
   const answer = await ask(old ? "Change the remote access rule" : "New remote access rule",
-    "Computers in this group are to reach one service inside the network from anywhere. In this version the rule leads nowhere yet, because the relay and the agent's part are missing. Another computer of the client, the gateway, makes the last step to it. Saving a change ends the connections that are open now.",
+    "Computers in this group can then reach one service inside the network from anywhere. Another computer of the client, the gateway, makes the last step to it. Saving a change ends the connections that are open now.",
     [["name", "Name", { maxLength: 100, value: body.name }],
       ["host", "The name that people use for it, such as files.corp.example", { maxLength: 253, value: body.host }],
       ["address", "Its address, if the gateway cannot find it by that name", { required: false, value: body.address ?? "" }],
@@ -783,9 +784,11 @@ async function dangers() {
 let search = "";
 async function computers() {
   const list = await api(ofClient(`devices?search=${encodeURIComponent(search)}`));
+  // A computer tells about each problem once, so the last one stays here for a day.
+  const problem = (d) => d.last_error || (Date.now() - new Date(d.problem_at || 0) < 86_400_000 ? d.problem : "");
   const state = (d) => d.revoked_at ? tag("Removed", "bad")
     : d.duplicate_at ? tag("Possible copy", "bad")
-    : d.last_error ? tag("Problem", "warn")
+    : problem(d) ? tag("Problem", "warn")
     : d.applied_version === d.current_version ? tag("Up to date", "good") : tag("Waiting for policy", "warn");
   return [
     el("h1", {}, "Computers"),
@@ -793,7 +796,7 @@ async function computers() {
       el("input", { name: "q", value: search, placeholder: "Computer name", ariaLabel: "Computer name" }), el("button", {}, "Search")),
     table(["Computer", !client && "Client", "Group", "State", "Mode", "Last check-in", ""], list.map((d) => [
       [d.hostname, el("span", { className: "sub" }, `${d.platform}, ${d.id}`)], !client && d.client_name, d.group_name,
-      [state(d), d.last_error && el("span", { className: "sub" }, d.last_error)],
+      [state(d), problem(d) && el("span", { className: "sub" }, `${d.problem_at ? `${date(d.problem_at)}: ` : ""}${problem(d)}`)],
       [modeTag(d.applied_mode), d.driver && el("span", { className: "sub" }, `Driver ${d.driver}`),
         d.protection && el("span", { className: "sub" }, `Tamper protection ${d.protection}`)], date(d.last_seen),
       can("admin", d.client_id) && !d.revoked_at && el("div", { className: "actions" },

@@ -114,6 +114,11 @@ fn trap(shell: &Shell) {
         &format!(
             "$ErrorActionPreference = 'Stop'
 $place = 'root/subscription'
+# An earlier run of this test on the same computer left its own.
+Get-CimInstance -Namespace $place -ClassName __FilterToConsumerBinding | Where-Object {{ $_.Consumer.Name -eq 'Test' }} | Remove-CimInstance
+foreach ($class in '__EventFilter', 'ActiveScriptEventConsumer') {{
+  Get-CimInstance -Namespace $place -ClassName $class | Where-Object Name -eq 'Test' | Remove-CimInstance
+}}
 $timer = @{{ Name = 'Test'; EventNamespace = 'root/cimv2'; QueryLanguage = 'WQL'
   Query = \"SELECT * FROM __InstanceModificationEvent WITHIN 2 WHERE TargetInstance ISA 'Win32_PerfFormattedData_PerfOS_System'\" }}
 $filter = New-CimInstance -Namespace $place -ClassName __EventFilter -Property $timer
@@ -182,6 +187,19 @@ async fn windows_runs_no_unchecked_code_by_itself() {
         at(MARK).display().to_string().replace('\\', "/")
     );
 
+    for name in [
+        "msiexec.exe",
+        "mmc.exe",
+        r"wbem\scrcons.exe",
+        "vbscript.dll",
+        "scrobj.dll",
+    ] {
+        let recorded = shell.works(&format!(
+            r"powershell.exe -NoProfile -Command (Get-Item C:\Windows\System32\{name}).VersionInfo.OriginalFilename"
+        ));
+        println!("  {name} calls itself {:?}", recorded.trim());
+    }
+
     println!("Without the agent");
     for name in ["good.msi", "bad.msi", "bad.dat"] {
         assert!(ran(&shell, &install(name)), "{name}");
@@ -226,9 +244,11 @@ async fn windows_runs_no_unchecked_code_by_itself() {
     assert!(!ran(&shell, &page));
     println!("  the page in rundll32 worked before: {page_works}");
     // What it has loaded already stays.
-    shell.run("taskkill.exe /f /im scrcons.exe");
+    println!("{}", shell.works("tasklist.exe /m vbscript.dll"));
+    println!("{}", shell.works("taskkill.exe /f /im scrcons.exe"));
     has_mark(&shell, TRAP_MARK);
     sleep(Duration::from_secs(20));
+    println!("{}", shell.works("tasklist.exe /m vbscript.dll"));
     assert!(
         !has_mark(&shell, TRAP_MARK),
         "Windows ran the script by itself"

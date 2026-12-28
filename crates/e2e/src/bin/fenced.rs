@@ -177,6 +177,18 @@ mod windows {
                 let address: SocketAddr = address.parse().unwrap();
                 TcpStream::connect_timeout(&address, Duration::from_secs(5)).map(drop)?;
             }
+            // Refused unless whoever is there says the same back.
+            ["talk", address] => {
+                let mut stream = TcpStream::connect(address)?;
+                stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+                let mut answer = [0; 5];
+                let done = stream.write_all(b"hello");
+                match done.and_then(|()| stream.read_exact(&mut answer)) {
+                    Err(error) if error.kind() == ErrorKind::TimedOut => return Err(error),
+                    Err(_) => return Ok(5),
+                    Ok(()) => assert_eq!(&answer, b"hello"),
+                }
+            }
             ["send", address] => {
                 let socket = UdpSocket::bind("127.0.0.1:0")?;
                 socket.send_to(b"hello", address).map(drop)?;

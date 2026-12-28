@@ -348,6 +348,10 @@ pub struct CheckinResponse {
     /// Whether some rule makes this computer a gateway. See `remote`.
     #[serde(default)]
     pub gateway: bool,
+    /// The relays for access without a VPN, as `host:port`. No rule may lead their names
+    /// somewhere else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
     pub poll_seconds: u64,
 }
 

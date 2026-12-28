@@ -147,6 +147,9 @@ CREATE TABLE IF NOT EXISTS devices (
   revoked_at      timestamptz
 ) WITH (fillfactor = 70);
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS protection text NOT NULL DEFAULT '';
+-- The last thing in last_error that was not empty. The computer says it only once.
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS problem text NOT NULL DEFAULT '';
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS problem_at timestamptz;
 -- When it last said that it waits for callers, and at which relays.
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS gateway_seen timestamptz;
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS gateway_relays text[] NOT NULL DEFAULT '{}';

@@ -79,6 +79,13 @@ pub enum Match {
     Name {
         name: String,
     },
+    /// A publisher's files with this name recorded in them, for a publisher that
+    /// signs too much to allow all of it. The signature covers the name. A `*` at the
+    /// end stands for any ending, such as a version.
+    Program {
+        signer: Signer,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +100,8 @@ pub struct Rule {
 }
 
 pub const MAX_NAME: usize = 1024;
+/// How much of a name a rule has to give, so that it cannot cover everything.
+pub const MIN_NAME_START: usize = 3;
 pub const SCHEMA: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -179,6 +188,18 @@ impl Rule {
         match &self.matches {
             Match::Hash { sha256 } => check_sha256(sha256),
             Match::Publisher { signer } => signer.validate(),
+            Match::Program { signer, name } => {
+                let start = name.strip_suffix('*').unwrap_or(name);
+                ensure!(
+                    !start.contains(['*', '\\', '/']) && start == start.trim_start(),
+                    "a recorded name has no path, and a * only at its end"
+                );
+                ensure!(
+                    start.len() >= MIN_NAME_START && name.len() <= MAX_NAME,
+                    "a name must be {MIN_NAME_START} to {MAX_NAME} bytes"
+                );
+                signer.validate()
+            }
             Match::Name { name } => {
                 ensure!(
                     self.action == Action::Deny,
@@ -198,6 +219,14 @@ impl Rule {
             Match::Hash { sha256 } => *sha256 == file.sha256,
             Match::Publisher { signer } => file.signers.contains(signer),
             Match::Name { name } => plain_name(&file.name) == plain_name(name),
+            Match::Program { signer, name } => {
+                let recorded = plain_name(&file.name);
+                file.signers.contains(signer)
+                    && match name.strip_suffix('*') {
+                        Some(start) => recorded.starts_with(&start.to_lowercase()),
+                        None => recorded == plain_name(name),
+                    }
+            }
         }
     }
 }
@@ -231,8 +260,8 @@ impl Bundle {
                 .with_context(|| format!("elevation rule {}", rule.name))?;
         }
         ensure!(
-            bundle.elevation.len() <= elevation::MAX_RULES,
-            "a group can have {} elevation rules",
+            elevation::most_for_one(&bundle.elevation) <= elevation::MAX_RULES,
+            "a computer can have {} elevation rules, together with those of its group",
             elevation::MAX_RULES
         );
         for rule in &bundle.web {
@@ -393,6 +422,43 @@ mod tests {
         assert!(rule("r", Action::Deny, name("a.exe")).validate().is_ok());
         assert!(rule("r", Action::Allow, name("a.exe")).validate().is_err());
         assert!(rule("r", Action::Deny, name(" ")).validate().is_err());
+    }
+
+    #[test]
+    fn a_publisher_can_be_allowed_for_some_names_only() {
+        let program = |name: &str| Match::Program {
+            signer: signer('1', "Big Software"),
+            name: name.into(),
+        };
+        let policy = bundle(vec![
+            rule("updates", Action::Allow, program("Update_*")),
+            rule("stub", Action::Allow, program("Stub.exe")),
+        ]);
+        for (recorded, issuer, allowed) in [
+            ("Update_1.2.exe", '1', true),
+            ("update_1.3.exe", '1', true),
+            ("stub.exe.mui", '1', true),
+            ("Update_1.2.exe", '2', false),
+            ("My Update_1.2.exe", '1', false),
+            ("stub.exe.exe", '1', false),
+            ("compiler.exe", '1', false),
+            ("", '1', false),
+        ] {
+            let target = File {
+                name: recorded.into(),
+                ..file('a', vec![signer(issuer, "Big Software")])
+            };
+            assert_eq!(policy.evaluate(&target).allowed, allowed, "{recorded}");
+        }
+        let unsigned = File {
+            name: "stub.exe".into(),
+            ..file('a', vec![])
+        };
+        assert!(!policy.evaluate(&unsigned).allowed);
+        for wrong in ["", "*", "ab*", " a*", "a*b.exe", "abc**", r"a\b.exe"] {
+            let rule = rule("r", Action::Allow, program(wrong));
+            assert!(rule.validate().is_err(), "{wrong}");
+        }
     }
 
     #[test]

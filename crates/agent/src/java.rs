@@ -4,7 +4,7 @@
 //! Java opens, whatever its name, so what is left here are the classes that its command
 //! line names, which can be some of Java's own, and options in other files.
 
-use driver_abi::HOST_JAVA;
+use driver_abi::{HOST_JAVA, HOST_JAVA_CONSOLE};
 
 use crate::commands::{Command, code, identity, is_script};
 
@@ -125,11 +125,31 @@ fn class(name: &str) -> Command {
     )
 }
 
+/// Programs with a prompt, and `jcmd`, which can open a running Java to others.
+pub fn read_console(line: &[u16], arguments: Option<&str>, words: &[&str]) -> Command {
+    // Nobody checks the file behind `-f`. Java also puts the names of files in the place of
+    // a pattern, and a file can be called `-f`.
+    let in_file = |word: &&str| {
+        let plain = word.replace('"', "");
+        plain == "-f"
+            || ["*", "?", "-*", "-?"]
+                .iter()
+                .any(|start| plain.starts_with(start))
+    };
+    if words.iter().any(in_file) {
+        return Command::Unknown("Java commands in a file");
+    }
+    code("Java console", HOST_JAVA_CONSOLE, line, arguments)
+}
+
 /// Programs with Java inside, such as the compiler, run nothing but classes, which get
 /// checked.
 pub fn read_tool(arguments: Option<&str>) -> Command {
     match arguments {
-        Some(all) if is_harmless(all) => Command::ScriptsOnly,
+        // That is a command of `jcmd`, which is known by its name otherwise.
+        Some(all) if is_harmless(all) && !all.replace('"', "").contains("ManagementAgent") => {
+            Command::ScriptsOnly
+        }
         _ => Command::Unknown("an option for Java that is not known to be harmless"),
     }
 }
@@ -239,6 +259,20 @@ mod tests {
         ));
         assert!(!tool("javac -J-agentlib:jdwp=x X.java"));
         assert!(!tool(r#"javac -J-XX:Fl"ags=a" X.java"#));
+        assert!(!tool(r#"renamed 12 Management"Agent".start"#));
+
+        let console = |line| read_by(HOST_JAVA_CONSOLE, line);
+        for line in ["jcmd 12 VM.version", "jcmd", "jshell -s", "jrunscript -e 1"] {
+            assert!(matches!(console(line), Command::Code(..)), "{line}");
+        }
+        for line in [
+            "jcmd 12 -f a.txt",
+            r#"jcmd 12 "-f" a.txt"#,
+            "jcmd 12 -? a",
+            "jcmd 1 *",
+        ] {
+            assert!(matches!(console(line), Command::Unknown(_)), "{line}");
+        }
 
         let refuses = |name: &str, value: &str| refuses(&[(name.into(), value.into())]).is_some();
         assert!(!refuses("JAVA_TOOL_OPTIONS", "-Dx=y -Xmx1g"));

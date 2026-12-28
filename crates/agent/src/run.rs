@@ -25,7 +25,7 @@ pub struct Shared {
     /// Whether this is the installed service. Nothing else may ask the driver
     /// for tamper protection, because only the installed one can be removed.
     #[cfg_attr(not(windows), expect(dead_code))]
-    installed: bool,
+    pub installed: bool,
     judge: RwLock<Arc<Judge>>,
     pub events: Mutex<Pending>,
     /// Files the driver asked about that could not be read.
@@ -43,6 +43,9 @@ pub struct Shared {
     pub rights: crate::windows::rights::Rights,
     #[cfg(windows)]
     pub web: crate::windows::web::Web,
+    /// Those that remote access rules name.
+    #[cfg(windows)]
+    pub remote_people: crate::windows::people::Accounts,
     /// Why Office does not follow the policy on macros.
     #[cfg(windows)]
     macros_problem: Mutex<Option<String>>,
@@ -57,6 +60,8 @@ pub struct Driver {
     pub connected: bool,
     pub blocking: bool,
     pub protecting: bool,
+    /// Of the policy that it has.
+    pub version: i64,
 }
 
 #[cfg(windows)]
@@ -94,7 +99,6 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    #[cfg(windows)]
     pub fn judge(&self) -> Arc<Judge> {
         self.judge
             .read()
@@ -130,7 +134,8 @@ impl Shared {
     pub fn cannot_check(&self, what: String) {
         const MAX: usize = 1000;
         let mut unreadable = lock(&self.unreadable);
-        if unreadable.len() < MAX {
+        // Some programs try again every second.
+        if unreadable.len() < MAX && !unreadable.contains(&what) {
             log(format!("cannot check {what}"));
             unreadable.push(what);
         }
@@ -175,8 +180,15 @@ impl Shared {
         } else {
             ("", "")
         };
+        // It can take a while until the driver knows every program that runs.
+        let policy = self
+            .judge()
+            .policy
+            .as_ref()
+            .map_or(0, |policy| policy.version);
+        let changing = driver.connected && driver.version != policy;
         Report {
-            driver: state.into(),
+            driver: format!("{state}{}", if changing { ", changing" } else { "" }),
             protection: protection.into(),
             error,
             #[cfg(windows)]
@@ -300,11 +312,15 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
         #[cfg(windows)]
         web: Default::default(),
         #[cfg(windows)]
+        remote_people: Default::default(),
+        #[cfg(windows)]
         macros_problem: Mutex::default(),
         unlocked: Mutex::default(),
     });
     let watcher = shared.clone();
     thread::spawn(move || watch_policy(&watcher));
+    let leading = shared.clone();
+    thread::spawn(move || crate::remote::run(&leading));
     #[cfg(windows)]
     {
         let guard = shared.clone();

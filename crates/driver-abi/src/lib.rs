@@ -161,7 +161,7 @@ const OTHER: u32 = HOST_OTHER_LANGUAGE;
 const NODE: u32 = HOST_NODE | OTHER;
 
 /// The endings of the files that each host runs, in lower case.
-const SCRIPTS: [(&str, u32); 62] = [
+const SCRIPTS: [(&str, u32); 59] = [
     ("bat", HOST_COMMAND_PROMPT),
     ("cmd", HOST_COMMAND_PROMPT),
     ("ps1", HOST_POWERSHELL),
@@ -224,20 +224,34 @@ const SCRIPTS: [(&str, u32); 62] = [
     ("ahk", OTHER),
     ("au3", OTHER),
     ("a3x", OTHER),
-    // Settings of PHP, R and Bun that can name a script to run first.
-    ("ini", OTHER),
-    ("rprofile", OTHER),
-    ("toml", OTHER),
     // Java compiles these on the spot.
     ("java", HOST_JAVA | HOST_JAVA_CONSOLE),
+];
+
+/// Settings of PHP, R, Bun and Perl's debugger that are code or can name a file to run first.
+/// They count for the other languages, in lower case. Many programs keep their own data under
+/// the same endings, so these are whole names.
+const SETTINGS: [&str; 11] = [
+    "php.ini",
+    ".user.ini",
+    "bunfig.toml",
+    ".bunfig.toml",
+    ".rprofile",
+    "rprofile.site",
+    ".renviron",
+    "renviron.site",
+    // What R saved when it was left. It can hold a function that runs first.
+    ".rdata",
+    "perldb.ini",
+    "perl5db.ini",
 ];
 
 /// The hosts that would run a file with this name. A name can hold a second one
 /// after a colon, for an extra data stream, and either one counts.
 ///
 /// Node runs files without an ending too, and `package.json` tells it which file to run,
-/// whatever that one is called. Below `node_modules`, the name of a module can lead to a
-/// file with any ending. Node reads those that end in `.json` as data only.
+/// whatever that one is called. Below the folders where it looks for modules, the name of a
+/// module can lead to a file with any ending. Node reads those that end in `.json` as data only.
 pub fn hosts_of(name: &[u16]) -> u32 {
     const DOT: u16 = b'.' as u16;
     let is = |ending: &[u16], text: &str| {
@@ -248,7 +262,17 @@ pub fn hosts_of(name: &[u16]) -> u32 {
     };
     let mut parts = name.rsplit(|unit| *unit == u16::from(b'\\'));
     let file = parts.next().unwrap_or(name);
-    let module = parts.any(|folder| is(folder, "node_modules"));
+    // All but the first are for every script: two in the home folder, and `lib\node` in
+    // the folder of Node.
+    let mut below_node = false;
+    let module = parts.any(|folder| {
+        let found = ["node_modules", ".node_modules", ".node_libraries"]
+            .iter()
+            .any(|known| is(folder, known))
+            || below_node && is(folder, "lib");
+        below_node = is(folder, "node");
+        found
+    });
     file.split(|unit| *unit == u16::from(b':'))
         .filter(|part| !part.is_empty())
         .map(|part| {
@@ -259,7 +283,12 @@ pub fn hosts_of(name: &[u16]) -> u32 {
             let mut known = SCRIPTS.iter().filter(|(text, _)| is(ending, text));
             let hosts = known.next().map_or(0, |(_, hosts)| *hosts);
             let of_node = module && !is(ending, "json");
-            hosts | if of_node { HOST_NODE } else { 0 }
+            // `php-cgi.ini` is for one of PHP's programs, and `.Renviron.x64` for one kind of R.
+            let begins = |start: &str| part.get(..start.len()).is_some_and(|p| is(p, start));
+            let setting = SETTINGS.iter().any(|name| is(part, name))
+                || begins("php-") && is(ending, "ini")
+                || begins(".renviron.");
+            hosts | if of_node { HOST_NODE } else { 0 } | if setting { OTHER } else { 0 }
         })
         .fold(0, |hosts, more| hosts | more)
 }
@@ -538,10 +567,23 @@ mod tests {
             (r"\a\b.mJs", HOST_NODE | HOST_OTHER_LANGUAGE),
             (r"\a\b.pl", HOST_OTHER_LANGUAGE),
             (r"\b\.Rprofile", HOST_OTHER_LANGUAGE),
+            (r"\b\.Renviron", HOST_OTHER_LANGUAGE),
+            (r"\b\.Renviron.x64", HOST_OTHER_LANGUAGE),
+            (r"\b\Rprofile.site", HOST_OTHER_LANGUAGE),
+            (r"\b\PHP.ini", HOST_OTHER_LANGUAGE),
+            (r"\b\php-cli.ini", HOST_OTHER_LANGUAGE),
+            (r"\b\bunfig.toml", HOST_OTHER_LANGUAGE),
+            (r"\b\settings.ini", 0),
+            (r"\b\Project.toml", 0),
             (r"\a\Package.json", HOST_NODE),
             (r"\a\other.json", 0),
             (r"\Node_Modules\socket.io", HOST_NODE),
             (r"\node_modules\a\b.txt", HOST_NODE),
+            (r"\a\.node_modules\socket.io", HOST_NODE),
+            (r"\a\.Node_Libraries\socket.io", HOST_NODE),
+            (r"\a\Lib\Node\socket.io", HOST_NODE),
+            (r"\lib\a\node\socket.io", 0),
+            (r"\node\lib\socket.io", 0),
             (r"\node_modules\a\b.json", 0),
             (r"\node_modules\a\package.json", HOST_NODE),
             (

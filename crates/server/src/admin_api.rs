@@ -223,6 +223,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/remote/{id}/revoke", post(revoke_remote_rule))
         .route("/groups/{id}/versions", get(list_versions))
         .route("/groups/{id}/unapproved", get(list_unapproved))
+        .route("/groups/{id}/macros-refused", get(macros_refused))
         .route("/groups/{id}/mode", post(set_mode))
         .route("/groups/{id}/protect", post(set_protect))
         .route("/groups/{id}/macros", post(set_macros))
@@ -853,7 +854,7 @@ async fn list_devices(
     list!(
         app,
         "SELECT d.id, d.hostname, d.platform, d.lab, d.agent_version, d.applied_version,
-           d.applied_mode, d.driver, d.protection, d.last_error, d.duplicate_at, d.last_seen, d.revoked_at,
+           d.applied_mode, d.driver, d.protection, d.last_error, d.problem, d.problem_at, d.duplicate_at, d.last_seen, d.revoked_at,
            g.name AS group_name, g.current_version, g.client_id, c.name AS client_name
          FROM devices d JOIN groups g ON g.id = d.group_id JOIN clients c ON c.id = g.client_id
          WHERE d.id > $1 AND ($2 = '' OR d.group_id = $2)
@@ -966,8 +967,7 @@ async fn list_unapproved(
         .fetch_optional(&app.store.db)
         .await?;
     let (version,) = row.ok_or_else(|| missing("no such group"))?;
-    let envelope = app.store.envelope(&group, version).await?;
-    let bundle = app.store.key.public().open_policy(&envelope)?;
+    let bundle = app.store.bundle(&group, version).await?;
     let mut files: Vec<Unapproved> = sqlx::query_as(
         "SELECT f.sha256, f.name, f.signers, min(o.path) AS path, count(DISTINCT o.device_id) AS devices,
            sum(o.count)::bigint AS runs, max(o.last_seen) AS last_seen
@@ -993,6 +993,34 @@ async fn list_unapproved(
     });
     files.truncate(1000);
     Ok(Json(files))
+}
+
+#[derive(Serialize, FromRow)]
+struct MacrosRefused {
+    devices: i64,
+    times: i64,
+    last_seen: Option<DateTime<Utc>>,
+}
+
+/// How often computers refused the library that runs Office macros. The agent counts a
+/// file as that library by its name or by the one its maker recorded, and so does this.
+async fn macros_refused(
+    State(app): Shared,
+    actor: Actor,
+    Path(group): Path<String>,
+) -> Result<Json<MacrosRefused>> {
+    actor.on(&app, Thing::Group, &group, Role::Viewer).await?;
+    let refused = sqlx::query_as(
+        r"SELECT count(DISTINCT o.device_id) AS devices,
+           coalesce(sum(o.count), 0)::bigint AS times, max(o.last_seen) AS last_seen
+         FROM observations o JOIN files f ON f.id = o.file_id
+         WHERE o.group_id = $1 AND o.outcome = 'blocked'
+           AND (lower(f.name) = 'vbe7.dll' OR lower(o.path) LIKE '%\\vbe7.dll')",
+    )
+    .bind(&group)
+    .fetch_one(&app.store.db)
+    .await?;
+    Ok(Json(refused))
 }
 
 // ---- changes ----

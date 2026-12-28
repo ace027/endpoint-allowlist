@@ -348,7 +348,9 @@ pub async fn checkin(
     // request cannot both pass, even on different servers.
     let updated: Option<(i64,)> = sqlx::query_as(
         "UPDATE devices SET seq=$2, last_seen=now(), agent_version=$3, applied_version=$4,
-           applied_mode=$5, driver=$6, last_error=$7, protection=$8
+           applied_mode=$5, driver=$6, last_error=$7, protection=$8,
+           problem=CASE WHEN $7 = '' THEN problem ELSE $7 END,
+           problem_at=CASE WHEN $7 = '' THEN problem_at ELSE now() END
          WHERE id=$1 AND seq < $2 AND revoked_at IS NULL RETURNING batch_seq",
     )
     .bind(device)
@@ -444,7 +446,7 @@ pub async fn checkin(
     let policy = if request.applied_version == version {
         None
     } else {
-        Some(app.store.envelope(group, version).await?.as_ref().clone())
+        Some(app.store.policy_for(group, version, device).await?)
     };
     Ok(Json(CheckinResponse {
         policy,
@@ -452,6 +454,7 @@ pub async fn checkin(
         sites: sorted,
         dangers,
         gateway,
+        relays: app.relays.clone(),
         poll_seconds: app.poll_seconds,
     }))
 }

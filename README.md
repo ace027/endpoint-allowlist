@@ -11,6 +11,7 @@ computer, by design, and it is not ready to be installed on one.**
 | Driver | `driver` | Windows kernel driver (a file system minifilter). Stops a program, library or script before it runs, and holds programs to their fences and to the storage, network and web rules. |
 | Agent | `crates/agent` | Answers the driver from the signed policy, reports what ran, carries access requests. |
 | Server | `crates/server` | Stores rules, signs policies, takes check-ins, serves the admin screen. Needs PostgreSQL. |
+| Relay | `crates/relay` | Passes on connections for access without a VPN. Cannot read them. |
 | Shared | `crates/proto`, `crates/driver-abi` | Policy rules, signatures, and the messages between the parts. |
 | Tests | `crates/e2e` | Runs the real parts together, and measures load. |
 
@@ -54,8 +55,9 @@ when one of these opens it:
 | Windows Script Host | `.vbs` `.vbe` `.js` `.jse` `.wsf` `.wsh` `.wsc` `.sct` |
 | HTML applications (`mshta`) | the same, and `.hta` `.htm` `.html` |
 | Python | `.py` `.pyw` `.pyc` `.pth` `._pth`, archives (`.pyz` `.pyzw` `.zip` `.egg` `.whl`), and programs with an archive at their end |
-| Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` but other `.json` files |
+| Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` (also `.node_modules`, `.node_libraries` and `lib\node`) but other `.json` files |
 | Java | classes, archives that hold classes (`.jar` and any other name), Java's own library, and `.java` |
+| Ruby, Perl, PHP, R, Lua, Tcl, Julia, Bun, Deno, AutoHotkey and AutoIt | the usual endings of each, such as `.rb` `.pl` `.pm` `.php` `.r` `.lua` `.ts` `.ahk` `.au3`, and settings of PHP, R, Bun and Perl's debugger that can name code (`php.ini` `.user.ini` `.Rprofile` `.Renviron` `.RData` `bunfig.toml` and so on) |
 | Windows Installer (`msiexec`) | packages and changes to packages (`.msi` `.msp` `.mst` and any other name) |
 | Management console (`mmc`) | console files (`.msc` and any other name) |
 
@@ -99,17 +101,22 @@ approval. Record them in learning first. Besides that:
   every computer, so they are refused while programs are blocked. Node then uses the
   original. `npm install` does not work while programs are blocked.
 - A start is refused when `NODE_OPTIONS` holds an option that the agent does not know.
-- An approved script can load a file with any name as code, such as `require("./foo.bar")`.
-  The agent checks only the files in the table. So the person who starts an approved
-  script can choose what such a file holds, for example by copying the script into a
-  folder of their own. It takes no other script for that.
+- A start is refused when `NODE_PATH` is set. Some package managers, such as `pnpm`, set
+  it for the programs that they start, and those do not run then.
+- **A known way around this:** the agent goes by the names in the table, and Node runs a
+  file with any name. So an approved script that asks for a module with a dot in its name,
+  as in the common `require("socket.io")`, can be made to run unchecked code by anyone who
+  can start it. They copy the script into a folder of their own and make `node_modules`
+  there a link to another folder. Node then opens the file under that folder's name. The
+  same goes for a script that loads a file with an unusual ending.
 
 **Java:**
 
 - The agent looks into every file that Java opens, whatever its name.
 - `java CLASS` needs approval once for each class, whatever comes after its name, because
   some of Java's own classes run other code.
-- `jshell` and `jrunscript` need approval for the whole command line.
+- `jshell`, `jrunscript` and `jcmd` need approval for the whole command line, because
+  `jcmd` can open a running Java to others. Commands in a file (`-f FILE`) are refused.
 - Options in a file (`@FILE`), and options in the environment that open Java to a
   debugger or to management from outside, are refused. On the command line of `java`,
   those two need approval.
@@ -123,6 +130,24 @@ approval. Record them in learning first. Besides that:
 
 Programs that carry their own Node inside, such as Electron apps, count as programs. The
 scripts that they load are not checked.
+
+**The other languages** are checked more simply than Python, Node and Java:
+
+- `ruby FILE.rb` and the like need approval for the script only. Any other command line needs
+  approval as a whole, such as one with options or with a file of another ending. That approval
+  does not cover what is in the file: after `ruby a.txt` is approved, `a.txt` can change.
+- A start is refused when a setting in the environment names something to run first, such as
+  `RUBYOPT` or `PERL5DB`.
+- A program counts as Ruby, Perl, PHP, Lua or R by the name inside it or by the library that
+  it loads. The others go by the name inside only. In a program that has another name inside
+  and only uses one of these libraries, the scripts that it opens are checked, but not its
+  command line.
+- `php-cgi` does not start when the web server names the script in the environment (CGI). With
+  FastCGI the web server names it later, and then only files with the usual endings are checked.
+- R saves `.RData` when somebody leaves it and keeps the workspace. While programs are blocked,
+  the new file needs approval before R reads it.
+- An approved script can load a file with any name as code, and packages of R are not checked.
+- Lua, Tcl, Julia, AutoHotkey and AutoIt have never been tried on a real Windows.
 
 **Windows' own ways to run a script** without a script file:
 
@@ -142,7 +167,8 @@ them, because the computer itself often has none there. If the agent cannot open
 that way, for example because the program acts as yet another person, the file is refused
 while programs are blocked. For Python and Java that means every file, even plain data.
 
-**Not covered:** other languages (Ruby, Perl, PHP, Deno, Bun and so on), macros in Office one by
+**Not covered:** languages that are not in the table, scripts for `bash` and other shells that come with
+Git, macros in Office one by
 one (a group can turn them all off, see below), and approved programs that can
 run other code. The rules for Windows below refuse the best known of those. An
 approved script can also fetch and run other code.
@@ -169,7 +195,8 @@ macros, whatever the rules say.
 - A program that has loaded the library already keeps it until it is closed.
 - Other programs with Visual Basic macros, such as some for drawing and design, use the
   same library and lose their macros too.
-- The agent's log says when the library was refused. The admin screen does not.
+- The group's page tells how often the library was refused and on how many computers, but
+  not for which document.
 
 [office-policies]: https://learn.microsoft.com/microsoft-365-apps/security/internet-macros-blocked
 
@@ -187,13 +214,19 @@ policy.
 - **Allow Windows, Windows Defender and the shared Visual C++ libraries** by
   their signers. Most of Windows is signed in Windows' own catalogs, so the agent
   looks there as well as in the file. That keeps Microsoft's other programs, such
-  as Office, out of these rules.
+  as Office, out of these rules. Defender's virus definitions and the programs
+  that update them are signed like Office, so they are allowed by signer and recorded
+  name together.
 - **Refuse tools that can run other people's code**, such as `msbuild`, `mshta`
   and `wmic`. Most are on [Microsoft's recommended block list][blocklist]. These
   rules go by the name recorded in the file, so a renamed copy is refused too. A
   signed file cannot change that name without losing its signature.
 
 A deny rule always wins. To let people use one of these tools, remove its rule.
+
+**Update the agents before you add these rules.** An agent from before the rules by
+signer and recorded name refuses a policy that has one. It keeps its old policy, and gets
+no other changes either until it is updated.
 
 **What these rules leave to you:**
 
@@ -362,9 +395,8 @@ The program must still be allowed to run. The computer reports who asks, so a co
 that somebody has taken over could name the wrong person. The rights then still count
 on that computer only.
 
-**Before this leaves lab groups:** each yes takes one of the group's 200 rules, and
-every computer in the group gets all of them, so each can read who has rights where.
-Rules for one computer should then go to that computer only.
+Each yes makes a rule for that computer, and only that computer gets it. A computer can
+have 200 of these rules, together with the ones for its whole group.
 
 ## Which websites people may visit
 
@@ -500,14 +532,18 @@ that.
 
 ## Access without a VPN
 
-**Only the server's part is here yet. Until the relay and the agent's part are added, a
-rule leads nowhere.**
+**It has not been tried over the internet or between two real computers yet.**
 
 A remote access rule lets the computers of a lab group reach one service inside the
 client's network from anywhere: a name such as `files.corp.example`, its TCP ports, and
 the people it is for. No port is opened in a firewall. Another computer of the same
 client, the gateway, makes the last step to the service. Both computers dial out to a
-relay (`allowlist-server serve --relay HOST:PORT`), which passes on what they send.
+relay, which passes on what they send.
+
+On the computer that wants to connect, the agent gives each host an address inside that
+computer, such as `127.80.12.34`, and listens there on the rule's ports.
+`allowlist-agent status` shows them. On Windows the installed agent also adds the names to
+the hosts file, so people use the same names as in the office.
 
 - **Every connection needs its own ticket** from the server. It is signed, names the
   exact host, port, gateway and the key of the computer that asked, works once and runs
@@ -518,13 +554,60 @@ relay (`allowlist-server serve --relay HOST:PORT`), which passes on what they se
 - The rule's page shows who connected from which computer, when, and how much was sent.
   The server writes this down itself when it gives out the ticket. The gateway only adds
   how the connection went. It is kept for a year.
-- Gateways report every half minute and learn then which connections have to end, because
-  a rule was changed or removed, or a computer was removed. Changing a rule ends all its
-  connections.
+- **Taking access away ends open connections**, usually within 40 seconds. Gateways report
+  every half minute and learn then which ones have to end, because a rule was changed or
+  removed, or a computer was removed. Changing a rule ends all its connections. A gateway
+  that cannot reach the server for 4 minutes closes everything, so it never takes longer
+  than 5 minutes.
+- The gateway believes nobody but the server. It checks the ticket's signature, time,
+  client, host and port and the caller's key, and takes each ticket once. It looks up the
+  name itself. The caller accepts only the gateway whose key the server named.
+- The network rules of both computers still count, each time a connection is made. A
+  rule that starts to block later does not end a connection that is already open.
+- Everybody on a computer can reach the addresses inside it. So the agent asks the
+  system which program and person is behind each connection, and refuses if it cannot
+  tell. On Windows it needs the driver for this.
+- **Fences and network rules look at the service's real address**, not at the one inside
+  the computer. What they refuse is reported as usual. A fence that allows only some
+  addresses has to list both: the service's, and the one inside the computer that `status`
+  shows. Rules for websites do not look at
+  these connections again.
+- The names never lead away from the allowlist server or a relay. The agent takes its
+  lines out of the hosts file when it stops, when it is removed, and first of all when it
+  starts again after a crash. Until then such a name leads nowhere, or to another program
+  on that computer that has taken the address. A line that somebody else added for the
+  same name stays.
+- A name leads to its address only while the agent listens on all of the rule's ports for
+  it. Other ports there are not protected: another program on that computer can listen on
+  a port that no rule has, and people who open it by that name reach that program.
+- A service that Windows does for programs, such as file shares, connects as the system.
+  So a rule for certain people does not let them open shares.
 - The computer says who asks. One that somebody has taken over could name the wrong
   person.
 - A gateway never leads to services that only listen inside itself, nor to link-local
   addresses.
+- TCP only. One computer can have 200 connections open.
+
+### The relay
+
+```sh
+allowlist-server show-key                  # prints the server's public key
+allowlist-relay --listen 0.0.0.0:443 --tls-cert CERT --tls-key KEY --server-key PUBLIC_KEY
+allowlist-server serve --relay relay.example.com:443
+```
+
+It keeps nothing on disk and needs no database. It serves only computers with a pass that
+the server signed for their key: a gateway's lasts 5 minutes and is renewed, and a
+caller's is for one connection. It never connects one client to another.
+
+- **What it sees:** which computer of which client talks to which gateway, from which
+  addresses, when, and how much. It does not see the host, the port or the person, and it
+  cannot read or change the data. The two computers encrypt that between themselves.
+- **Limits:** 20,000 connections in all (`--connections`; each call takes two), 200 calls
+  for a computer, 5,000 for a client, and 10 seconds for each step before a connection is
+  made. These numbers are guesses, not measured. Somebody without a pass can still take up
+  places for 10 seconds each, so a relay on the internet needs a limit in front of it.
+- It reads its certificate only when it starts, and restarting it ends all connections.
 
 ## Try it without a driver
 
@@ -615,8 +698,18 @@ in a virtual machine (`scripts/vm`), installs everything there, and restarts it
 while it blocks, cuts its power, plugs in virtual USB drives, refuses all websites,
 and removes everything from Safe Mode.
 
+Started with `test: update`, it installs the newest cumulative updates for Windows and .NET
+there instead, while programs are blocked and tamper protection is on. Allowed are the ready-made Windows rules, and what
+the agent saw while Windows only looked for updates. That takes about an hour. During an update the agent logs driver files
+"opened inside a transaction", which it cannot check and refuses. The updates went in all the
+same.
+
 The `Windows 11` workflow installs Microsoft's trial copy of Windows 11 in a virtual
 machine, and tests administrator rights at its desktop. It takes about an hour.
+
+The `Runtimes` workflow runs scripts with every version of Python, Node and Java that
+GitHub's machine has, 32-bit and virtual environments included, and through `npm` and the
+Java compiler. Start it after a change to how scripts are checked.
 
 ## If a policy blocks too much
 

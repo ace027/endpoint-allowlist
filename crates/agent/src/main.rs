@@ -10,6 +10,7 @@ mod dangers;
 mod events;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod first;
+mod hosts;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod java;
 mod judge;
@@ -28,6 +29,7 @@ mod other;
 mod python;
 #[cfg_attr(not(any(windows, test)), expect(dead_code))]
 mod quic;
+mod remote;
 mod run;
 mod state;
 mod sync;
