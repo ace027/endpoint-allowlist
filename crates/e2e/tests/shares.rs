@@ -244,8 +244,11 @@ async fn files_that_only_one_person_may_open() {
     // Reports take a few seconds.
     tokio::time::sleep(std::time::Duration::from_secs(20)).await;
     let seen = lab.unapproved().await;
-    for name in ["good.py", "good.exe"] {
-        let found = |path: &str| path.starts_with(r"\Device\Mup\") && path.ends_with(name);
+    // The same text is also in the stream `ok`, and a file is reported under one name only.
+    for (name, or) in [("good.py", "bad.py:ok"), ("good.exe", "good.exe")] {
+        let found = |path: &str| {
+            path.starts_with(r"\Device\Mup\") && (path.ends_with(name) || path.ends_with(or))
+        };
         if !seen
             .iter()
             .any(|file| found(file["path"].as_str().unwrap()))
