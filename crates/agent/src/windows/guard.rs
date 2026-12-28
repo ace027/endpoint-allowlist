@@ -16,7 +16,8 @@ use anyhow::Result;
 use driver_abi::{
     ASK_AGAIN, ASK_CODE, ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START,
     ASK_VISIT, FLAG_ANY_NAME, HOST_INSTALLER, HOST_JAVA, HOST_JAVA_CONSOLE, HOST_JAVA_TOOL,
-    HOST_MANAGEMENT, HOST_NODE, HOST_PYTHON, REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
+    HOST_MANAGEMENT, HOST_NODE, HOST_PYTHON, HOSTS_ANY_NAME, REPORT_CONNECT, REPORT_CONTROL,
+    REPORT_RULE, hosts_of,
 };
 use proto::{
     policy::{File, Mode},
@@ -332,6 +333,17 @@ fn answer_java(shared: &Shared, judge: &Judge, question: &Question) -> (bool, Ab
     (!wants_blocking(judge), about)
 }
 
+/// Whether this is where Windows Installer keeps its own files. Only administrators can write
+/// there.
+fn is_in_installers_folder(shared: &Shared, path: &Path) -> bool {
+    let (Some(path), Ok(windows)) = (path.to_str(), std::env::var("SystemRoot")) else {
+        return false;
+    };
+    let shown = shared.fences.file_name(path);
+    let folder = shown.rsplit_once('\\').map(|(folder, _)| folder);
+    folder.is_some_and(|folder| folder.eq_ignore_ascii_case(&format!(r"{windows}\Installer")))
+}
+
 /// Why nobody can tell what a program would run, if the reason is in its environment.
 fn environment_refuses(host: u32, process: u64) -> Option<&'static str> {
     let refuses = match host {
@@ -407,17 +419,29 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         .and_then(|path| {
             let script = question.request.ask == ASK_SCRIPT;
             let mut file = question.open(path)?;
-            if any_name && !contents::holds_code(&mut file)? {
-                if !contents::is_for_windows(&mut file)? {
-                    return Ok(None);
-                }
+            if any_name {
+                // Of a process that nobody knows, all of them.
                 let host = shared.fences.host(question.request.process_id);
-                if host.is_some_and(|host| host & (HOST_INSTALLER | HOST_MANAGEMENT) == 0) {
-                    only_here = true;
-                    return Ok(None);
+                let host = host.unwrap_or(HOSTS_ANY_NAME);
+                let of_windows = host & (HOST_INSTALLER | HOST_MANAGEMENT);
+                let of_languages = host & HOSTS_ANY_NAME & !of_windows != 0;
+                let holds_code = contents::holds_code(&mut file)?;
+                if !holds_code || !of_languages {
+                    let for_windows = contents::is_for_windows(&mut file)?;
+                    // The driver remembers the answer for all of them.
+                    only_here = holds_code || for_windows;
+                    let runs = for_windows
+                        && of_windows != 0
+                        && !(of_windows == HOST_INSTALLER
+                            && is_in_installers_folder(shared, path)
+                            && contents::is_installers_notes(&mut file)?);
+                    if !runs {
+                        return Ok(None);
+                    }
+                    // A signature covers all of the package, but not an archive behind it.
+                    only_here = holds_code;
+                    return check(shared, file, path, false).map(Some);
                 }
-                // A signature covers all of it.
-                return check(shared, file, path, false).map(Some);
             }
             file.rewind()?;
             check(shared, file, path, script).map(Some)

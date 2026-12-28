@@ -4,7 +4,10 @@
 //! `ALLOWLIST_THROWAWAY_COMPUTER=yes`, the driver already loaded, and WiX 3 to make packages.
 #![cfg(windows)]
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use e2e::{
     Lab, Server,
@@ -65,6 +68,72 @@ Move-Item {made}/library.zip {made}/library.jar -Force"
     ] {
         shell.works(&format!("cmd.exe /c \"{line}\""));
     }
+}
+
+/// Makes `turned.msi`, which is the first package with a change to it inside.
+fn package_with_change(shell: &Shell) {
+    let make = r#"Set installer = CreateObject("WindowsInstaller.Installer")
+Set files = CreateObject("Scripting.FileSystemObject")
+files.CopyFile "first.msi", "changed.msi"
+files.CopyFile "first.msi", "turned.msi"
+Set before = installer.OpenDatabase("first.msi", 0)
+Set after = installer.OpenDatabase("changed.msi", 1)
+Set view = after.OpenView("UPDATE `Property` SET `Property`.`Value` = 'turned' WHERE `Property`.`Property` = 'Manufacturer'")
+view.Execute
+view.Close
+after.Commit
+after.GenerateTransform before, "change.mst"
+after.CreateTransformSummaryInfo before, "change.mst", 0, 0
+Set package = installer.OpenDatabase("turned.msi", 1)
+Set view = package.OpenView("SELECT `Name`, `Data` FROM _Storages")
+view.Execute
+Set row = installer.CreateRecord(2)
+row.StringData(1) = "change"
+row.SetStream 2, "change.mst"
+view.Modify 3, row
+view.Close
+package.Commit
+"#;
+    shell.write("turn.vbs", make);
+    shell.works("cscript.exe //nologo turn.vbs");
+}
+
+/// The name of a table as it is in the file.
+fn table(name: &str) -> Vec<u8> {
+    const KNOWN: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._";
+    let number = |letter: u8| KNOWN.iter().position(|known| *known == letter).unwrap() as u16;
+    let units = name.as_bytes().chunks(2).map(|letters| match letters {
+        [one, two] => 0x3800 + number(*one) + (number(*two) << 6),
+        _ => 0x4800 + number(letters[0]),
+    });
+    let units = std::iter::once(0x4840).chain(units);
+    units.flat_map(u16::to_le_bytes).collect()
+}
+
+/// Puts packages that nobody approved where Windows Installer keeps its own notes. In some of
+/// them a table has a wrong name.
+fn disguise(shell: &Shell) -> Vec<PathBuf> {
+    let bad = fs::read(shell.0.join("bad.msi")).unwrap();
+    let wrongs = [
+        ("", ""),
+        ("Property", "Propertz"),
+        ("_Tables", "_Tablez"),
+        ("_Columns", "_Columnz"),
+    ];
+    let make = |(number, (right, wrong)): (usize, &(&str, &str))| {
+        let mut bytes = bad.clone();
+        if !right.is_empty() {
+            let (right, wrong) = (table(right), table(wrong));
+            let at = bytes.windows(right.len()).position(|found| found == right);
+            let at = at.expect("the package has this table");
+            bytes[at..at + wrong.len()].copy_from_slice(&wrong);
+        }
+        let name = format!("SourceHash{{7C9A0E51-6B0F-4C52-9D3E-1D5C6A0B7E2{number}}}");
+        let path = Path::new(r"C:\Windows\Installer").join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    wrongs.iter().enumerate().map(make).collect()
 }
 
 /// Runs Windows Installer and shows what went wrong, if it did.
@@ -132,6 +201,13 @@ fn whole_life(shell: &Shell) -> Vec<&'static str> {
     );
     let works = msiexec(shell, "/x second.msi") == 0;
     expect("remove", works && there() == 0);
+    let works = msiexec(shell, "/i turned.msi TRANSFORMS=:change") == 0;
+    expect("install with a change", works && there() == FILES.len());
+    let _ = fs::remove_file(Path::new(FOLDER).join(FILES[0]));
+    let works = msiexec(shell, "/fomus turned.msi") == 0;
+    expect("repair with a change", works && there() == FILES.len());
+    let works = msiexec(shell, "/x turned.msi") == 0;
+    expect("remove with a change", works && there() == 0);
     wrong
 }
 
@@ -159,9 +235,23 @@ async fn approved_packages_install_while_blocking() {
     package(&shell, "first", "1.0.0");
     package(&shell, "second", "2.0.0");
     package(&shell, "bad", "3.0.0");
+    package_with_change(&shell);
+    let disguised = disguise(&shell);
 
     println!("Without the agent");
     assert_eq!(whole_life(&shell), [""; 0]);
+    let installs = |path: &Path| {
+        let installed = msiexec(&shell, &format!("/i \"{}\"", path.display())) == 0;
+        if installed {
+            assert_eq!(msiexec(&shell, "/x bad.msi"), 0);
+        }
+        installed
+    };
+    let without: Vec<bool> = disguised.iter().map(|path| installs(path)).collect();
+    println!("  disguised packages that install: {without:?}");
+    assert!(without[0]);
+    // The agent relies on this.
+    assert!(!without[1], "no package without the table Property");
 
     println!("Learning");
     let running = agent.start();
@@ -176,8 +266,7 @@ async fn approved_packages_install_while_blocking() {
     // What another computer that never saw these packages would not have.
     let own = |path: &str| {
         ![
-            "\\data.zip",
-            "\\library.jar",
+            FOLDER.trim_start_matches("C:"),
             "\\SourceHash",
             ".ipi",
             ".rbs",
@@ -193,6 +282,10 @@ async fn approved_packages_install_while_blocking() {
     lab.settled("blocking").await;
     let wrong = whole_life(&shell);
     let refused = msiexec(&shell, "/i bad.msi") != 0 && there() == 0;
+    let disguises: Vec<bool> = disguised.iter().map(|path| installs(path)).collect();
+    for path in &disguised {
+        fs::remove_file(path).unwrap();
+    }
     println!("Refused, or without a rule:");
     for file in lab.unapproved().await {
         println!("  {} {}", file["path"], file["signers"]);
@@ -203,5 +296,6 @@ async fn approved_packages_install_while_blocking() {
     );
     drop(running);
     assert_eq!(wrong, [""; 0]);
+    assert_eq!(disguises, [false; 4]);
     assert!(refused, "an unapproved package was installed");
 }
