@@ -145,6 +145,8 @@ pub const HOST_JAVA_CONSOLE: u32 = 256;
 pub const HOST_INSTALLER: u32 = 512;
 /// Windows' management console. Its files can hold scripts.
 pub const HOST_MANAGEMENT: u32 = 1024;
+/// Programs for other languages, such as Ruby, Perl and PHP.
+pub const HOST_OTHER_LANGUAGE: u32 = 2048;
 /// These also run files whose name does not tell.
 pub const HOSTS_ANY_NAME: u32 =
     HOST_PYTHON | HOST_JAVA | HOST_JAVA_TOOL | HOST_JAVA_CONSOLE | HOST_INSTALLER | HOST_MANAGEMENT;
@@ -154,9 +156,12 @@ pub const ASK_AGAIN: u32 = 1 << 31;
 
 const HTML: u32 = HOST_HTML_APPLICATION;
 const SCRIPT: u32 = HOST_SCRIPT_HOST | HOST_HTML_APPLICATION;
+const OTHER: u32 = HOST_OTHER_LANGUAGE;
+/// Bun and Deno run these too.
+const NODE: u32 = HOST_NODE | OTHER;
 
 /// The endings of the files that each host runs, in lower case.
-const SCRIPTS: [(&str, u32); 38] = [
+const SCRIPTS: [(&str, u32); 59] = [
     ("bat", HOST_COMMAND_PROMPT),
     ("cmd", HOST_COMMAND_PROMPT),
     ("ps1", HOST_POWERSHELL),
@@ -169,7 +174,7 @@ const SCRIPTS: [(&str, u32); 38] = [
     ("psrc", HOST_POWERSHELL),
     ("vbs", SCRIPT),
     ("vbe", SCRIPT),
-    ("js", SCRIPT | HOST_NODE),
+    ("js", SCRIPT | NODE),
     ("jse", SCRIPT),
     ("wsf", SCRIPT),
     ("wsh", SCRIPT),
@@ -192,14 +197,53 @@ const SCRIPTS: [(&str, u32); 38] = [
     ("egg", HOST_PYTHON),
     ("whl", HOST_PYTHON),
     ("exe", HOST_PYTHON),
-    ("mjs", HOST_NODE),
-    ("cjs", HOST_NODE),
-    ("ts", HOST_NODE),
-    ("mts", HOST_NODE),
-    ("cts", HOST_NODE),
-    ("wasm", HOST_NODE),
+    ("mjs", NODE),
+    ("cjs", NODE),
+    ("ts", NODE),
+    ("mts", NODE),
+    ("cts", NODE),
+    ("wasm", NODE),
+    ("jsx", OTHER),
+    ("tsx", OTHER),
+    ("rb", OTHER),
+    ("rbw", OTHER),
+    ("ru", OTHER),
+    ("gemspec", OTHER),
+    ("pl", OTHER),
+    ("pm", OTHER),
+    ("ph", OTHER),
+    ("al", OTHER),
+    ("php", OTHER),
+    ("phtml", OTHER),
+    ("phar", OTHER),
+    ("inc", OTHER),
+    ("lua", OTHER),
+    ("tcl", OTHER),
+    ("r", OTHER),
+    ("jl", OTHER),
+    ("ahk", OTHER),
+    ("au3", OTHER),
+    ("a3x", OTHER),
     // Java compiles these on the spot.
     ("java", HOST_JAVA | HOST_JAVA_CONSOLE),
+];
+
+/// Settings of PHP, R, Bun and Perl's debugger that are code or can name a file to run first.
+/// They count for the other languages, in lower case. Many programs keep their own data under
+/// the same endings, so these are whole names.
+const SETTINGS: [&str; 11] = [
+    "php.ini",
+    ".user.ini",
+    "bunfig.toml",
+    ".bunfig.toml",
+    ".rprofile",
+    "rprofile.site",
+    ".renviron",
+    "renviron.site",
+    // What R saved when it was left. It can hold a function that runs first.
+    ".rdata",
+    "perldb.ini",
+    "perl5db.ini",
 ];
 
 /// The hosts that would run a file with this name. A name can hold a second one
@@ -239,7 +283,12 @@ pub fn hosts_of(name: &[u16]) -> u32 {
             let mut known = SCRIPTS.iter().filter(|(text, _)| is(ending, text));
             let hosts = known.next().map_or(0, |(_, hosts)| *hosts);
             let of_node = module && !is(ending, "json");
-            hosts | if of_node { HOST_NODE } else { 0 }
+            // `php-cgi.ini` is for one of PHP's programs, and `.Renviron.x64` for one kind of R.
+            let begins = |start: &str| part.get(..start.len()).is_some_and(|p| is(p, start));
+            let setting = SETTINGS.iter().any(|name| is(part, name))
+                || begins("php-") && is(ending, "ini")
+                || begins(".renviron.");
+            hosts | if of_node { HOST_NODE } else { 0 } | if setting { OTHER } else { 0 }
         })
         .fold(0, |hosts, more| hosts | more)
 }
@@ -515,7 +564,17 @@ mod tests {
             (r"\a\python313._pth", HOST_PYTHON),
             (r"\a.bat\b.txt", 0),
             (r"\a\bat", HOST_NODE),
-            (r"\a\b.mJs", HOST_NODE),
+            (r"\a\b.mJs", HOST_NODE | HOST_OTHER_LANGUAGE),
+            (r"\a\b.pl", HOST_OTHER_LANGUAGE),
+            (r"\b\.Rprofile", HOST_OTHER_LANGUAGE),
+            (r"\b\.Renviron", HOST_OTHER_LANGUAGE),
+            (r"\b\.Renviron.x64", HOST_OTHER_LANGUAGE),
+            (r"\b\Rprofile.site", HOST_OTHER_LANGUAGE),
+            (r"\b\PHP.ini", HOST_OTHER_LANGUAGE),
+            (r"\b\php-cli.ini", HOST_OTHER_LANGUAGE),
+            (r"\b\bunfig.toml", HOST_OTHER_LANGUAGE),
+            (r"\b\settings.ini", 0),
+            (r"\b\Project.toml", 0),
             (r"\a\Package.json", HOST_NODE),
             (r"\a\other.json", 0),
             (r"\Node_Modules\socket.io", HOST_NODE),
