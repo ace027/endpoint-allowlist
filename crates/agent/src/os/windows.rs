@@ -297,8 +297,3 @@ unsafe fn common_name(certificate: *const CERT_CONTEXT) -> String {
     } as usize;
     String::from_utf16_lossy(&name[..length.saturating_sub(1)])
 }
-
-/// Not known on Windows yet, so nobody gets access without a VPN there.
-pub fn behind(_from: std::net::SocketAddrV4, _to: std::net::SocketAddrV4) -> Option<super::Behind> {
-    None
-}
