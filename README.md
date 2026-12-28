@@ -673,6 +673,10 @@ same.
 The `Windows 11` workflow installs Microsoft's trial copy of Windows 11 in a virtual
 machine, and tests administrator rights at its desktop. It takes about an hour.
 
+The `Runtimes` workflow runs scripts with every version of Python, Node and Java that
+GitHub's machine has, 32-bit and virtual environments included, and through `npm` and the
+Java compiler. Start it after a change to how scripts are checked.
+
 ## If a policy blocks too much
 
 1. Go back to an earlier version on the group's page. A rollback never makes a
