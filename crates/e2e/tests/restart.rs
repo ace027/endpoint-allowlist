@@ -359,8 +359,12 @@ async fn it_survives_restarts_and_safe_mode_is_a_way_out() {
     })
     .await;
     windows.works(r#"del "C:\Program Files\EndpointAllowlist\data\signers.json""#);
+    // The service that looks up signatures sometimes starts before the agent, and then
+    // nothing is left to let through. So it has to wait for the agent this once.
+    windows.works("sc.exe config cryptsvc start= demand depend= RpcSs/allowlist-agent");
     windows.restart_politely().await;
     heard_from(&lab, "blocking").await;
+    windows.works("sc.exe config cryptsvc start= auto depend= RpcSs");
     let log = windows.agent_log();
     assert!(log.contains("a part of Windows, unchecked"), "{log}");
     protected_and_blocking(&windows);

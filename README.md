@@ -57,9 +57,6 @@ when one of these opens it:
 | Python | `.py` `.pyw` `.pyc` `.pth` `._pth`, archives (`.pyz` `.pyzw` `.zip` `.egg` `.whl`), and programs with an archive at their end |
 | Node | `.js` `.mjs` `.cjs` `.ts` `.mts` `.cts` `.wasm`, files without an ending, `package.json`, and everything below `node_modules` (also `.node_modules`, `.node_libraries` and `lib\node`) but other `.json` files |
 | Java | classes, archives that hold classes (`.jar` and any other name), Java's own library, and `.java` |
-| Ruby, Perl, PHP, R, Lua, Tcl, Julia, Bun, Deno, AutoHotkey and AutoIt | the usual endings of each, such as `.rb` `.pl` `.pm` `.php` `.r` `.lua` `.ts` `.ahk` `.au3`, and `.ini` and `.toml` settings |
-| Windows Installer (`msiexec`) | packages and changes to packages (`.msi` `.msp` `.mst` and any other name) |
-| Management console (`mmc`) | console files (`.msc` and any other name) |
 
 Copying or renaming one of these programs does not help, because the agent goes
 by the name inside the program.
@@ -131,37 +128,12 @@ approval. Record them in learning first. Besides that:
 Programs that carry their own Node inside, such as Electron apps, count as programs. The
 scripts that they load are not checked.
 
-**The other languages** are checked more simply than Python, Node and Java:
-
-- `ruby FILE.rb` and the like need approval for the script only. Any other command line needs
-  approval as a whole, such as one with options or with a file of another ending.
-- A start is refused when a setting in the environment names something to run first, such as
-  `RUBYOPT` or `PERL5DB`.
-- A program counts as Ruby, Perl, PHP, Lua or R by the name inside it or by the library that
-  it loads. The others go by the name inside only.
-- An approved script can load a file with any name as code, and packages of R are not checked.
-- Lua, Tcl, Julia, AutoHotkey and AutoIt have never been tried on a real Windows.
-
-**Windows' own ways to run a script** without a script file:
-
-- An installer package can hold scripts, so it needs approval, by hash or by its signer.
-  Approval covers what the package does while it installs. The programs that it brings
-  need approval too. A program that is not `msiexec` can still open a package itself.
-- The copies of console files that `mmc` keeps for each person hold their settings. They
-  have no approval, so changed views are not kept while programs are blocked.
-- `regsvr32`, `rundll32` and the part of Windows that runs scripts by itself after an event
-  (`scrcons`) cannot load Windows' script libraries while programs are blocked. The library
-  that turns scripts into components (`scrobj.dll`) loads only in Windows Script Host and
-  in HTML applications. No rule can allow these. The admin screen shows them as a problem of
-  the computer.
-
 **Files on network shares** are opened with the rights of the person whose program uses
 them, because the computer itself often has none there. If the agent cannot open a file
 that way, for example because the program acts as yet another person, the file is refused
 while programs are blocked. For Python and Java that means every file, even plain data.
 
-**Not covered:** languages that are not in the table, scripts for `bash` and other shells that come with
-Git, macros in Office one by
+**Not covered:** other languages (Ruby, Perl, PHP, Deno, Bun and so on), macros in Office one by
 one (a group can turn them all off, see below), and approved programs that can
 run other code. The rules for Windows below refuse the best known of those. An
 approved script can also fetch and run other code.
@@ -207,7 +179,9 @@ policy.
 - **Allow Windows, Windows Defender and the shared Visual C++ libraries** by
   their signers. Most of Windows is signed in Windows' own catalogs, so the agent
   looks there as well as in the file. That keeps Microsoft's other programs, such
-  as Office, out of these rules.
+  as Office, out of these rules. The programs that update Defender's virus
+  definitions are signed like Office, so they are allowed by signer and recorded
+  name together.
 - **Refuse tools that can run other people's code**, such as `msbuild`, `mshta`
   and `wmic`. Most are on [Microsoft's recommended block list][blocklist]. These
   rules go by the name recorded in the file, so a renamed copy is refused too. A
@@ -215,12 +189,17 @@ policy.
 
 A deny rule always wins. To let people use one of these tools, remove its rule.
 
+**Update the agents before you add these rules.** An agent from before the rules by
+signer and recorded name refuses a policy that has one. It keeps its old policy, and gets
+no other changes either until it is updated.
+
 **What these rules leave to you:**
 
 - Drivers from other makers, Store apps, Microsoft Edge, and a few libraries for
   Windows Defender's AI features. Learning mode lists them.
 - `regsvr32` and `rundll32` stay allowed, because Windows needs them. The
-  libraries that they load are checked, and they cannot run scripts (see above).
+  libraries that they load are checked, but `regsvr32` can also run a script from
+  the internet. A fence without network access stops that.
 - .NET keeps ready-compiled copies of its libraries on each computer, unsigned and
   different everywhere. They are refused, and .NET then uses the signed originals.
 
@@ -519,9 +498,7 @@ that.
 
 ## Access without a VPN
 
-**This works on Linux only so far. On Windows a computer can be a gateway, but cannot
-use a rule yet: the agent refuses every connection there, because it cannot tell yet who
-makes it. It has not been tried over the internet.**
+**It has not been tried over the internet or between two real computers yet.**
 
 A remote access rule lets the computers of a lab group reach one service inside the
 client's network from anywhere: a name such as `files.corp.example`, its TCP ports, and
@@ -531,7 +508,8 @@ relay, which passes on what they send.
 
 On the computer that wants to connect, the agent gives each host an address inside that
 computer, such as `127.80.12.34`, and listens there on the rule's ports.
-`allowlist-agent status` shows them. Names do not lead there by themselves yet.
+`allowlist-agent status` shows them. On Windows the installed agent also adds the names to
+the hosts file, so people use the same names as in the office.
 
 - **Every connection needs its own ticket** from the server. It is signed, names the
   exact host, port, gateway and the key of the computer that asked, works once and runs
@@ -554,7 +532,22 @@ computer, such as `127.80.12.34`, and listens there on the rule's ports.
   rule that starts to block later does not end a connection that is already open.
 - Everybody on a computer can reach the addresses inside it. So the agent asks the
   system which program and person is behind each connection, and refuses if it cannot
-  tell.
+  tell. On Windows it needs the driver for this.
+- **Fences and network rules look at the service's real address**, not at the one inside
+  the computer. What they refuse is reported as usual. A fence that allows only some
+  addresses has to list both: the service's, and the one inside the computer that `status`
+  shows. Rules for websites do not look at
+  these connections again.
+- The names never lead away from the allowlist server or a relay. The agent takes its
+  lines out of the hosts file when it stops, when it is removed, and first of all when it
+  starts again after a crash. Until then such a name leads nowhere, or to another program
+  on that computer that has taken the address. A line that somebody else added for the
+  same name stays.
+- A name leads to its address only while the agent listens on all of the rule's ports for
+  it. Other ports there are not protected: another program on that computer can listen on
+  a port that no rule has, and people who open it by that name reach that program.
+- A service that Windows does for programs, such as file shares, connects as the system.
+  So a rule for certain people does not let them open shares.
 - The computer says who asks. One that somebody has taken over could name the wrong
   person.
 - A gateway never leads to services that only listen inside itself, nor to link-local
@@ -675,7 +668,7 @@ Started with `test: update`, it installs the newest cumulative updates for Windo
 there instead, while programs are blocked. Allowed are the ready-made Windows rules, and what
 the agent saw while Windows only looked for updates. That takes about an hour. During an update the agent logs driver files
 "opened inside a transaction", which it cannot check and refuses. The updates went in all the
-same. Tamper protection is off in that test.
+same.
 
 The `Windows 11` workflow installs Microsoft's trial copy of Windows 11 in a virtual
 machine, and tests administrator rights at its desktop. It takes about an hour.

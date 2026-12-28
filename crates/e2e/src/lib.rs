@@ -5,6 +5,7 @@
 
 use std::{
     net::TcpListener,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::{Child, Command, Output},
     sync::Arc,
@@ -342,6 +343,31 @@ pub async fn until(what: &str, limit: Duration, mut done: impl AsyncFnMut() -> b
     println!("  {what}: {:.1} s", started.elapsed().as_secs_f32());
 }
 
+/// An address of this computer that is not only inside it. A gateway goes nowhere else.
+pub fn own_address() -> IpAddr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // This sends nothing.
+    socket.connect("192.0.2.1:9").unwrap();
+    socket.local_addr().unwrap().ip()
+}
+
+/// Says everything back, and "bye" at the end.
+pub async fn echo(address: IpAddr) -> SocketAddr {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind((address, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut from, mut to) = stream.split();
+                drop(tokio::io::copy(&mut from, &mut to).await);
+                drop(to.write_all(b"bye").await);
+            });
+        }
+    });
+    address
+}
+
 /// A lab group with one computer, which runs the driver.
 pub struct Lab<'a> {
     pub admin: &'a Admin<'a>,
@@ -352,7 +378,8 @@ pub struct Lab<'a> {
 
 impl Lab<'_> {
     pub async fn computer(&self) -> Value {
-        self.admin.get("devices").await[0].clone()
+        let path = format!("devices?group={}", self.group);
+        self.admin.get(&path).await[0].clone()
     }
 
     pub async fn settled(&self, driver: &str) {

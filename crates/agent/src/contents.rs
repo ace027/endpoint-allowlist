@@ -14,58 +14,6 @@ pub fn holds_code(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
     Ok(is_of_java(&start) || is_archive_with_code(file)?)
 }
 
-/// Whether Windows Installer or the management console could run something in this file:
-/// packages, changes to packages, and console files of the old kind and the new one.
-pub fn is_for_windows(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
-    const COMPOUND: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
-    const LONGEST: u64 = 32 << 20;
-    let mut text = vec![];
-    file.rewind()?;
-    file.take(COMPOUND.len() as u64).read_to_end(&mut text)?;
-    if text == COMPOUND {
-        return Ok(true);
-    }
-    // Text with two bytes for each letter has a zero in one of them.
-    let looks_like_xml = text
-        .iter()
-        .find(|byte| {
-            !matches!(
-                byte,
-                0 | b' ' | b'\t' | b'\r' | b'\n' | 0xEF | 0xBB | 0xBF | 0xFE | 0xFF
-            )
-        })
-        .is_none_or(|first| *first == b'<');
-    if text.is_empty() || !looks_like_xml {
-        return Ok(false);
-    }
-    file.take(LONGEST + 1).read_to_end(&mut text)?;
-    let long = text.len() as u64 > LONGEST;
-    text.retain(|byte| *byte != 0);
-    let has = |part: &[u8]| text.windows(part.len()).any(|found| found == part);
-    Ok(long || has(b"MMC_ConsoleFile") || has_odd_letters(&text))
-}
-
-/// Whether this XML says that its letters are written in a way that hides them here.
-fn has_odd_letters(text: &[u8]) -> bool {
-    const PLAIN: [&str; 6] = [
-        "utf-8",
-        "utf-16",
-        "us-ascii",
-        "ascii",
-        "windows-",
-        "iso-8859-",
-    ];
-    let start = String::from_utf8_lossy(&text[..text.len().min(300)]).to_ascii_lowercase();
-    let Some((declaration, _)) = start.split_once("?>") else {
-        return false;
-    };
-    let Some((_, name)) = declaration.split_once("encoding") else {
-        return false;
-    };
-    let name = name.trim_start_matches([' ', '\t', '\r', '\n', '=', '"', '\'']);
-    !PLAIN.iter().any(|plain| name.starts_with(plain))
-}
-
 /// Compiled classes, the file with Java's own library, and the memory images that let Java
 /// start faster. The last two are written in the order of bytes that the processor uses.
 fn is_of_java(start: &[u8]) -> bool {
@@ -171,31 +119,6 @@ mod tests {
         odd[at..at + 4].fill(0xFF);
         assert!(holds(&odd));
         assert!(holds(&[&archive("b.xml", 0)[..], b"PK\x06\x06"].concat()));
-    }
-
-    #[test]
-    fn files_for_windows() {
-        let known = |bytes: &[u8]| is_for_windows(&mut Cursor::new(bytes)).unwrap();
-        let wide =
-            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
-        let console = "<?xml version=\"1.0\"?>\r\n<MMC_ConsoleFile ConsoleVersion=\"3.0\">";
-        assert!(known(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 and more"));
-        assert!(known(console.as_bytes()));
-        assert!(known(&wide(console)));
-        assert!(known(&wide(&format!("\u{feff}{console}"))));
-        assert!(known(
-            format!("\u{feff}\n  <!--{}-->{console}", " ".repeat(100_000)).as_bytes()
-        ));
-        assert!(known(b"<?xml version='1.0' encoding='utf-7'?><a/>"));
-        for harmless in [
-            &b""[..],
-            b"\xD0\xCF\x11",
-            b"MMC_ConsoleFile",
-            b"<?xml version='1.0' encoding='UTF-8'?><ViewerConfig/>",
-            b"PK\x03\x04",
-        ] {
-            assert!(!known(harmless));
-        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ use windows_sys::Win32::{
 
 use super::{macros, pipe};
 use crate::{
+    hosts,
     os::{enable_privilege, wide},
     sync::{Enrollment, enroll},
     task::Task,
@@ -168,6 +169,9 @@ fn remove_everything(manager: &Manager) -> Result<()> {
     // The driver has to go even if this fails.
     let macros = macros::turn(false)
         .context("everything else is removed, but not the setting that turns macros off in Office");
+    let hosts = hosts::close()
+        .context("everything else is removed, but not the agent's lines in the hosts file");
+    let left = macros.and(hosts);
     if let Some(service) = manager.find(DRIVER)? {
         if service.state()? != SERVICE_STOPPED {
             unload_driver()?;
@@ -181,7 +185,7 @@ fn remove_everything(manager: &Manager) -> Result<()> {
     let own = std::env::current_exe()?;
     if !own.starts_with(&folder) {
         remove(&folder, |path| fs::remove_dir_all(path))?;
-        return macros;
+        return left;
     }
     // A running program cannot delete itself, so Windows does it at the next
     // start. Everything else goes now.
@@ -193,7 +197,7 @@ fn remove_everything(manager: &Manager) -> Result<()> {
         ensure!(queued != 0, io::Error::last_os_error());
     }
     println!("the last file goes when the computer restarts");
-    macros
+    left
 }
 
 fn remove(path: &Path, delete: impl Fn(&Path) -> io::Result<()>) -> Result<()> {
