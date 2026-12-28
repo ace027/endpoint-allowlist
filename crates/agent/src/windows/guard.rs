@@ -47,6 +47,13 @@ fn wants_blocking(judge: &Judge) -> bool {
     judge.mode == Mode::Enforce
 }
 
+/// Finds out who the people are that remote access rules name.
+fn look_up_remote(shared: &Shared, judge: &Judge) {
+    let rules = judge.policy.iter().flat_map(|policy| &policy.remote);
+    let names = rules.flat_map(|rule| &rule.people);
+    shared.remote_people.look_up(shared, names);
+}
+
 pub fn keep_connected(shared: &Arc<Shared>) {
     // Without it, files whose permissions leave this process out could not be
     // checked, and so could not run.
@@ -137,6 +144,7 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
             // Before the rules count, because their exceptions depend on it.
             shared.storage.look_up_people(shared, &judge);
             shared.web.look_up_people(shared, &judge);
+            look_up_remote(shared, &judge);
             driver
                 .set(settings)
                 // The driver keeps doing what it was told before.
@@ -192,6 +200,7 @@ fn serve(shared: &Arc<Shared>, driver: Driver) {
             shared.fences.clean_up();
             shared.storage.look_up_people(shared, &judge);
             shared.web.look_up_people(shared, &judge);
+            look_up_remote(shared, &judge);
         }
         thread::sleep(Duration::from_millis(200));
     }

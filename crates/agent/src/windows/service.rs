@@ -24,6 +24,7 @@ use windows_sys::{
 
 use super::{install, pipe, rights};
 use crate::{
+    hosts,
     os::wide,
     run::{Shared, keep_checking_in, log, log_to, start},
 };
@@ -85,6 +86,9 @@ unsafe extern "system" fn main(_count: u32, _arguments: *mut PWSTR) {
         }
     });
     wait_for_stop(&shared);
+    if let Err(error) = hosts::close() {
+        log(format!("names still lead to this computer: {error:#}"));
+    }
     log("the service stopped");
     report(SERVICE_STOPPED, 0);
     std::process::exit(0);

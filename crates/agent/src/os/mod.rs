@@ -16,27 +16,13 @@ use crate::version;
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    Permissions, behind, can_search_catalogs, enable_privilege, protect_folder, signers, wide,
+    Permissions, can_search_catalogs, enable_privilege, protect_folder, signers, wide,
 };
 
 #[cfg(not(windows))]
 mod other;
 #[cfg(not(windows))]
-pub use other::{behind, protect_folder, signers};
-
-/// Who made a connection inside this computer, as the system knows it.
-pub struct Behind {
-    pub name: String,
-    pub sid: String,
-    pub program: std::path::PathBuf,
-}
-
-impl Behind {
-    /// Whether they are, or are in, what a rule names. `None` if there is no telling.
-    pub fn is(&self, who: &str) -> Option<bool> {
-        Some(who == self.name || who == self.sid)
-    }
-}
+pub use other::{protect_folder, signers};
 
 pub fn hash(file: &mut fs::File) -> Result<String> {
     let mut digest = Sha256::new();
