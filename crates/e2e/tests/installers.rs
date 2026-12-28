@@ -45,7 +45,7 @@ Move-Item {made}/library.zip {made}/library.jar -Force"
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
 <Product Id="*" Name="Allowlist test" Language="1033" Version="{version}" Manufacturer="{name}" UpgradeCode="{FAMILY}">
 <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64"/>
-<MajorUpgrade DowngradeErrorMessage="There is a newer one"/>
+<MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="There is a newer one"/>
 <MediaTemplate EmbedCab="yes"/>
 <Directory Id="TARGETDIR" Name="SourceDir"><Directory Id="ProgramFiles64Folder">
 <Directory Id="Folder" Name="Allowlist test"/></Directory></Directory>
@@ -81,13 +81,16 @@ fn msiexec(shell: &Shell, words: &str) -> i32 {
     let log: Vec<u8> = log.into_iter().filter(|byte| *byte != 0).collect();
     let log = String::from_utf8_lossy(&log);
     let odd = |line: &&str| {
+        // Notes are about messages that the package does not bring.
         let line = line.to_ascii_lowercase();
         ["error", "return value 3", "denied", "failed"]
             .iter()
             .any(|word| line.contains(word))
-            && !line.contains("property(")
+            && !["property(", "note: 1:", "counter to disable"]
+                .iter()
+                .any(|word| line.contains(word))
     };
-    for line in log.lines().filter(odd).take(25) {
+    for line in log.lines().filter(odd).take(12) {
         println!("      {}", line.chars().take(200).collect::<String>());
     }
     code
