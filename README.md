@@ -194,13 +194,19 @@ policy.
 - **Allow Windows, Windows Defender and the shared Visual C++ libraries** by
   their signers. Most of Windows is signed in Windows' own catalogs, so the agent
   looks there as well as in the file. That keeps Microsoft's other programs, such
-  as Office, out of these rules.
+  as Office, out of these rules. The programs that update Defender's virus
+  definitions are signed like Office, so they are allowed by signer and recorded
+  name together.
 - **Refuse tools that can run other people's code**, such as `msbuild`, `mshta`
   and `wmic`. Most are on [Microsoft's recommended block list][blocklist]. These
   rules go by the name recorded in the file, so a renamed copy is refused too. A
   signed file cannot change that name without losing its signature.
 
 A deny rule always wins. To let people use one of these tools, remove its rule.
+
+**Update the agents before you add these rules.** An agent from before the rules by
+signer and recorded name refuses a policy that has one. It keeps its old policy, and gets
+no other changes either until it is updated.
 
 **What these rules leave to you:**
 
@@ -506,9 +512,7 @@ that.
 
 ## Access without a VPN
 
-**This works on Linux only so far. On Windows a computer can be a gateway, but cannot
-use a rule yet: the agent refuses every connection there, because it cannot tell yet who
-makes it. It has not been tried over the internet.**
+**It has not been tried over the internet or between two real computers yet.**
 
 A remote access rule lets the computers of a lab group reach one service inside the
 client's network from anywhere: a name such as `files.corp.example`, its TCP ports, and
@@ -518,7 +522,8 @@ relay, which passes on what they send.
 
 On the computer that wants to connect, the agent gives each host an address inside that
 computer, such as `127.80.12.34`, and listens there on the rule's ports.
-`allowlist-agent status` shows them. Names do not lead there by themselves yet.
+`allowlist-agent status` shows them. On Windows the installed agent also adds the names to
+the hosts file, so people use the same names as in the office.
 
 - **Every connection needs its own ticket** from the server. It is signed, names the
   exact host, port, gateway and the key of the computer that asked, works once and runs
@@ -541,7 +546,22 @@ computer, such as `127.80.12.34`, and listens there on the rule's ports.
   rule that starts to block later does not end a connection that is already open.
 - Everybody on a computer can reach the addresses inside it. So the agent asks the
   system which program and person is behind each connection, and refuses if it cannot
-  tell.
+  tell. On Windows it needs the driver for this.
+- **Fences and network rules look at the service's real address**, not at the one inside
+  the computer. What they refuse is reported as usual. A fence that allows only some
+  addresses has to list both: the service's, and the one inside the computer that `status`
+  shows. Rules for websites do not look at
+  these connections again.
+- The names never lead away from the allowlist server or a relay. The agent takes its
+  lines out of the hosts file when it stops, when it is removed, and first of all when it
+  starts again after a crash. Until then such a name leads nowhere, or to another program
+  on that computer that has taken the address. A line that somebody else added for the
+  same name stays.
+- A name leads to its address only while the agent listens on all of the rule's ports for
+  it. Other ports there are not protected: another program on that computer can listen on
+  a port that no rule has, and people who open it by that name reach that program.
+- A service that Windows does for programs, such as file shares, connects as the system.
+  So a rule for certain people does not let them open shares.
 - The computer says who asks. One that somebody has taken over could name the wrong
   person.
 - A gateway never leads to services that only listen inside itself, nor to link-local

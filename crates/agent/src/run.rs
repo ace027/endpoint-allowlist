@@ -25,7 +25,7 @@ pub struct Shared {
     /// Whether this is the installed service. Nothing else may ask the driver
     /// for tamper protection, because only the installed one can be removed.
     #[cfg_attr(not(windows), expect(dead_code))]
-    installed: bool,
+    pub installed: bool,
     judge: RwLock<Arc<Judge>>,
     pub events: Mutex<Pending>,
     /// Files the driver asked about that could not be read.
@@ -43,6 +43,9 @@ pub struct Shared {
     pub rights: crate::windows::rights::Rights,
     #[cfg(windows)]
     pub web: crate::windows::web::Web,
+    /// Those that remote access rules name.
+    #[cfg(windows)]
+    pub remote_people: crate::windows::people::Accounts,
     /// Why Office does not follow the policy on macros.
     #[cfg(windows)]
     macros_problem: Mutex<Option<String>>,
@@ -308,6 +311,8 @@ pub fn start(dir: &Path, installed: bool) -> Result<Arc<Shared>> {
         rights: Default::default(),
         #[cfg(windows)]
         web: Default::default(),
+        #[cfg(windows)]
+        remote_people: Default::default(),
         #[cfg(windows)]
         macros_problem: Mutex::default(),
         unlocked: Mutex::default(),
