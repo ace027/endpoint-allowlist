@@ -18,6 +18,8 @@ pub struct Judge {
     pub protect: bool,
     /// Whether this is a gateway for access without a VPN.
     pub gateway: bool,
+    /// The relays for that, as `host:port`.
+    pub relays: Vec<String>,
     /// Whether to turn macros off in Office. Nothing while there is no policy.
     #[cfg_attr(not(windows), expect(dead_code))]
     pub macros_off: Option<bool>,
@@ -49,6 +51,7 @@ impl Judge {
             mode: agent.mode(policy.as_ref()),
             protect: agent.state.lab && policy.as_ref().is_some_and(|policy| policy.protect),
             gateway: agent.state.lab && agent.state.gateway,
+            relays: agent.state.relays.clone(),
             macros_off: policy
                 .as_ref()
                 .map(|policy| agent.state.lab && policy.macros_off),

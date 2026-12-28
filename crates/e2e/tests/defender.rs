@@ -64,6 +64,13 @@ async fn updates() {
     panic!("Defender did not update itself");
 }
 
+/// How often Defender's updates were started, or refused.
+fn starts(files: &[Value]) -> i64 {
+    let files = files.iter();
+    let updates = files.filter(|file| file["path"].as_str().unwrap().contains(r"\AM_"));
+    updates.map(|file| file["runs"].as_i64().unwrap()).sum()
+}
+
 fn is_update_rule(rule: &Value) -> bool {
     rule["note"] == "Updates of Windows Defender"
 }
@@ -126,7 +133,10 @@ async fn defender_updates_itself_while_blocking() {
     println!("Defender uses {newest:?}");
     forget();
     assert!(works(whole, &["-q"]));
+    // It goes on after its program has ended.
+    until("Defender uses them", PATIENCE, async || version() >= newest).await;
     lab.sees("mpam-fe.exe").await;
+    lab.sees("MpSigStub.exe").await;
     tokio::time::sleep(Duration::from_secs(10)).await;
     let before = lab.unapproved().await;
     // Nothing of Defender or Windows, which is for the ready-made rules.
@@ -150,10 +160,7 @@ async fn defender_updates_itself_while_blocking() {
     let updated = works(DEFENDER, &["-SignatureUpdate"]);
     assert_eq!(version(), old, "updated without a rule: {updated}");
     until("the refused update is reported", PATIENCE, async || {
-        let refused = lab.unapproved().await;
-        refused
-            .iter()
-            .any(|file| file["path"].as_str().unwrap().contains(r"\AM_"))
+        starts(&lab.unapproved().await) > starts(&before)
     })
     .await;
 

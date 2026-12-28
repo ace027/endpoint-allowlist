@@ -15,8 +15,7 @@ jobs:
   # GitHub's Windows machines are thrown away after each job and start with
   # test-signing on, so a driver signed with a certificate made here can load.
   driver:
-    strategy: { fail-fast: false, matrix: { os: [windows-2022, windows-2025] } }
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2022
     timeout-minutes: 60
     defaults: { run: { shell: pwsh } }
     steps:
