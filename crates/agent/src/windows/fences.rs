@@ -306,7 +306,7 @@ impl Table {
     /// The names of the program of this process: the one that its maker gave it, and the
     /// one of its file.
     pub fn names(&self, process: u64) -> [String; 2] {
-        self.get(process).map_or_else(Default::default, |process| {
+        self.find(process).map_or_else(Default::default, |process| {
             let own = &process.images[0];
             let file = own.path.file_name().unwrap_or_default();
             [own.name.clone(), file.to_string_lossy().into()]
