@@ -3,6 +3,7 @@
 //! can cut a computer off and share the way back from that.
 
 use std::{
+    net::IpAddr,
     sync::{Mutex, MutexGuard},
     time::Instant,
 };
@@ -11,6 +12,7 @@ use anyhow::Result;
 use chrono::Utc;
 use driver_abi::FLAG_INCOMING;
 use proto::{
+    fence::Identity,
     network::{Connection, Direction, NetworkRule},
     policy::Mode,
     wire::NetworkEvent,
@@ -96,26 +98,72 @@ impl Network {
                 continue;
             }
             let held = judge.mode == Mode::Enforce && !rule.watch && self.trial().refusing;
-            if held {
-                log(format!(
-                    "the network rule {} refused {program}: {} {address} port {port}",
-                    rule.name,
-                    connection.direction.as_str()
-                ));
-            }
-            let now = Utc::now();
-            lock(&shared.events).see_connected(NetworkEvent {
-                rule_id: rule.id.clone(),
-                direction: connection.direction,
-                outcome: outcome(judge, held),
-                program: program.clone(),
-                identity: identity.clone(),
-                address,
-                port,
-                count: 1,
-                first_seen: now,
-                last_seen: now,
-            });
+            note(shared, judge, rule, &connection, &program, &identity, held);
         }
     }
+
+    /// Whether the rules let a program connect to there. For what does not pass the
+    /// driver, or not under that address. Records what they are against.
+    pub fn may_reach(
+        &self,
+        shared: &Shared,
+        judge: &Judge,
+        program: &str,
+        identity: &Identity,
+        address: IpAddr,
+        port: u16,
+    ) -> bool {
+        let connection = Connection {
+            direction: Direction::Out,
+            address,
+            port,
+        };
+        let refusing = self.may_refuse(judge);
+        let mut allowed = true;
+        for rule in rules(judge) {
+            if rule.refuses(&connection, &identity.name, || identity.file.as_ref()) {
+                let held = refusing && !rule.watch;
+                note(shared, judge, rule, &connection, program, identity, held);
+                allowed &= !held;
+            }
+        }
+        allowed
+    }
+}
+
+/// Records a connection that a rule is against.
+fn note(
+    shared: &Shared,
+    judge: &Judge,
+    rule: &NetworkRule,
+    connection: &Connection,
+    program: &str,
+    identity: &Identity,
+    held: bool,
+) {
+    let Connection {
+        direction,
+        address,
+        port,
+    } = *connection;
+    if held {
+        log(format!(
+            "the network rule {} refused {program}: {} {address} port {port}",
+            rule.name,
+            direction.as_str()
+        ));
+    }
+    let now = Utc::now();
+    lock(&shared.events).see_connected(NetworkEvent {
+        rule_id: rule.id.clone(),
+        direction,
+        outcome: outcome(judge, held),
+        program: program.into(),
+        identity: identity.clone(),
+        address,
+        port,
+        count: 1,
+        first_seen: now,
+        last_seen: now,
+    });
 }

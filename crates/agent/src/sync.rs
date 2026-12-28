@@ -198,6 +198,7 @@ pub fn enroll(dir: &Path, options: Enrollment) -> Result<()> {
             recovered_at: 0,
             proven_network: String::new(),
             gateway: false,
+            relays: vec![],
             requests: Default::default(),
         },
     )
@@ -430,6 +431,7 @@ impl Agent {
             self.state.proven_network.clone_from(&report.network);
         }
         self.state.gateway = answer.gateway;
+        self.state.relays = answer.relays;
         batch.confirm(self)?;
         if had_sites || !sites.is_empty() {
             sites.learn(&asked, &answer.sites, Utc::now());
