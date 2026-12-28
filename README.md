@@ -207,8 +207,8 @@ policy.
 - **Allow Windows, Windows Defender and the shared Visual C++ libraries** by
   their signers. Most of Windows is signed in Windows' own catalogs, so the agent
   looks there as well as in the file. That keeps Microsoft's other programs, such
-  as Office, out of these rules. The programs that update Defender's virus
-  definitions are signed like Office, so they are allowed by signer and recorded
+  as Office, out of these rules. Defender's virus definitions and the programs
+  that update them are signed like Office, so they are allowed by signer and recorded
   name together.
 - **Refuse tools that can run other people's code**, such as `msbuild`, `mshta`
   and `wmic`. Most are on [Microsoft's recommended block list][blocklist]. These

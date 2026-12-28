@@ -81,7 +81,7 @@ fn starts(files: &[Value]) -> i64 {
 }
 
 fn is_update_rule(rule: &Value) -> bool {
-    rule["note"] == "Updates of Windows Defender"
+    rule["kind"] == "program"
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -204,7 +204,7 @@ async fn defender_updates_itself_while_blocking() {
         println!("  {} at {} {}", file["name"], file["path"], file["signers"]);
         names.push(file["name"].as_str().unwrap().to_lowercase());
     }
-    for name in ["am_", "mpam-", "mpsigstub.exe"] {
+    for name in ["am_", "mpam-", "mpsigstub.exe", "mpas", "mpav"] {
         assert!(names.iter().any(|other| other.starts_with(name)), "{name}");
     }
     updates().await;
