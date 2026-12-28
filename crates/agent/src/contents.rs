@@ -6,6 +6,9 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+/// How files begin that hold others the way Windows does it.
+const COMPOUND: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
+
 /// Whether Python or Java could run something in this file.
 pub fn holds_code(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
     let mut start = vec![];
@@ -17,7 +20,6 @@ pub fn holds_code(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
 /// Whether Windows Installer or the management console could run something in this file:
 /// packages, changes to packages, and console files of the old kind and the new one.
 pub fn is_for_windows(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
-    const COMPOUND: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
     const LONGEST: u64 = 32 << 20;
     let mut text = vec![];
     file.rewind()?;
@@ -43,6 +45,40 @@ pub fn is_for_windows(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
     text.retain(|byte| *byte != 0);
     let has = |part: &[u8]| text.windows(part.len()).any(|found| found == part);
     Ok(long || has(b"MMC_ConsoleFile") || has_odd_letters(&text))
+}
+
+/// Whether this is one of the files where Windows Installer keeps notes of its own, and not
+/// something that it could install. They have the form of a package, but differ on every
+/// computer. The place of the file has to be checked as well.
+///
+/// A package needs a table with the name `Property`, which holds the code of the product. Tables
+/// are streams, and their names are in the file as they are. Changes to packages do not need
+/// that table, but say at the start of their list of streams what they are.
+pub fn is_installers_notes(file: &mut (impl Read + Seek)) -> std::io::Result<bool> {
+    const LONGEST: u64 = 8 << 20;
+    /// Two letters go into one unit. The first unit is there for every table.
+    const PROPERTY: [u16; 5] = [0x4840, 0x4559, 0x44F2, 0x4568, 0x4737];
+    const TRANSFORM: u8 = 0x82;
+    const PATCH: u8 = 0x86;
+    let class = |kind: u8| {
+        [
+            kind, 0x10, 0x0C, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46,
+        ]
+    };
+
+    let mut all = vec![];
+    file.rewind()?;
+    file.take(LONGEST + 1).read_to_end(&mut all)?;
+    let has = |part: &[u8]| all.windows(part.len()).any(|found| found == part);
+    let property: Vec<u8> = PROPERTY
+        .iter()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    Ok(all.starts_with(COMPOUND)
+        && all.len() as u64 <= LONGEST
+        && !has(&property)
+        && !has(&class(TRANSFORM))
+        && !has(&class(PATCH)))
 }
 
 /// Whether this XML says that its letters are written in a way that hides them here.
@@ -196,6 +232,32 @@ mod tests {
         ] {
             assert!(!known(harmless));
         }
+    }
+
+    #[test]
+    fn notes_of_windows_installer() {
+        // How Windows Installer writes the name of a table.
+        let table = |name: &str| -> Vec<u8> {
+            let number = |letter: u8| {
+                let known = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._";
+                known.iter().position(|known| *known == letter).unwrap() as u16
+            };
+            let units = name.as_bytes().chunks(2).map(|letters| match letters {
+                [one, two] => 0x3800 + number(*one) + (number(*two) << 6),
+                _ => 0x4800 + number(letters[0]),
+            });
+            let units = std::iter::once(0x4840).chain(units);
+            units.flat_map(u16::to_le_bytes).collect()
+        };
+        let notes = |parts: &[&[u8]]| {
+            let bytes = [&[COMPOUND, &[0; 99]], parts].concat().concat();
+            is_installers_notes(&mut Cursor::new(bytes)).unwrap()
+        };
+        assert!(notes(&[&table("InProgress")]));
+        assert!(!notes(&[&table("InProgress"), &table("Property")]));
+        assert!(!notes(&[b"\x86\x10\x0C\0\0\0\0\0\xC0\0\0\0\0\0\0\x46"]));
+        assert!(!notes(&[&vec![0; 9 << 20]]));
+        assert!(!is_installers_notes(&mut Cursor::new(b"text")).unwrap());
     }
 
     #[test]
