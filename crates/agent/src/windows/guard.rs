@@ -16,7 +16,8 @@ use anyhow::Result;
 use driver_abi::{
     ASK_AGAIN, ASK_CODE, ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START,
     ASK_VISIT, FLAG_ANY_NAME, HOST_INSTALLER, HOST_JAVA, HOST_JAVA_CONSOLE, HOST_JAVA_TOOL,
-    HOST_MANAGEMENT, HOST_NODE, HOST_PYTHON, REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
+    HOST_MANAGEMENT, HOST_NODE, HOST_OTHER_LANGUAGE, HOST_PYTHON, HOSTS_ANY_NAME, REPORT_CONNECT,
+    REPORT_CONTROL, REPORT_RULE, hosts_of,
 };
 use proto::{
     policy::{File, Mode},
@@ -33,7 +34,7 @@ use crate::{
     commands::{self, Command},
     contents, java,
     judge::Judge,
-    node, os, python,
+    node, os, other, python,
     run::{Driver as Told, Shared, lock, log},
     version,
 };
@@ -283,7 +284,7 @@ fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
         None if about.host == 0 => Command::ScriptsOnly,
         None => Command::Unknown("no command line"),
     };
-    let read = match environment_refuses(about.host, question.request.process_id) {
+    let read = match environment_refuses(about.host, question.request.process_id, process.name()) {
         Some(why) => Command::Unknown(why),
         None => read,
     };
@@ -308,38 +309,83 @@ fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
     }
 }
 
-/// A program loads Java's library, and is a host for classes from here on. Returns whether
-/// it may go on, going by its options, because many programs pass some on to Java.
-fn answer_java(shared: &Shared, judge: &Judge, question: &Question) -> (bool, About) {
+/// A program loads the library of a language, and is a host for its scripts or classes from
+/// here on. Returns whether it may go on, going by its command line and its environment.
+fn answer_language(
+    shared: &Shared,
+    judge: &Judge,
+    question: &Question,
+    kind: u32,
+) -> (bool, About) {
     let process = question.request.process_id;
-    let (host, command) = shared.fences.loads_java(process);
+    let (host, command) = shared.fences.loads(process, kind);
     let about = About {
         host,
         ..About::default()
     };
-    if host & HOST_JAVA_TOOL == 0 {
-        // Its options were read when it started.
+    // Without one it was judged before, or the program is older than this agent.
+    let Some((name, line)) = command else {
         return (true, about);
-    }
-    let read = command.map(|line| (commands::read(HOST_JAVA_TOOL, &line, false), line));
-    let why = match (environment_refuses(HOST_JAVA, process), read) {
-        (Some(why), _) => (why, vec![]),
-        (None, Some((Command::Unknown(why), line))) => (why, line),
-        _ => return (true, about),
     };
-    let line = String::from_utf16_lossy(&why.1[..why.1.len().min(500)]);
-    shared.cannot_check(format!("a program with Java inside: {}: {line}", why.0));
-    (!wants_blocking(judge), about)
+    let read = match environment_refuses(kind, process, &name) {
+        Some(why) => Command::Unknown(why),
+        // The programs of a language that get here have no name. Any other program only has
+        // the language inside, and its command line is about something else.
+        None if kind == HOST_OTHER_LANGUAGE && !name.is_empty() => Command::ScriptsOnly,
+        None => commands::read(kind, &line, false),
+    };
+    let run = match read {
+        Command::ScriptsOnly => true,
+        Command::Code(file, shown) => {
+            let (run, outcome) = judge.outcome(&judge.decide(&file));
+            if !run {
+                log(format!("blocked {shown}"));
+            }
+            if let Some(outcome) = outcome {
+                lock(&shared.events).see(file, shown, outcome);
+            }
+            run
+        }
+        Command::Unknown(why) => {
+            let line = String::from_utf16_lossy(&line[..line.len().min(500)]);
+            shared.cannot_check(format!("{why}: {line}"));
+            !wants_blocking(judge)
+        }
+    };
+    (run, about)
+}
+
+/// Whether this is where Windows Installer keeps its own files. Only administrators can write
+/// there.
+fn is_in_installers_folder(shared: &Shared, path: &Path) -> bool {
+    let (Some(path), Ok(windows)) = (path.to_str(), std::env::var("SystemRoot")) else {
+        return false;
+    };
+    let shown = shared.fences.file_name(path);
+    let folder = shown.rsplit_once('\\').map(|(folder, _)| folder);
+    folder.is_some_and(|folder| folder.eq_ignore_ascii_case(&format!(r"{windows}\Installer")))
 }
 
 /// Why nobody can tell what a program would run, if the reason is in its environment.
-fn environment_refuses(host: u32, process: u64) -> Option<&'static str> {
-    let refuses = match host {
-        HOST_PYTHON => python::refuses,
-        HOST_NODE => node::refuses,
-        HOST_JAVA | HOST_JAVA_CONSOLE => java::refuses,
-        _ => return None,
+/// `program` is the name that its maker gave it.
+fn environment_refuses(host: u32, process: u64, program: &str) -> Option<&'static str> {
+    let refuses = |all: &[(String, String)]| match host {
+        HOST_PYTHON => python::refuses(all),
+        HOST_NODE => node::refuses(all),
+        HOST_OTHER_LANGUAGE => other::refuses(all, program),
+        _ => java::refuses(all),
     };
+    let known = [
+        HOST_PYTHON,
+        HOST_NODE,
+        HOST_JAVA,
+        HOST_JAVA_CONSOLE,
+        HOST_JAVA_TOOL,
+        HOST_OTHER_LANGUAGE,
+    ];
+    if !known.contains(&host) {
+        return None;
+    }
     match environment::read(process) {
         Ok(all) => refuses(&all),
         Err(error) => {
@@ -407,17 +453,29 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         .and_then(|path| {
             let script = question.request.ask == ASK_SCRIPT;
             let mut file = question.open(path)?;
-            if any_name && !contents::holds_code(&mut file)? {
-                if !contents::is_for_windows(&mut file)? {
-                    return Ok(None);
-                }
+            if any_name {
+                // Of a process that nobody knows, all of them.
                 let host = shared.fences.host(question.request.process_id);
-                if host.is_some_and(|host| host & (HOST_INSTALLER | HOST_MANAGEMENT) == 0) {
-                    only_here = true;
-                    return Ok(None);
+                let host = host.unwrap_or(HOSTS_ANY_NAME);
+                let of_windows = host & (HOST_INSTALLER | HOST_MANAGEMENT);
+                let of_languages = host & HOSTS_ANY_NAME & !of_windows != 0;
+                let holds_code = contents::holds_code(&mut file)?;
+                if !holds_code || !of_languages {
+                    let for_windows = contents::is_for_windows(&mut file)?;
+                    // The driver remembers the answer for all of them.
+                    only_here = holds_code || for_windows;
+                    let runs = for_windows
+                        && of_windows != 0
+                        && !(of_windows == HOST_INSTALLER
+                            && is_in_installers_folder(shared, path)
+                            && contents::is_installers_notes(&mut file)?);
+                    if !runs {
+                        return Ok(None);
+                    }
+                    // A signature covers all of the package, but not an archive behind it.
+                    only_here = holds_code;
+                    return check(shared, file, path, false).map(Some);
                 }
-                // A signature covers all of it.
-                return check(shared, file, path, false).map(Some);
             }
             file.rewind()?;
             check(shared, file, path, script).map(Some)
@@ -435,17 +493,17 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         .and_then(|path| path.file_name())
         .map(|name| name.to_string_lossy());
     let name = name.filter(|_| question.request.ask == ASK_CODE);
-    let is_java = name
+    let language = name
         .as_ref()
-        .is_some_and(|name| fences::is_java(name, recorded));
+        .map_or(0, |name| fences::language(name, recorded));
     let scripts = name.and_then(|name| engines::Engine::of(&name, recorded));
     only_here |= scripts.is_some();
     let again = About {
         host: if only_here { ASK_AGAIN } else { 0 },
         ..About::default()
     };
-    let (may_go_on, about) = if is_java {
-        answer_java(shared, &judge, question)
+    let (may_go_on, about) = if language != 0 {
+        answer_language(shared, &judge, question, language)
     } else {
         (true, again)
     };
