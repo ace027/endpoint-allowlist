@@ -4,12 +4,9 @@
 //! Only on Linux so far, because there the agent can tell who is behind a connection.
 #![cfg(target_os = "linux")]
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    time::Duration,
-};
+use std::{net::SocketAddr, time::Duration};
 
-use e2e::{Admin, Agent, RawComputer, Running, Server, until};
+use e2e::{Admin, Agent, RawComputer, Running, Server, echo, own_address, until};
 use proto::{
     random_hex,
     remote::{
@@ -24,35 +21,11 @@ use relay::{
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
 };
 
 const HOST: &str = "files.corp.example";
 const SOON: Duration = Duration::from_secs(20);
-
-/// An address of this computer that is not only inside it. A gateway goes nowhere else.
-fn own_address() -> IpAddr {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    // This sends nothing.
-    socket.connect("192.0.2.1:9").unwrap();
-    socket.local_addr().unwrap().ip()
-}
-
-/// Says everything back, and "bye" at the end.
-async fn echo(address: IpAddr) -> SocketAddr {
-    let listener = TcpListener::bind((address, 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let (mut from, mut to) = stream.split();
-                drop(tokio::io::copy(&mut from, &mut to).await);
-                drop(to.write_all(b"bye").await);
-            });
-        }
-    });
-    address
-}
 
 fn rule(gateway: &str, service: SocketAddr) -> Value {
     json!({"name": "Files", "host": HOST, "address": service.ip(), "ports": [service.port()],
