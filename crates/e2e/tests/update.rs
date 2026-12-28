@@ -21,6 +21,13 @@ fn version(windows: &Windows) -> String {
     version.trim_end().trim_end_matches(']').into()
 }
 
+/// Tamper protection is on, also as Windows itself sees it.
+async fn is_protected(lab: &Lab<'_>, windows: &Windows) {
+    assert_eq!(lab.computer().await["protection"], "on");
+    windows.fails("sc.exe stop allowlist-agent");
+    windows.fails("fltmc.exe unload allowlist");
+}
+
 async fn finished(windows: &Windows, task: &str, file: &str) {
     windows.works(&format!("schtasks.exe /run /tn {task}"));
     let mut shown = String::new();
@@ -37,7 +44,7 @@ async fn finished(windows: &Windows, task: &str, file: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a Windows virtual machine; see the top of this file"]
-async fn windows_updates_itself_while_programs_are_blocked() {
+async fn windows_updates_itself_while_blocking_and_protected() {
     let windows = Windows::from_environment();
     let files = PathBuf::from(
         std::env::var_os("ALLOWLIST_WINDOWS_FILES").expect("set ALLOWLIST_WINDOWS_FILES"),
@@ -87,14 +94,18 @@ async fn windows_updates_itself_while_programs_are_blocked() {
     windows.restart_politely().await;
     heard_from(&lab, "watching").await;
     assert_eq!(windows.start(r"C:\lab\sample.exe"), RAN);
+    // The test itself uses this one later.
+    windows.works("fltmc.exe filters");
     finished(&windows, "look", "found.txt").await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     lab.add_windows_rules().await;
     lab.approve_all().await;
 
     println!("Updating while blocking");
+    admin.protect(&lab.group, true).await;
     admin.mode(&lab.group, "enforce").await;
     lab.settled("blocking").await;
+    is_protected(&lab, &windows).await;
     let refused = windows.start(r"C:\lab\fenced.exe");
     assert!(refused.contains("Access is denied"), "{refused}");
     finished(&windows, "update", "installed.txt").await;
@@ -115,6 +126,7 @@ async fn windows_updates_itself_while_programs_are_blocked() {
     .await;
     println!("Windows {now}");
     heard_from(&lab, "blocking").await;
+    is_protected(&lab, &windows).await;
     assert_eq!(windows.start(r"C:\lab\sample.exe"), RAN);
 
     println!("One more restart");
@@ -123,6 +135,7 @@ async fn windows_updates_itself_while_programs_are_blocked() {
     assert_eq!(windows.start(r"C:\lab\sample.exe"), RAN);
     let refused = windows.start(r"C:\lab\fenced.exe");
     assert!(refused.contains("Access is denied"), "{refused}");
+    is_protected(&lab, &windows).await;
     for service in ["allowlist", "allowlist-agent", "wuauserv"] {
         println!("  {service} is {}", windows.state(service));
     }

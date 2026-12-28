@@ -100,7 +100,10 @@ Wait-For 'blocking to return' 60 { -not (Test-Hello 'hello.cmd') }
 if ($Stage -eq 'Try') { exit 0 }
 
 Write-Host 'Removing it while it blocks'
-& "$home_\Remove.cmd" -Yes
+$removing = cmd.exe /c "`"$home_\Remove.cmd`" -Yes 2>&1" | Out-String
+$code = $LASTEXITCODE
+Write-Host $removing
+Assert ($code -eq 0 -and $removing -notmatch 'cannot find') "Remove.cmd ended with code $code"
 Assert (-not (Test-Path $home_)) 'the folder is gone'
 Assert (-not (Test-Path "$env:ProgramFiles\EndpointAllowlist")) 'the agent is gone'
 foreach ($name in 'allowlist', 'allowlist-agent', $database) {
