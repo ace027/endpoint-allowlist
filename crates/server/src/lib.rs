@@ -40,6 +40,8 @@ pub struct App {
     pub secure_cookies: bool,
     /// The most sites one client may bring in for sorting in a day.
     pub sites_per_client: i64,
+    /// After how many days without a run a learned file is forgotten, or 0 for never.
+    pub keep_files_days: u32,
     /// The host and port of each relay for access without a VPN.
     pub relays: Vec<String>,
 }

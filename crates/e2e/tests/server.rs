@@ -78,7 +78,7 @@ async fn a_resent_batch_counts_once() {
     for sequence in 1..=3 {
         assert_eq!(computer.check_in(sequence, &request).await.0, 200);
     }
-    let seen = admin.get(&format!("groups/{group}/unapproved")).await;
+    let seen = admin.get(&format!("groups/{group}/unapproved")).await["files"].clone();
     let runs: Vec<_> = seen
         .as_array()
         .unwrap()
@@ -405,11 +405,11 @@ async fn the_windows_rules_sort_what_was_seen() {
     };
     computer.check_in(1, &request).await;
     let list = format!("groups/{group}/unapproved");
-    assert_eq!(ann.get(&list).await.as_array().unwrap().len(), 3);
+    assert_eq!(ann.get(&list).await["total"], 3);
 
     ann.post(&format!("groups/{group}/rules"), json!({ "rules": rules }))
         .await;
-    let left = ann.get(&list).await;
+    let left = ann.get(&list).await["files"].clone();
     let left: Vec<_> = left
         .as_array()
         .unwrap()
@@ -703,4 +703,153 @@ async fn elevation_rules_and_who_used_them() {
     assert_eq!(rules[0]["id"], kept);
     admin.post(&rollback, version(3)).await;
     assert_eq!(admin.get(&path).await, json!([]));
+}
+
+#[tokio::test]
+async fn files_without_a_rule_are_found_and_approved_by_program() {
+    let server = Server::start().await;
+    let ann = server.sign_in("ann", "admin").await;
+    let group = ann.group("Office", false).await;
+    let computer = server
+        .raw_computer(&ann.token(&group, 1).await, false)
+        .await;
+    let signer = |publisher: &str| Signer {
+        issuer_tbs: "1".repeat(64),
+        publisher: publisher.into(),
+    };
+    let file = |hash: char, path: &str, name: &str, signers: &[&str]| {
+        let mut event = event(hash, 1);
+        event.path = path.into();
+        event.file.name = name.into();
+        event.file.signers = signers.iter().map(|name| signer(name)).collect();
+        event
+    };
+    let request = CheckinRequest {
+        batch_seq: 1,
+        events: vec![
+            file('a', r"C:\Tool\one.exe", "Tool.exe", &["Maker"]),
+            file('b', r"C:\Tool\two.exe", "TOOL.EXE.MUI", &["Maker"]),
+            file('c', r"C:\Tool\help.exe", "Help.exe", &["Maker"]),
+            file('d', r"C:\Fake\tool.exe", "Tool.exe", &["Someone"]),
+            file('e', r"C:\100%_real\x.exe", "", &[]),
+            file('f', r"C:\Star\x.exe", "Tool*", &["Maker"]),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(computer.check_in(1, &request).await.0, 200);
+
+    let list = format!("groups/{group}/unapproved");
+    let found = async |query: &str| {
+        let page = ann.get(&format!("{list}?{query}")).await;
+        let mut files: Vec<String> = page["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["sha256"].as_str().unwrap()[..1].into())
+            .collect();
+        files.sort();
+        (files.concat(), page["total"].as_u64().unwrap())
+    };
+    for (query, files, total) in [
+        ("", "abcdef", 6),
+        // By publisher, name, path and hash. A sign that means something to the
+        // database is only a sign, and neither is the name of a field a match.
+        ("search=mAKER", "abcf", 4),
+        ("search=help.exe", "c", 1),
+        ("search=fake", "d", 1),
+        ("search=%25_", "e", 1),
+        ("search=issuer_tbs", "", 0),
+        ("search=dddddddd", "d", 1),
+        ("limit=0", "", 6),
+        ("skip=6", "", 6),
+    ] {
+        assert_eq!(found(query).await, (files.into(), total), "{query}");
+    }
+    // Every page has others.
+    let mut all = String::new();
+    for skip in [0, 2, 4] {
+        all += &found(&format!("limit=2&skip={skip}")).await.0;
+    }
+    let mut all: Vec<_> = all.chars().collect();
+    all.sort_unstable();
+    assert_eq!(all, ['a', 'b', 'c', 'd', 'e', 'f']);
+
+    let program = |hash: &str| format!("{list}/{}/program", hash.repeat(64));
+    let preview = ann.get(&program("a")).await;
+    assert_eq!(
+        (&preview["name"], &preview["files"]),
+        (&json!("Tool.exe"), &json!(2))
+    );
+    assert_eq!(ann.get(&program("b")).await["files"], 2);
+    let paths = preview["paths"].to_string();
+    assert!(
+        paths.contains("one.exe") && paths.contains("two.exe"),
+        "{paths}"
+    );
+    // Not signed, a name that would cover others, and a file that nobody saw.
+    for (hash, status) in [("e", 400), ("f", 400), ("0", 404)] {
+        assert_eq!(
+            ann.try_post(&program(hash), json!({})).await.0,
+            status,
+            "{hash}"
+        );
+    }
+    let bob = server.sign_in("bob", "viewer").await;
+    assert_eq!(bob.try_post(&program("a"), json!({})).await.0, 403);
+    ann.post(&program("a"), json!({})).await;
+    assert_eq!(found("").await, ("cdef".into(), 4));
+    let rules = ann.get(&format!("groups/{group}/rules")).await;
+    assert_eq!(rules[0]["body"]["kind"], "program");
+    assert_eq!(rules[0]["body"]["signer"]["publisher"], "Maker");
+}
+
+#[tokio::test]
+async fn files_that_no_computer_reports_are_forgotten() {
+    let server = Server::start().await;
+    let ann = server.sign_in("ann", "admin").await;
+    let group = ann.group("Office", false).await;
+    let computer = server
+        .raw_computer(&ann.token(&group, 1).await, false)
+        .await;
+    let mut request = CheckinRequest {
+        batch_seq: 1,
+        events: vec![event('a', 1), event('b', 1)],
+        ..Default::default()
+    };
+    // What a computer with a wrong clock says of the time does not count.
+    request.events[0].last_seen = Utc::now() - chrono::Duration::days(400);
+    request.events[0].first_seen = request.events[0].last_seen;
+    assert_eq!(computer.check_in(1, &request).await.0, 200);
+    let list = format!("groups/{group}/unapproved");
+    let forget = async || {
+        server.app.store.forget_old_files(180).await.unwrap();
+        ann.get(&list).await["total"].as_u64().unwrap()
+    };
+    assert_eq!(forget().await, 2);
+
+    let age = async |hash: char, days: i32| {
+        sqlx::query(
+            "UPDATE observations SET received_on = current_date - $1
+             WHERE file_id = (SELECT id FROM files WHERE sha256 = $2)",
+        )
+        .bind(days)
+        .bind(hash.to_string().repeat(64))
+        .execute(&server.db)
+        .await
+        .unwrap();
+    };
+    age('a', 181).await;
+    age('b', 180).await;
+    assert_eq!(forget().await, 1);
+    let (files,): (i64,) = sqlx::query_as("SELECT count(*) FROM files")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(files, 1);
+
+    // Both run again. The one that was forgotten is new, and the other stays.
+    age('b', 181).await;
+    request.batch_seq = 2;
+    assert_eq!(computer.check_in(2, &request).await.0, 200);
+    assert_eq!(forget().await, 2);
 }

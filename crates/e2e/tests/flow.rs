@@ -32,13 +32,25 @@ async fn learn_request_approve_block_and_recover() {
     assert_eq!(agent.exec(&tool).await, 7);
     assert_eq!(agent.exec(&game).await, 8);
     agent.ok(&["sync"]).await;
-    let seen = admin.get(&unapproved).await;
+    let seen = admin.get(&unapproved).await["files"].clone();
     assert_eq!(seen.as_array().unwrap().len(), 2);
     let tool_row = seen.as_array().unwrap().iter();
     let tool_row = tool_row
         .clone()
         .find(|r| r["path"] == tool.to_str().unwrap());
     assert_eq!(tool_row.unwrap()["runs"], 2);
+
+    // The server forgets a file after a long time. The computer reports it again.
+    sqlx::query("UPDATE observations SET received_on = received_on - 200 WHERE path = $1")
+        .bind(game.to_str().unwrap())
+        .execute(&server.db)
+        .await
+        .unwrap();
+    server.app.store.forget_old_files(180).await.unwrap();
+    assert_eq!(admin.get(&unapproved).await["total"], 1);
+    assert_eq!(agent.exec(&game).await, 8);
+    agent.ok(&["sync"]).await;
+    assert_eq!(admin.get(&unapproved).await["total"], 2);
 
     // A person asks, and an approver says yes to that file only.
     let path = tool.to_str().unwrap();
@@ -55,7 +67,7 @@ async fn learn_request_approve_block_and_recover() {
     assert_eq!(status, 400, "a request is decided once");
     agent.ok(&["sync"]).await;
     assert!(agent.ok(&["status"]).await.contains("approved"));
-    assert_eq!(admin.get(&unapproved).await.as_array().unwrap().len(), 1);
+    assert_eq!(admin.get(&unapproved).await["total"], 1);
 
     // Audit: still blocks nothing.
     admin.mode(&group, "audit").await;

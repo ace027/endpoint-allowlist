@@ -459,7 +459,7 @@ pub async fn checkin(
     }))
 }
 
-/// Saves a whole batch in two statements, however many events it holds.
+/// Saves a whole batch in a few statements, however many events it holds.
 async fn save_events(
     db: &mut PgConnection,
     device: &str,
@@ -474,6 +474,12 @@ async fn save_events(
         .iter()
         .map(|e| serde_json::to_value(&e.file.signers))
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    // Keeps the clean-up from deleting a known file before this is saved.
+    sqlx::query("SELECT 1 FROM files WHERE client_id = $1 AND sha256 = ANY($2) FOR KEY SHARE")
+        .bind(client)
+        .bind(&hashes)
+        .execute(&mut *db)
+        .await?;
     sqlx::query(
         "INSERT INTO files (client_id, sha256, signers, path, name)
          SELECT DISTINCT ON (h) $1, h, s, p, n
@@ -496,6 +502,7 @@ async fn save_events(
          ON CONFLICT (group_id, file_id, device_id, outcome) DO UPDATE
          SET count = observations.count + excluded.count,
              last_seen = greatest(observations.last_seen, excluded.last_seen),
+             received_on = current_date,
              path = excluded.path",
     )
     .bind(group)

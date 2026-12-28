@@ -258,13 +258,45 @@ async function groups(id, limit) {
   ];
 }
 
+const FILES_SHOWN = 200;
+// Which files without a rule are shown, and of which group.
+let files = {};
 async function groupPage(group) {
   const base = `groups/${group.id}`;
-  const [unapproved, rules, fences, storage, network, elevation, web, remote, versions, macros] = await Promise.all([api(`${base}/unapproved`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/elevation`), api(`${base}/web`), api(`${base}/remote`), api(`${base}/versions`), api(`${base}/macros-refused`)]);
-  const open = unapproved.filter((f) => !f.denied);
+  if (files.group !== group.id) files = { group: group.id, search: "", skip: 0 };
+  const [unapproved, rules, fences, storage, network, elevation, web, remote, versions, macros] = await Promise.all([api(`${base}/unapproved?limit=${FILES_SHOWN}&skip=${files.skip}&search=${encodeURIComponent(files.search)}`), api(`${base}/rules`), api(`${base}/fences`), api(`${base}/storage`), api(`${base}/network`), api(`${base}/elevation`), api(`${base}/web`), api(`${base}/remote`), api(`${base}/versions`), api(`${base}/macros-refused`)]);
   const allow = (matches, note) => ({ action: "allow", note, ...matches });
   const hashRule = (f) => allow({ kind: "hash", sha256: f.sha256 }, f.path.slice(0, 500));
+  const findFiles = (search, limit) => api(`${base}/unapproved?limit=${limit}&search=${encodeURIComponent(search)}`);
+  // The names that the server takes in a rule by publisher and name.
+  const namesProgram = (f) => f.signers.length > 0 && f.name.length >= 3 && !/[*\\/]|^\s/.test(f.name);
+  const approveAll = async () => {
+    try {
+      const open = (await findFiles(files.search, 10000)).files.filter((f) => !f.denied);
+      const many = open.length === 1 ? "one file" : `${open.length.toLocaleString()} files`;
+      if (!open.length) return notify("There is nothing to approve.");
+      if (!await ask(`Approve ${many}${files.search ? ` found with “${files.search}”` : ""}?`, "This includes the ones on other pages. Do this only for a baseline you trust. Each file gets its own rule.", [], "Approve all")) return;
+      act(async () => {
+        for (let at = 0; at < open.length; at += 1000) await api(`${base}/rules`, { rules: open.slice(at, at + 1000).map(hashRule) });
+      }, `Approved ${many}.`);
+    } catch (error) { notify(error.message, "bad"); }
+  };
+  const approveProgram = (f) => async () => {
+    try {
+      const path = `${base}/unapproved/${f.sha256}/program`;
+      const now = await api(path);
+      if (!await ask(`Approve ${now.name} from ${now.publisher}?`, [
+        el("p", {}, `This allows every file that ${now.publisher} signed and recorded as ${now.name}, also older and later versions. Now that is ${now.more ? "at least " : ""}${now.files === 1 ? "one file" : `${now.files.toLocaleString()} files`} in this list:`),
+        ...now.paths.map((path) => el("p", { className: "path" }, path)),
+        now.files > now.paths.length && el("p", {}, `and ${(now.files - now.paths.length).toLocaleString()} more.`),
+        el("p", {}, "Update the agents first. A very old agent refuses a policy with such a rule and keeps the one it has."),
+      ], [], "Approve program")) return;
+      act(() => api(path, {}), "Program approved.");
+    } catch (error) { notify(error.message, "bad"); }
+  };
+  const turnTo = (skip) => () => { files.skip = skip; show(); };
   const setMode = (mode, text) => async () => {
+    if (typeof text === "function") text = await text();
     if (await ask(`Switch to ${MODES[mode][0].toLowerCase()}?`, text, [], "Switch")) act(() => api(`${base}/mode`, { mode }), "Mode changed.");
   };
   const describe = (rule) => rule.kind === "name"
@@ -278,7 +310,7 @@ async function groupPage(group) {
     can("admin") && el("div", { className: "bar" },
       group.mode !== "learning" && button("Switch to learning", setMode("learning", "Computers record new programs and block nothing.")),
       group.mode !== "audit" && button("Switch to audit", setMode("audit", "Computers record what would have been blocked and block nothing.")),
-      group.lab && group.mode !== "enforce" && button("Switch to blocking", setMode("enforce", `Computers will block everything without a rule. ${unapproved.length} files seen in this group have no rule yet.`)),
+      group.lab && group.mode !== "enforce" && button("Switch to blocking", setMode("enforce", async () => `Computers will block everything without a rule. ${(await findFiles("", 1)).total.toLocaleString()} files seen in this group have no rule yet.`)),
       group.lab && button(group.protect ? "Turn off tamper protection" : "Turn on tamper protection", async () => {
         const text = group.protect ? "Administrators of these computers will be able to stop or remove the agent again."
           : "Administrators of these computers will need an unlock code to stop, change or remove the agent.";
@@ -300,20 +332,22 @@ async function groupPage(group) {
       })),
     macros.times > 0 && el("p", { className: "lead" }, `Office macros were refused ${macros.times === 1 ? "once" : `${macros.times} times`} on ${macros.devices === 1 ? "one computer" : `${macros.devices} computers`}, last on ${date(macros.last_seen)}.`),
     el("h2", {}, "Programs without a rule"),
-    can("approver") && open.length > 1 && el("div", { className: "bar" }, button(`Approve all ${open.length} files`, async () => {
-      if (!await ask("Approve everything in this list?", "Do this only for a baseline you trust. Each file gets its own rule.", [], "Approve all")) return;
-      act(async () => {
-        await api(`${base}/rules`, { rules: open.map(hashRule) });
-      }, "Baseline approved.");
-    })),
-    table(["Program", "Computers", "Times run", "Last run", ""], unapproved.slice(0, 200).map((f) => [
-      [el("span", { className: "path" }, f.path), el("span", { className: "sub" }, publisher(f.signers) ? `Signed by ${publisher(f.signers)}` : "Not signed"), el("span", { className: "sub" }, `SHA-256 ${f.sha256}`)],
+    unapproved.kept_days > 0 && el("p", { className: "lead" }, `Files that a computer has not reported for ${unapproved.kept_days.toLocaleString()} days are left out until they run again. Think of programs that run once a year before you switch to blocking.`),
+    el("form", { className: "bar", onsubmit: (event) => { event.preventDefault(); files.search = new FormData(event.target).get("q").trim(); files.skip = 0; show(); } },
+      el("input", { name: "q", value: files.search, placeholder: "Path, name, publisher or hash", ariaLabel: "Path, name, publisher or hash" }), el("button", {}, "Search"),
+      can("approver") && unapproved.total > 1 && button(files.search ? "Approve all found" : "Approve all", approveAll)),
+    table(["Program", "Computers", "Times run", "Last run", ""], unapproved.files.map((f) => [
+      [el("span", { className: "path" }, f.path), f.name && el("span", { className: "sub" }, `Recorded as ${f.name}`), el("span", { className: "sub" }, publisher(f.signers) ? `Signed by ${publisher(f.signers)}` : "Not signed"), el("span", { className: "sub" }, `SHA-256 ${f.sha256}`)],
       f.devices, f.runs, date(f.last_seen),
       f.denied ? tag("Refused by a rule", "bad") : can("approver") && el("div", { className: "actions" },
         button("Approve file", () => act(() => api(`${base}/rules`, { rules: [hashRule(f)] }), "File approved.")),
+        namesProgram(f) && button("Approve program", approveProgram(f)),
         publisher(f.signers) && button("Approve publisher", () => act(() => api(`${base}/rules`, { rules: [allow({ kind: "publisher", signer: f.signers[0] }, "")] }), "Publisher approved."))),
-    ]), "Every program seen in this group has a rule."),
-    unapproved.length > 200 && el("p", { className: "lead" }, `Showing the 200 most common of ${unapproved.length}.`),
+    ]), files.search ? "Nothing found." : "Every program seen in this group has a rule."),
+    (files.skip > 0 || unapproved.total > FILES_SHOWN) && el("div", { className: "bar" },
+      `${(files.skip + 1).toLocaleString()} to ${(files.skip + unapproved.files.length).toLocaleString()} of ${unapproved.total.toLocaleString()}${unapproved.more ? " or more" : ""}, most common first`,
+      files.skip > 0 && button("Previous", turnTo(Math.max(0, files.skip - FILES_SHOWN))),
+      files.skip + FILES_SHOWN < unapproved.total && button("Next", turnTo(files.skip + FILES_SHOWN))),
     el("div", { className: "bar" }, el("h2", {}, "Rules"), can("approver") && button("Add Windows rules", () => addWindowsRules(base, rules))),
     table(["Rule", "Effect", "Added", ""], rules.map((r) => [describe(r.body), tag(r.body.action === "allow" ? "Allow" : "Deny", r.body.action === "allow" ? "good" : "bad"),
       [date(r.created_at), el("span", { className: "sub" }, `by ${r.created_by}`)],

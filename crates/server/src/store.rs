@@ -894,6 +894,42 @@ impl Store {
         sites::forget_old(&self.db).await
     }
 
+    /// Forgets which computers ran a file when they did not report it for this many days,
+    /// and files that no computer has reported since. It goes in small steps, so that
+    /// check-ins do not wait. Rules stay, and a file that runs again is listed again.
+    pub async fn forget_old_files(&self, days: u32) -> Result<()> {
+        const STEP: i64 = 5000;
+        loop {
+            let gone = sqlx::query(
+                "DELETE FROM observations WHERE ctid = ANY(ARRAY(
+                   SELECT ctid FROM observations WHERE received_on < current_date - $1
+                   LIMIT $2 FOR UPDATE SKIP LOCKED))",
+            )
+            .bind(i32::try_from(days).unwrap_or(i32::MAX))
+            .bind(STEP)
+            .execute(&self.db)
+            .await?;
+            if gone.rows_affected() == 0 {
+                break;
+            }
+        }
+        loop {
+            // A report that is being saved holds on to its files, and those are passed over.
+            let gone = sqlx::query(
+                "DELETE FROM files WHERE id = ANY(ARRAY(
+                   SELECT f.id FROM files f
+                   WHERE NOT EXISTS (SELECT 1 FROM observations o WHERE o.file_id = f.id)
+                   LIMIT $1 FOR UPDATE SKIP LOCKED))",
+            )
+            .bind(STEP)
+            .execute(&self.db)
+            .await?;
+            if gone.rows_affected() == 0 {
+                return Ok(());
+            }
+        }
+    }
+
     /// Republishes an older rule set under a new, higher version, because agents
     /// refuse to go back to a lower one. It never makes a group stricter than it
     /// is now: people roll back in a hurry, and that must not start blocking.

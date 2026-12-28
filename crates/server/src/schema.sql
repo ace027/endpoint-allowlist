@@ -182,6 +182,11 @@ CREATE TABLE IF NOT EXISTS observations (
   last_seen  timestamptz NOT NULL,
   PRIMARY KEY (group_id, file_id, device_id, outcome)
 );
+-- The day of the last report by the server's clock, for the clean-up. Only the day, so
+-- that a report seldom has to change an index.
+ALTER TABLE observations ADD COLUMN IF NOT EXISTS received_on date NOT NULL DEFAULT current_date;
+CREATE INDEX IF NOT EXISTS observations_received ON observations (received_on);
+CREATE INDEX IF NOT EXISTS observations_file ON observations (file_id);
 
 -- What fences refused or would have refused. Rows go after 30 days without a
 -- repeat, because programs keep touching new files.
