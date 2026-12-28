@@ -271,7 +271,7 @@ async function groupPage(group) {
     ? [`Any program recorded as ${rule.name}`, rule.note && el("span", { className: "sub" }, rule.note)]
     : rule.kind === "hash"
     ? [el("span", { className: "path" }, rule.note || "One file"), el("span", { className: "sub" }, `SHA-256 ${rule.sha256}`)]
-    : [`Anything signed by ${rule.signer.publisher}`, rule.note && el("span", { className: "sub" }, rule.note), el("span", { className: "sub" }, `Issuer ${rule.signer.issuer_tbs}`)];
+    : [rule.kind === "program" ? `${rule.name} signed by ${rule.signer.publisher}` : `Anything signed by ${rule.signer.publisher}`, rule.note && el("span", { className: "sub" }, rule.note), el("span", { className: "sub" }, `Issuer ${rule.signer.issuer_tbs}`)];
   return [
     button("All groups", () => go("groups"), "quiet"),
     el("div", { className: "bar" }, el("h1", {}, group.name), modeTag(group.mode), group.lab && tag("Lab"), group.protect && tag("Tamper protection", "good"), group.macros_off && (group.mode === "enforce" ? tag("Office macros off", "good") : tag("Office macros off, except on Business plans")), `Policy version ${group.current_version}`),
@@ -383,7 +383,7 @@ async function groupPage(group) {
 async function addWindowsRules(base, rules) {
   const same = (a, b) => a.action === b.action && a.kind === b.kind && (a.kind === "name" ? a.name.toLowerCase() === b.name.toLowerCase()
     : a.kind === "hash" ? a.sha256 === b.sha256
-      : a.signer.publisher === b.signer.publisher && a.signer.issuer_tbs === b.signer.issuer_tbs);
+      : a.signer.publisher === b.signer.publisher && a.signer.issuer_tbs === b.signer.issuer_tbs && a.name?.toLowerCase() === b.name?.toLowerCase());
   let missing;
   try {
     missing = (await api("rules/windows")).filter((rule) => !rules.some((known) => same(rule, known.body)));
@@ -392,7 +392,7 @@ async function addWindowsRules(base, rules) {
   // One box for each reason. The rules can be removed one by one later.
   const groups = Object.values(Object.groupBy(missing, (rule) => rule.action + rule.note));
   const label = (group) => {
-    const names = [...new Set(group.map((rule) => rule.kind === "name" ? rule.name : `files signed by ${rule.signer.publisher}`))];
+    const names = [...new Set(group.map((rule) => rule.kind === "name" ? rule.name : `${rule.kind === "program" ? rule.name : "files"} signed by ${rule.signer.publisher}`))];
     return el("span", {}, `${group[0].action === "allow" ? "Allow" : "Refuse"} ${names.join(", ")}`, el("span", { className: "sub" }, group[0].note));
   };
   const answer = await ask("Add Windows rules",

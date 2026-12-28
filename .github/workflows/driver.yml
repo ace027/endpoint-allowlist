@@ -16,7 +16,7 @@ jobs:
   # test-signing on, so a driver signed with a certificate made here can load.
   driver:
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults: { run: { shell: pwsh } }
     steps:
       - uses: actions/checkout@v7
@@ -41,7 +41,8 @@ jobs:
         run: ./scripts/load-test-driver.ps1
       - name: Test
         env: { ALLOWLIST_THROWAWAY_COMPUTER: "yes", RUST_BACKTRACE: "1" }
-        # The driver test comes last, because it ends by unloading the driver.
+        # The driver test comes last, because it ends by unloading the driver. The defender
+        # test runs only here, because it needs Microsoft's servers.
         run: |
           cargo test --workspace --locked --test scripts -- --ignored --nocapture; $scripts = $LASTEXITCODE
           cargo test --workspace --locked --test python -- --ignored --nocapture; $python = $LASTEXITCODE
@@ -53,7 +54,8 @@ jobs:
           cargo test --workspace --locked --test ways -- --ignored --nocapture; $ways = $LASTEXITCODE
           cargo test --workspace --locked --test visits -- --ignored --nocapture; $visits = $LASTEXITCODE
           cargo test --workspace --locked --test windows_rules -- --ignored --nocapture; $rules = $LASTEXITCODE
-          cargo test --workspace --locked --test driver -- --ignored --nocapture; if ($scripts -or $python -or $others -or $macros -or $fences -or $storage -or $network -or $ways -or $visits -or $rules -or $LASTEXITCODE) { exit 1 }
+          cargo test --workspace --locked --test defender -- --ignored --nocapture; $defender = $LASTEXITCODE
+          cargo test --workspace --locked --test driver -- --ignored --nocapture; if ($scripts -or $python -or $others -or $macros -or $fences -or $storage -or $network -or $ways -or $visits -or $rules -or $defender -or $LASTEXITCODE) { exit 1 }
       # Driver Verifier makes Windows check the driver's memory, locks and calls,
       # and stops the machine at the first mistake.
       - name: Test again under Driver Verifier
