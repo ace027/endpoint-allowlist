@@ -7,7 +7,7 @@
 
 /// Raised whenever a layout below changes. The driver refuses an agent that
 /// was built for a different version.
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 
 /// The port on which the driver asks for verdicts.
 pub const VERDICT_PORT: &str = "\\EndpointAllowlistVerdict";
@@ -141,8 +141,16 @@ pub const HOST_JAVA: u32 = 64;
 pub const HOST_JAVA_TOOL: u32 = 128;
 /// Java's own programs that run what somebody types.
 pub const HOST_JAVA_CONSOLE: u32 = 256;
+/// Windows Installer. Its packages can hold scripts and commands.
+pub const HOST_INSTALLER: u32 = 512;
+/// Windows' management console. Its files can hold scripts.
+pub const HOST_MANAGEMENT: u32 = 1024;
 /// These also run files whose name does not tell.
-pub const HOSTS_ANY_NAME: u32 = HOST_PYTHON | HOST_JAVA | HOST_JAVA_TOOL | HOST_JAVA_CONSOLE;
+pub const HOSTS_ANY_NAME: u32 =
+    HOST_PYTHON | HOST_JAVA | HOST_JAVA_TOOL | HOST_JAVA_CONSOLE | HOST_INSTALLER | HOST_MANAGEMENT;
+/// Not a host. In the answer to [`ASK_CODE`] and [`ASK_SCRIPT`] it says that the answer
+/// holds for this process only, so the driver has to ask every time.
+pub const ASK_AGAIN: u32 = 1 << 31;
 
 const HTML: u32 = HOST_HTML_APPLICATION;
 const SCRIPT: u32 = HOST_SCRIPT_HOST | HOST_HTML_APPLICATION;
@@ -282,7 +290,7 @@ pub struct VerdictReply {
     /// The `HOST_*` value of the program, or zero for any other program. Used for
     /// [`ASK_START`] and [`ASK_PROCESS`], like the next one, and for
     /// [`ASK_DRIVE`]. For [`ASK_CODE`], anything but zero means that the process becomes
-    /// this kind of host too, by loading the file. The driver asks every time then.
+    /// this kind of host too, by loading the file. The driver asks every time then. See also [`ASK_AGAIN`].
     pub host: u32,
     /// Always zero. It fills the reply up to a multiple of eight bytes, because
     /// the agent sends it behind a header with that alignment, and the filter

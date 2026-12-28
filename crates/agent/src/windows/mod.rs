@@ -3,6 +3,7 @@
 
 mod driver;
 mod drives;
+mod engines;
 mod environment;
 pub mod fences;
 pub mod guard;

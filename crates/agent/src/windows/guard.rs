@@ -14,9 +14,9 @@ use std::{
 
 use anyhow::Result;
 use driver_abi::{
-    ASK_CODE, ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START, ASK_VISIT,
-    FLAG_ANY_NAME, HOST_JAVA, HOST_JAVA_CONSOLE, HOST_JAVA_TOOL, HOST_NODE, HOST_PYTHON,
-    REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
+    ASK_AGAIN, ASK_CODE, ASK_DRIVE, ASK_KEY, ASK_OPEN, ASK_PROCESS, ASK_SCRIPT, ASK_START,
+    ASK_VISIT, FLAG_ANY_NAME, HOST_INSTALLER, HOST_JAVA, HOST_JAVA_CONSOLE, HOST_JAVA_TOOL,
+    HOST_MANAGEMENT, HOST_NODE, HOST_PYTHON, REPORT_CONNECT, REPORT_CONTROL, REPORT_RULE, hosts_of,
 };
 use proto::{
     policy::{File, Mode},
@@ -25,7 +25,7 @@ use proto::{
 
 use super::{
     driver::{About, Driver, Question, global, open_for},
-    environment, fences,
+    engines, environment, fences,
     known::belongs_to_windows,
     macros,
 };
@@ -400,6 +400,7 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         return driver.answer(question, run, About::default());
     }
     let judge = shared.judge();
+    let mut only_here = false;
     let checked = path
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no usable path"))
@@ -407,7 +408,16 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
             let script = question.request.ask == ASK_SCRIPT;
             let mut file = question.open(path)?;
             if any_name && !contents::holds_code(&mut file)? {
-                return Ok(None);
+                if !contents::is_for_windows(&mut file)? {
+                    return Ok(None);
+                }
+                let host = shared.fences.host(question.request.process_id);
+                if host.is_some_and(|host| host & (HOST_INSTALLER | HOST_MANAGEMENT) == 0) {
+                    only_here = true;
+                    return Ok(None);
+                }
+                // A signature covers all of it.
+                return check(shared, file, path, false).map(Some);
             }
             file.rewind()?;
             check(shared, file, path, script).map(Some)
@@ -420,22 +430,31 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
         Ok(Some(checked)) => &checked.file.name,
         _ => "",
     };
-    let is_java = question.request.ask == ASK_CODE
-        && path
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .is_some_and(|name| fences::is_java(&name.to_string_lossy(), recorded));
+    let name = path
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy());
+    let name = name.filter(|_| question.request.ask == ASK_CODE);
+    let is_java = name
+        .as_ref()
+        .is_some_and(|name| fences::is_java(name, recorded));
+    let scripts = name.and_then(|name| engines::Engine::of(&name, recorded));
+    only_here |= scripts.is_some();
+    let again = About {
+        host: if only_here { ASK_AGAIN } else { 0 },
+        ..About::default()
+    };
     let (may_go_on, about) = if is_java {
         answer_java(shared, &judge, question)
     } else {
-        (true, About::default())
+        (true, again)
     };
     if !may_go_on {
         return driver.answer(question, false, about);
     }
     match checked {
         // This one is only read.
-        Ok(None) => driver.answer(question, true, About::default()),
+        Ok(None) => driver.answer(question, true, about),
         Ok(Some(Checked {
             file,
             complete,
@@ -456,6 +475,18 @@ fn answer_file(shared: &Shared, driver: &Driver, question: &Question) {
                 log(format!("blocked {shown}, which runs macros"));
                 let shown = shown.into_owned();
                 return lock(&shared.events).see(file, shown, Outcome::Blocked);
+            }
+            // The same goes for these.
+            if let Some(scripts) = scripts
+                && wants_blocking(&judge)
+            {
+                let process = question.request.process_id;
+                let [program, file] = shared.fences.names(process);
+                if !scripts.may_run_in(&program, &file) {
+                    driver.answer(question, false, about);
+                    let what = "would run a script that nobody checked";
+                    return shared.cannot_check(format!("{shown}: {file} {what}"));
+                }
             }
             let decision = judge.decide(&file);
             let (mut run, mut outcome) = judge.outcome(&decision);

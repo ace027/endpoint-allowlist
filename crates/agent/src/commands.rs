@@ -10,8 +10,9 @@
 //! start programs, and those programs are checked when they start.
 
 use driver_abi::{
-    HOST_COMMAND_PROMPT, HOST_HTML_APPLICATION, HOST_JAVA, HOST_JAVA_CONSOLE, HOST_JAVA_TOOL,
-    HOST_NODE, HOST_POWERSHELL, HOST_PYTHON, HOST_SCRIPT_HOST, hosts_of,
+    HOST_COMMAND_PROMPT, HOST_HTML_APPLICATION, HOST_INSTALLER, HOST_JAVA, HOST_JAVA_CONSOLE,
+    HOST_JAVA_TOOL, HOST_MANAGEMENT, HOST_NODE, HOST_POWERSHELL, HOST_PYTHON, HOST_SCRIPT_HOST,
+    hosts_of,
 };
 use proto::policy::File;
 use sha2::{Digest, Sha256};
@@ -42,6 +43,8 @@ pub fn host(original_name: &str) -> u32 {
         }
         "wscript.exe" | "cscript.exe" => HOST_SCRIPT_HOST,
         "mshta.exe" => HOST_HTML_APPLICATION,
+        "msiexec.exe" => HOST_INSTALLER,
+        "mmc.exe" => HOST_MANAGEMENT,
         "node.exe" => HOST_NODE,
         "java.exe" | "javaw.exe" => HOST_JAVA,
         "jshell.exe" | "jrunscript.exe" | "jjs.exe" | "jcmd.exe" => HOST_JAVA_CONSOLE,

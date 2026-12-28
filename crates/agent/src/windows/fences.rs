@@ -299,6 +299,16 @@ impl Table {
         self.find(process).map(|process| process.host())
     }
 
+    /// The names of the program of this process: the one that its maker gave it, and the
+    /// one of its file.
+    pub fn names(&self, process: u64) -> [String; 2] {
+        self.find(process).map_or_else(Default::default, |process| {
+            let own = &process.images[0];
+            let file = own.path.file_name().unwrap_or_default();
+            [own.name.clone(), file.to_string_lossy().into()]
+        })
+    }
+
     /// The process loads Java's library now. Returns what kind of host that makes it, and
     /// its command line.
     pub fn loads_java(&self, process: u64) -> (u32, Option<Vec<u16>>) {
