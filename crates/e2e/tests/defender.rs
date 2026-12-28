@@ -12,6 +12,7 @@ use e2e::{Lab, Server, until};
 use serde_json::{Value, json};
 
 const PATIENCE: Duration = Duration::from_secs(60);
+const LONG: Duration = Duration::from_secs(15 * 60);
 const DEFENDER: &str = r"C:\Program Files\Windows Defender\MpCmdRun.exe";
 const SYSTEM: &str = r"C:\Windows\System32";
 /// Microsoft's address for all definitions in one program, for computers without
@@ -53,15 +54,17 @@ fn forget() -> Vec<u32> {
     old
 }
 
-/// Microsoft's servers may have a bad moment.
+/// Tries again, because Microsoft's servers may have a bad moment, and Windows installs
+/// one update at a time. Defender also starts one by itself when it has no definitions.
 async fn updates() {
-    for _ in 0..4 {
-        if works(DEFENDER, &["-SignatureUpdate"]) {
-            return;
+    until("Defender updates itself", LONG, async || {
+        if works(DEFENDER, &["-SignatureUpdate"]) || !version().is_empty() {
+            return true;
         }
         tokio::time::sleep(Duration::from_secs(20)).await;
-    }
-    panic!("Defender did not update itself");
+        false
+    })
+    .await;
 }
 
 /// How often Defender's updates were started, or refused.
@@ -85,6 +88,21 @@ async fn defender_updates_itself_while_blocking() {
         "only for a throwaway computer"
     );
     // GitHub switches Windows Update off on some of its computers.
+    // Other updates would be in the way of Defender's.
+    let policy = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+    let registry = format!(r"{SYSTEM}\reg.exe");
+    let off = [
+        "add",
+        policy,
+        "/v",
+        "NoAutoUpdate",
+        "/t",
+        "REG_DWORD",
+        "/d",
+        "1",
+        "/f",
+    ];
+    assert!(works(&registry, &off));
     let services = format!(r"{SYSTEM}\sc.exe");
     assert!(works(
         &services,
@@ -157,12 +175,14 @@ async fn defender_updates_itself_while_blocking() {
     admin.mode(&lab.group, "enforce").await;
     lab.settled("blocking").await;
     let old = forget();
-    let updated = works(DEFENDER, &["-SignatureUpdate"]);
-    assert_eq!(version(), old, "updated without a rule: {updated}");
-    until("the refused update is reported", PATIENCE, async || {
+    until("the update is refused and reported", LONG, async || {
+        let updated = works(DEFENDER, &["-SignatureUpdate"]);
+        assert!(!updated, "updated without a rule");
+        tokio::time::sleep(Duration::from_secs(20)).await;
         starts(&lab.unapproved().await) > starts(&before)
     })
     .await;
+    assert_eq!(version(), old);
 
     println!("With them, which let through:");
     lab.add(rules_for_updates).await;
