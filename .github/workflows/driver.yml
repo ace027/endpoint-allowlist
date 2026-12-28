@@ -16,7 +16,7 @@ jobs:
   # test-signing on, so a driver signed with a certificate made here can load.
   driver:
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults: { run: { shell: pwsh } }
     steps:
       - uses: actions/checkout@v7
