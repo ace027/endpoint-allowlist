@@ -6,7 +6,7 @@
 //! definitions come from Microsoft.
 #![cfg(windows)]
 
-use std::{path::Path, process::Command, time::Duration};
+use std::{process::Command, time::Duration};
 
 use e2e::{Lab, Server, until};
 use serde_json::{Value, json};
@@ -65,6 +65,12 @@ async fn updates() {
         false
     })
     .await;
+}
+
+/// Its updates unpack their files in the folder for temporary files of whoever starts them.
+fn is_from_defender(path: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap().to_lowercase();
+    name.starts_with("am_") || name.starts_with("mp")
 }
 
 /// How often Defender's updates were started, or refused.
@@ -165,7 +171,7 @@ async fn defender_updates_itself_while_blocking() {
             let path = file["path"].as_str().unwrap().to_lowercase();
             !path.contains(r"\windows\")
                 && !path.contains("windows defender")
-                && !path.ends_with("mpam-fe.exe")
+                && !is_from_defender(&path)
         })
         .map(|file| json!({"action": "allow", "kind": "hash", "sha256": file["sha256"]}))
         .collect();
@@ -215,12 +221,8 @@ async fn defender_updates_itself_while_blocking() {
     for file in lab.unapproved().await {
         let path = file["path"].as_str().unwrap();
         println!("  {path} {}", file["signers"]);
-        let name = Path::new(path).file_name().unwrap().to_str().unwrap();
         // Seen before the rules came, so it is still in the list if they do not cover it.
-        if ["am_", "mp"]
-            .iter()
-            .any(|start| name.to_lowercase().starts_with(start))
-        {
+        if is_from_defender(path) {
             wrong.push(path.to_owned());
         }
     }
