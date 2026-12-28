@@ -284,7 +284,7 @@ fn answer_start(shared: &Shared, driver: &Driver, question: &Question) {
         None if about.host == 0 => Command::ScriptsOnly,
         None => Command::Unknown("no command line"),
     };
-    let read = match environment_refuses(about.host, question.request.process_id) {
+    let read = match environment_refuses(about.host, question.request.process_id, process.name()) {
         Some(why) => Command::Unknown(why),
         None => read,
     };
@@ -324,11 +324,14 @@ fn answer_language(
         ..About::default()
     };
     // Without one it was judged before, or the program is older than this agent.
-    let Some(line) = command else {
+    let Some((name, line)) = command else {
         return (true, about);
     };
-    let read = match environment_refuses(kind, process) {
+    let read = match environment_refuses(kind, process, &name) {
         Some(why) => Command::Unknown(why),
+        // The programs of a language that get here have no name. Any other program only has
+        // the language inside, and its command line is about something else.
+        None if kind == HOST_OTHER_LANGUAGE && !name.is_empty() => Command::ScriptsOnly,
         None => commands::read(kind, &line, false),
     };
     let run = match read {
@@ -353,14 +356,25 @@ fn answer_language(
 }
 
 /// Why nobody can tell what a program would run, if the reason is in its environment.
-fn environment_refuses(host: u32, process: u64) -> Option<&'static str> {
-    let refuses = match host {
-        HOST_PYTHON => python::refuses,
-        HOST_NODE => node::refuses,
-        HOST_JAVA | HOST_JAVA_CONSOLE | HOST_JAVA_TOOL => java::refuses,
-        HOST_OTHER_LANGUAGE => other::refuses,
-        _ => return None,
+/// `program` is the name that its maker gave it.
+fn environment_refuses(host: u32, process: u64, program: &str) -> Option<&'static str> {
+    let refuses = |all: &[(String, String)]| match host {
+        HOST_PYTHON => python::refuses(all),
+        HOST_NODE => node::refuses(all),
+        HOST_OTHER_LANGUAGE => other::refuses(all, program),
+        _ => java::refuses(all),
     };
+    let known = [
+        HOST_PYTHON,
+        HOST_NODE,
+        HOST_JAVA,
+        HOST_JAVA_CONSOLE,
+        HOST_JAVA_TOOL,
+        HOST_OTHER_LANGUAGE,
+    ];
+    if !known.contains(&host) {
+        return None;
+    }
     match environment::read(process) {
         Ok(all) => refuses(&all),
         Err(error) => {

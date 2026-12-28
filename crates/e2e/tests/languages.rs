@@ -184,6 +184,47 @@ async fn scripts_of_other_languages_need_approval() {
         ));
         println!("  {} calls itself {:?}", language.program, recorded.trim());
     }
+    // These start with the settings of somebody else, and run what those name.
+    let beside = |language: &Language, program: &str| {
+        let folder = Path::new(&language.program).parent().unwrap();
+        folder.join(program).to_str().unwrap().to_owned()
+    };
+    let php = languages.iter().find(|language| language.ending == "php");
+    let php = php.unwrap();
+    let cgi = format!("{} -v", beside(php, "php-cgi.exe"));
+    shell.write("evilcgi.txt", "<?php touch('cgi_ran');");
+    let cgi_runs = || {
+        let ran = shell.0.join("cgi_ran");
+        let _ = fs::remove_file(&ran);
+        let status = shell
+            .command(&cgi)
+            .env("GATEWAY_INTERFACE", "CGI/1.1")
+            .env("REQUEST_METHOD", "GET")
+            .env("REDIRECT_STATUS", "1")
+            .env("SCRIPT_FILENAME", shell.0.join("evilcgi.txt"))
+            .status();
+        println!("  php-cgi: {status:?}");
+        ran.exists()
+    };
+    let r = languages.iter().find(|language| language.ending == "r");
+    let calm = r.map(|r| format!("{} calm.r", r.program));
+    shell.write("calm.r", "quit(status=3)");
+    let r_runs_evil = |line: &str| {
+        shell.write(".Renviron", "R_PROFILE_USER=evilr.txt\n");
+        let status = shell.run(line);
+        fs::remove_file(shell.0.join(".Renviron")).unwrap();
+        println!("  R with .Renviron: {status:?}");
+        status == RAN
+    };
+    // Python is a program with another name that only loads PHP's library here.
+    let library = ["php8ts.dll", "php8.dll"].map(|name| beside(php, name));
+    let library = library.iter().find(|path| Path::new(path).exists());
+    shell.write(
+        "embeds.py",
+        "import ctypes, sys\nctypes.CDLL(sys.argv[1])\nopen(sys.argv[2]).read()\nsys.exit(7)\n",
+    );
+    let embeds = format!("python.exe embeds.py {}", library.unwrap());
+
     let with_setting = |language: &Language| {
         let (name, value) = language.setting?;
         // Perl reads its setting only when it debugs.
@@ -204,6 +245,11 @@ async fn scripts_of_other_languages_need_approval() {
             shell.must_run(&line);
         }
     }
+    assert!(cgi_runs());
+    if let Some(line) = &calm {
+        assert!(r_runs_evil(line));
+    }
+    shell.must_run(&format!("{embeds} bad.php"));
 
     println!("Learning");
     let running = agent.start();
@@ -214,6 +260,11 @@ async fn scripts_of_other_languages_need_approval() {
             shell.must_run(&line);
         }
     }
+    shell.works(&cgi);
+    if let Some(line) = &calm {
+        assert_eq!(shell.run(line), Some(3));
+    }
+    shell.must_run(&format!("{embeds} good.php"));
     lab.learn_postgres().await;
     for name in ["\\good.rb", "\\good.pl", "\\good.php", "\\good.ts"] {
         lab.sees(name).await;
@@ -240,6 +291,14 @@ async fn scripts_of_other_languages_need_approval() {
             println!("  refused with {:?}", language.setting);
         }
     }
+    shell.works(&cgi);
+    assert!(!cgi_runs());
+    if let Some(line) = &calm {
+        assert_eq!(shell.run(line), Some(3));
+        assert!(!r_runs_evil(line));
+    }
+    shell.must_run(&format!("{embeds} good.php and more"));
+    shell.must_not_run(&format!("{embeds} bad.php"));
     println!("Refused, or without a rule:");
     for file in lab.unapproved().await {
         let shown = file["path"].as_str().unwrap();

@@ -163,6 +163,11 @@ impl Process {
         named | loaded & !known
     }
 
+    /// The name that the maker of the program gave it, or nothing.
+    pub fn name(&self) -> &str {
+        &self.images[0].name
+    }
+
     /// The same without what it has loaded, which is what its start was judged by.
     fn named_host(&self) -> u32 {
         commands::host(&self.images[0].name)
@@ -314,8 +319,9 @@ impl Table {
     }
 
     /// The process loads the library of a language now, so it becomes this kind of host.
-    /// Returns what it is altogether, and its command line unless that was judged at its start.
-    pub fn loads(&self, process: u64, kind: u32) -> (u32, Option<Vec<u16>>) {
+    /// Returns what it is altogether, and its name and command line unless those were judged
+    /// at its start.
+    pub fn loads(&self, process: u64, kind: u32) -> (u32, Option<(String, Vec<u16>)>) {
         // Locked, so that nothing older reaches the driver after the answer.
         let processes = lock(&self.processes);
         processes.get(&process).map_or((kind, None), |process| {
@@ -323,7 +329,8 @@ impl Table {
             let host = process.host();
             // It can try again after a refusal, so what happened before does not count.
             let is_new = host & kind & !process.named_host() != 0;
-            (host, process.command.clone().filter(|_| is_new))
+            let line = process.command.clone().filter(|_| is_new);
+            (host, line.map(|line| (process.name().to_owned(), line)))
         })
     }
 

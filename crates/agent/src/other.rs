@@ -9,7 +9,7 @@ use driver_abi::HOST_OTHER_LANGUAGE;
 use crate::commands::{Command, code, is_script};
 
 /// The names that their makers gave them, without a version and `.exe`.
-const PROGRAMS: [&str; 20] = [
+const PROGRAMS: [&str; 23] = [
     "ruby",
     "rubyw",
     "perl",
@@ -17,15 +17,18 @@ const PROGRAMS: [&str; 20] = [
     "php",
     "php-cgi",
     "php-win",
+    "phpdbg",
     "deno",
     "bun",
     "lua",
     "luajit",
+    "wlua",
     "tclsh",
     "wish",
     "r",
     "rscript",
     "rterm",
+    "rgui",
     "julia",
     "autohotkey",
     "autoit",
@@ -74,7 +77,17 @@ fn gets_checked(name: &str) -> bool {
     !path.contains([':', '?', '#', '%', '|', '<', '>']) && is_script(path, HOST_OTHER_LANGUAGE)
 }
 
-pub fn refuses(environment: &[(String, String)]) -> Option<&'static str> {
+/// `program` is the name that its maker gave it.
+pub fn refuses(environment: &[(String, String)], program: &str) -> Option<&'static str> {
+    // For a web server, this one takes the script from here and not from its command line.
+    // It can take a file in the middle of the path, so the name does not tell.
+    let names_script = |(name, value): &(String, String)| {
+        let is = |known: &str| name.eq_ignore_ascii_case(known);
+        !value.is_empty() && (is("SCRIPT_FILENAME") || is("PATH_TRANSLATED"))
+    };
+    if program.eq_ignore_ascii_case("php-cgi.exe") && environment.iter().any(names_script) {
+        return Some("the environment names the script to run");
+    }
     environment
         .iter()
         .any(|(name, value)| {
@@ -184,10 +197,14 @@ mod tests {
 
     #[test]
     fn environment() {
-        let refuses = |name: &str, value: &str| refuses(&[(name.into(), value.into())]).is_some();
+        let refuses =
+            |name: &str, value: &str| refuses(&[(name.into(), value.into())], "ruby.exe").is_some();
         assert!(refuses("rubyopt", "-r./evil.txt"));
         assert!(refuses("LUA_INIT_5_4", "x"));
         assert!(!refuses("RUBYOPT", ""));
         assert!(!refuses("RUBYLIB", "x"));
+        let script = [("Script_Filename".into(), r"C:\a.php".into())];
+        assert!(super::refuses(&script, "PHP-CGI.exe").is_some());
+        assert!(super::refuses(&script, "perl.exe").is_none());
     }
 }
